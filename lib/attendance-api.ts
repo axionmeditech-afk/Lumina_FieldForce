@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
-import type { AppUser, AttendanceCheckPayload, AttendanceRecord, CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
+import type { AppUser, AttendanceCheckPayload, AttendanceRecord, AttendanceShift, CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
 import Constants from "expo-constants";
 import {
   getApiToken,
@@ -1114,6 +1114,31 @@ export async function getAttendanceStatus(date?: string): Promise<{ records: Att
   // presenting three different states after a failed or delayed request.
   await setCheckedIn(Boolean(status.active));
   return status;
+}
+
+export async function updateAttendanceApprovalRemote(attendanceId: string, status: "approved" | "rejected", reviewerName: string, comment?: string): Promise<AttendanceRecord> {
+  return fetchJson<AttendanceRecord>(`/attendance/${encodeURIComponent(attendanceId)}/approval`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, reviewerName, comment }),
+  });
+}
+
+export async function getAttendanceShiftsRemote(companyId?: string | null): Promise<AttendanceShift[]> {
+  const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+  const result = await fetchJson<{ items: AttendanceShift[] }>(`/attendance/shifts${query}`, { method: "GET" });
+  return Array.isArray(result.items) ? result.items : [];
+}
+
+export async function getMyAttendanceShiftRemote(): Promise<AttendanceShift | null> {
+  const result = await fetchJson<{ shift: AttendanceShift | null }>("/attendance/shift", { method: "GET", skipGlobalLoading: true });
+  return result.shift || null;
+}
+
+export async function saveAttendanceShiftRemote(shift: AttendanceShift): Promise<AttendanceShift> {
+  return fetchJson<AttendanceShift>(`/attendance/shifts/${encodeURIComponent(shift.userId)}`, {
+    method: "PUT",
+    body: JSON.stringify(shift),
+  });
 }
 
 export async function getCompanyAttendanceMonth(companyId: string | undefined, month: string, allCompanies = false): Promise<AttendanceRecord[]> {

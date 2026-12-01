@@ -56,6 +56,7 @@ export interface CompanyProfile {
   supportEmail: string;
   supportPhone: string;
   attendanceZoneLabel: string;
+  attendanceShift?: WorkspaceShiftSettings;
   createdAt: string;
   updatedAt: string;
 }
@@ -82,6 +83,35 @@ export interface AttendanceRecord {
   approvalReviewedByName?: string | null;
   approvalReviewedAt?: string | null;
   approvalComment?: string | null;
+  eventStatus?: "normal" | "auto_closed_needs_review";
+  actionSource?: "user" | "geofence_exit" | "shift_cutoff" | "workspace_change";
+  requiresReview?: boolean;
+  closeReason?: string | null;
+}
+
+export interface WorkspaceShiftSettings {
+  active: boolean;
+  startTime: string;
+  endTime: string;
+  workingDays: number[];
+  checkInReminderMinutes: number;
+  checkoutReminderMinutes: number;
+  autoCloseMinutes: number;
+}
+
+export interface AttendanceShift {
+  userId: string;
+  userName: string;
+  companyId: string;
+  timezone: string;
+  startTime: string;
+  endTime: string;
+  workingDays: number[];
+  checkInReminderMinutes: number;
+  checkoutReminderMinutes: number;
+  autoCloseMinutes: number;
+  active: boolean;
+  updatedAt?: string;
 }
 
 export interface Employee {

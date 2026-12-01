@@ -197,7 +197,7 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
             geofenceId: type === "checkout" ? active.geofenceId : remoteFieldCheckIn ? null : zone.activeZone?.id || null,
             geofenceName: type === "checkout" ? active.geofenceName : remoteFieldCheckIn ? "Remote field-work start" : zone.activeZone?.name || null,
             deviceId: payload.deviceId, isInsideGeofence: remoteFieldCheckIn ? false : zone.insideConfirmed,
-            notes, source: "mobile", approvalStatus: "approved",
+            notes, source: "mobile", approvalStatus: "approved", actionSource: automatic ? "geofence_exit" : "user",
           };
           // Durable persistence is the success boundary. Never fall back to memory on a DB failure.
           if (database) await deps.insertAttendanceInMySql(record);

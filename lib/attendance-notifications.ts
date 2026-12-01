@@ -11,6 +11,8 @@ let channelReady = false;
 let permissionAskedThisRun = false;
 let notificationsModule: NotificationsModule | null | undefined;
 let handlerConfigured = false;
+export const ATTENDANCE_CHECKOUT_ACTION = "ATTENDANCE_CHECKOUT";
+export const ATTENDANCE_CHECKOUT_CATEGORY = "ATTENDANCE_CHECKOUT_CATEGORY";
 
 function isExpoGo(): boolean {
   // appOwnership is deprecated and can be null in newer Expo Go clients.
@@ -55,6 +57,14 @@ export async function ensureAttendanceNotificationChannel(): Promise<void> {
       sound: "default",
     });
   }
+  await notifications.setNotificationCategoryAsync(
+    ATTENDANCE_CHECKOUT_CATEGORY,
+    [{
+      identifier: ATTENDANCE_CHECKOUT_ACTION,
+      buttonTitle: "Check out",
+      options: { opensAppToForeground: true },
+    }],
+  );
   channelReady = true;
 }
 

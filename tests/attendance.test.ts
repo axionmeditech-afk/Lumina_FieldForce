@@ -5,9 +5,34 @@ import { test } from "node:test";
 import express from "express";
 import { registerAttendanceActionRoutes } from "../server/routes/attendance-actions.routes";
 import { resolveGeofenceStatus } from "../server/services/attendance-guard";
-import type { AttendanceRecord, Geofence } from "../lib/types";
+import { normalizeWorkspaceShift, shiftWindow, workspaceShiftForUser } from "../server/services/attendance-shifts";
+import type { AttendanceRecord, AttendanceShift, Geofence } from "../lib/types";
 
 process.env.MYSQL_HOST = "";
+
+test("workspace shift is opt-in for existing workspaces and inherited by assigned employees", () => {
+  assert.equal(normalizeWorkspaceShift(null).active, false);
+  const settings = normalizeWorkspaceShift({ active: true, startTime: "08:30", endTime: "17:30", workingDays: [1, 2, 3, 4, 5], checkInReminderMinutes: 15, checkoutReminderMinutes: 10, autoCloseMinutes: 90 });
+  const first = workspaceShiftForUser("office", "51", "First", settings);
+  const second = workspaceShiftForUser("office", "52", "Second", settings);
+  assert.equal(first.startTime, "08:30");
+  assert.equal(second.autoCloseMinutes, 90);
+  assert.notEqual(first.userId, second.userId);
+});
+
+test("shift reminders and auto-close follow the configured IST shift, including overnight work", () => {
+  const shift: AttendanceShift = {
+    userId: "1", userName: "Employee", companyId: "office", timezone: "Asia/Kolkata",
+    startTime: "21:00", endTime: "06:00", workingDays: [1],
+    checkInReminderMinutes: 15, checkoutReminderMinutes: 10, autoCloseMinutes: 120, active: true,
+  };
+  const window = shiftWindow(shift, "2026-11-30");
+  assert.equal(window.start.toISOString(), "2026-11-30T15:30:00.000Z");
+  assert.equal(window.checkInReminder.toISOString(), "2026-11-30T15:45:00.000Z");
+  assert.equal(window.end.toISOString(), "2026-12-01T00:30:00.000Z");
+  assert.equal(window.checkoutReminder.toISOString(), "2026-12-01T00:40:00.000Z");
+  assert.equal(window.cutoff.toISOString(), "2026-12-01T02:30:00.000Z");
+});
 
 // Run the actual mobile orchestration with native adapters replaced in memory.
 // No device, production credentials, or database is used by these regressions.

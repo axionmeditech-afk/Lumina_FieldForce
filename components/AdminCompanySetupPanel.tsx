@@ -23,11 +23,13 @@ import {
   updateGeofence,
 } from "@/lib/attendance-api";
 import { ensureLocationServicesEnabled, requestLocationPermissionBundle } from "@/lib/location-service";
-import type { CompanyProfile, Geofence } from "@/lib/types";
+import type { CompanyProfile, Geofence, WorkspaceShiftSettings } from "@/lib/types";
 
 const OFFICE_RADIUS_METERS = 500;
 const SEARCH_LIMIT = 10;
 const MIN_SEARCH_CHARS = 2;
+const SHIFT_DAYS = [{ value: 1, label: "Mon" }, { value: 2, label: "Tue" }, { value: 3, label: "Wed" }, { value: 4, label: "Thu" }, { value: 5, label: "Fri" }, { value: 6, label: "Sat" }, { value: 0, label: "Sun" }];
+const NEW_WORKSPACE_SHIFT: WorkspaceShiftSettings = { active: true, startTime: "09:00", endTime: "18:00", workingDays: [1, 2, 3, 4, 5, 6], checkInReminderMinutes: 15, checkoutReminderMinutes: 10, autoCloseMinutes: 120 };
 
 type OfficeLocation = {
   id: string;
@@ -74,6 +76,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
   const [branch, setBranch] = useState("");
   const [headquarters, setHeadquarters] = useState("");
   const [officeName, setOfficeName] = useState("");
+  const [attendanceShift, setAttendanceShift] = useState<WorkspaceShiftSettings>(NEW_WORKSPACE_SHIFT);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<OfficeLocation[]>([]);
   const [selectedLocation, setSelectedLocation] = useState<OfficeLocation | null>(null);
@@ -115,6 +118,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
     setBranch("");
     setHeadquarters("");
     setOfficeName("");
+    setAttendanceShift(NEW_WORKSPACE_SHIFT);
     setQuery("");
     setResults([]);
     setSelectedLocation(null);
@@ -256,6 +260,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
     setBranch(company.primaryBranch || "");
     setHeadquarters(company.headquarters || "");
     setOfficeName(company.attendanceZoneLabel || `${company.name} Main Office`);
+    setAttendanceShift(company.attendanceShift || { ...NEW_WORKSPACE_SHIFT, active: false });
     setQuery(company.attendanceZoneLabel || company.name || "");
     setResults([]);
     setSelectedLocation(null);
@@ -294,6 +299,9 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
   const saveCompany = useCallback(async () => {
     if (!canSave || !selectedLocation || !user) return;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(attendanceShift.startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(attendanceShift.endTime) || !attendanceShift.workingDays.length || !Number.isInteger(attendanceShift.checkInReminderMinutes) || attendanceShift.checkInReminderMinutes < 10 || attendanceShift.checkInReminderMinutes > 60 || !Number.isInteger(attendanceShift.checkoutReminderMinutes) || attendanceShift.checkoutReminderMinutes < 1 || attendanceShift.checkoutReminderMinutes > 60 || !Number.isInteger(attendanceShift.autoCloseMinutes) || attendanceShift.autoCloseMinutes < 30 || attendanceShift.autoCloseMinutes > 720) {
+      Alert.alert("Invalid shift", "Use HH:MM times, select working days, and enter reminder/cutoff minutes within the shown limits."); return;
+    }
     const cleanName = name.trim();
     const cleanOfficeName = officeName.trim() || selectedLocation.label || `${cleanName} Main Office`;
     setSaving(true);
@@ -305,6 +313,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         headquarters: headquarters.trim() || "India",
         primaryBranch: branch.trim() || "Main Branch",
         attendanceZoneLabel: cleanOfficeName,
+        attendanceShift,
       };
       const company = editingCompanyId
         ? await updateCompanyProfileRemote(editingCompanyId, companyPayload)
@@ -349,6 +358,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
       setSaving(false);
     }
   }, [
+    attendanceShift,
     branch,
     canSave,
     editingCompanyId,
@@ -424,6 +434,27 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           placeholderTextColor={colors.textTertiary}
           style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]}
         />
+      </View>
+
+      <View style={[styles.shiftBox, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+        <View style={styles.shiftHeader}>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.shiftTitle, { color: colors.text }]}>Workspace attendance shift</Text>
+            <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Applies automatically to every assigned employee. Set an individual exception only if needed.</Text>
+          </View>
+          <Pressable onPress={() => setAttendanceShift((current) => ({ ...current, active: !current.active }))} style={[styles.shiftToggle, { backgroundColor: attendanceShift.active ? colors.success + "18" : colors.borderLight }]}>
+            <Text style={{ color: attendanceShift.active ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>{attendanceShift.active ? "ON" : "OFF"}</Text>
+          </Pressable>
+        </View>
+        <View style={styles.shiftInputRow}>
+          <View style={styles.shiftField}><Text style={[styles.shiftLabel, { color: colors.textSecondary }]}>Start (HH:MM)</Text><TextInput value={attendanceShift.startTime} onChangeText={(startTime) => setAttendanceShift((current) => ({ ...current, startTime }))} maxLength={5} placeholder="09:00" style={[styles.shiftInput, { color: colors.text, borderColor: colors.border }]} /></View>
+          <View style={styles.shiftField}><Text style={[styles.shiftLabel, { color: colors.textSecondary }]}>End (HH:MM)</Text><TextInput value={attendanceShift.endTime} onChangeText={(endTime) => setAttendanceShift((current) => ({ ...current, endTime }))} maxLength={5} placeholder="18:00" style={[styles.shiftInput, { color: colors.text, borderColor: colors.border }]} /></View>
+        </View>
+        <View style={styles.shiftDays}>{SHIFT_DAYS.map((day) => <Pressable key={day.value} onPress={() => setAttendanceShift((current) => ({ ...current, workingDays: current.workingDays.includes(day.value) ? current.workingDays.filter((value) => value !== day.value) : [...current.workingDays, day.value] }))} style={[styles.shiftDay, { borderColor: attendanceShift.workingDays.includes(day.value) ? colors.primary : colors.border, backgroundColor: attendanceShift.workingDays.includes(day.value) ? colors.primary + "16" : colors.backgroundElevated }]}><Text style={{ color: attendanceShift.workingDays.includes(day.value) ? colors.primary : colors.textSecondary, fontFamily: "Inter_600SemiBold", fontSize: 11 }}>{day.label}</Text></Pressable>)}</View>
+        <View style={styles.shiftInputRow}>
+          {([["Check-in reminder (+min)", "checkInReminderMinutes"], ["Checkout reminder (+min)", "checkoutReminderMinutes"], ["Auto-close (+min)", "autoCloseMinutes"]] as const).map(([label, key]) => <View key={key} style={styles.shiftField}><Text style={[styles.shiftLabel, { color: colors.textSecondary }]}>{label}</Text><TextInput value={String(attendanceShift[key])} onChangeText={(value) => setAttendanceShift((current) => ({ ...current, [key]: Number(value) }))} keyboardType="number-pad" maxLength={3} style={[styles.shiftInput, { color: colors.text, borderColor: colors.border }]} /></View>)}
+        </View>
+        <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Checkout reminder is sent after shift end. Auto-close is marked for HR review, not a normal checkout.</Text>
       </View>
 
       <View style={styles.searchRow}>
@@ -598,6 +629,17 @@ const styles = StyleSheet.create({
   formGrid: {
     gap: 10,
   },
+  shiftBox: { borderWidth: 1, borderRadius: 14, padding: 12, gap: 10 },
+  shiftHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
+  shiftTitle: { fontFamily: "Inter_700Bold", fontSize: 13 },
+  shiftHelp: { fontFamily: "Inter_400Regular", fontSize: 11, lineHeight: 16 },
+  shiftToggle: { minWidth: 42, minHeight: 28, borderRadius: 999, alignItems: "center", justifyContent: "center" },
+  shiftInputRow: { flexDirection: "row", gap: 8 },
+  shiftField: { flex: 1, gap: 4 },
+  shiftLabel: { fontFamily: "Inter_600SemiBold", fontSize: 10 },
+  shiftInput: { minHeight: 35, borderWidth: 1, borderRadius: 9, paddingHorizontal: 8, fontFamily: "Inter_600SemiBold", fontSize: 12 },
+  shiftDays: { flexDirection: "row", flexWrap: "wrap", gap: 5 },
+  shiftDay: { minHeight: 28, minWidth: 39, borderRadius: 7, borderWidth: 1, paddingHorizontal: 5, alignItems: "center", justifyContent: "center" },
   input: {
     minHeight: 48,
     borderRadius: 16,

@@ -19,6 +19,7 @@ import { retireLegacyLocationTracking } from "@/lib/retire-legacy-tracking";
 import {
   ensureEmployeeNotificationChannel,
   installEmployeeNotificationTapHandler,
+  refreshLocalShiftReminders,
   registerEmployeePushNotifications,
 } from "@/lib/employee-notifications";
 import "@/lib/field-tracking/background-task";
@@ -51,6 +52,7 @@ function AppShell() {
           await reconcileAttendanceGeofence();
           const { active } = await getAttendanceStatus();
           await restoreFieldTrackingForActiveAttendance(user, active);
+          await refreshLocalShiftReminders().catch(console.warn);
         } else await retryPendingAttendanceExit();
       })().catch(console.warn).finally(() => { running = false; });
     };
@@ -71,10 +73,10 @@ function AppShell() {
     });
     let cancelled = false;
     let dispose: () => void = () => {};
-    void installEmployeeNotificationTapHandler((screen) => {
+    void installEmployeeNotificationTapHandler((screen, intent) => {
       if (screen === "field-visits") router.push("/(tabs)/field-visits" as never);
       else if (screen === "field-tracking") router.push("/(tabs)/field-tracking" as never);
-      else if (screen === "attendance") router.push("/(tabs)/attendance" as never);
+      else if (screen === "attendance") router.push({ pathname: "/(tabs)/attendance", params: intent ? { intent } : {} } as never);
       else router.push("/(tabs)" as never);
     }).then((cleanup) => {
       if (cancelled) cleanup();

@@ -1,6 +1,6 @@
 import * as Crypto from "expo-crypto";
 import { isUsableLocationSample } from "@/lib/location-evidence";
-import { useIsFocused } from "expo-router";
+import { useIsFocused, useLocalSearchParams } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, Modal, ActivityIndicator, AppState, Alert, Linking } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -27,12 +27,11 @@ import {
   setCheckedIn,
   STORAGE_KEYS,
   subscribeStorageUpdates,
-  updateAttendanceApproval,
   upsertGeofence,
 } from "@/lib/storage";
 import { getEmployees } from "@/lib/employee-data";
 import type { AppUser, AttendanceCheckPayload, AttendanceRecord, Employee, Geofence, GeofenceEvaluation } from "@/lib/types";
-import { getAttendanceStatus, getCompanyAttendanceMonth, attendanceCheckIn, attendanceCheckOut, enqueueAttendanceAction, flushAttendanceQueue, getApiBaseUrlCandidates, getUserGeofences, getUsersRemote, getCompanyAttendanceToday, getCompanyProfilesRemote, removeQueuedAttendanceAction, isAutoCheckoutProtectedError, type DolibarrUser } from "@/lib/attendance-api";
+import { getAttendanceStatus, getCompanyAttendanceMonth, attendanceCheckIn, attendanceCheckOut, enqueueAttendanceAction, flushAttendanceQueue, getApiBaseUrlCandidates, getUserGeofences, getUsersRemote, getCompanyAttendanceToday, getCompanyProfilesRemote, removeQueuedAttendanceAction, isAutoCheckoutProtectedError, updateAttendanceApprovalRemote, type DolibarrUser } from "@/lib/attendance-api";
 import {
   ensureLocationServicesEnabled,
   getCurrentPositionWithTimeout,
@@ -48,6 +47,7 @@ import {
   ensureAttendanceNotificationPermission,
   notifyAutoCheckoutSynced,
 } from "@/lib/attendance-notifications";
+import { refreshLocalShiftReminders } from "@/lib/employee-notifications";
 import { toMumbaiDateKey, formatMumbaiDateKey, getMumbaiDateKeyByOffset } from "@/lib/ist-time";
 import { reconcileAttendanceGeofence, startAttendanceGeofence, stopAttendanceGeofence } from "@/lib/attendance-background";
 import { startFieldTrackingForCheckIn, stopFieldTrackingForCheckOut } from "@/lib/field-tracking/attendance-lifecycle";
@@ -96,6 +96,9 @@ type AdminAttendanceStatus = {
   geofenceName: string | null;
   locationLabel: string | null;
   approvalStatus: AttendanceRecord["approvalStatus"] | null;
+  autoClosed: boolean;
+  requiresReview: boolean;
+  closeReason: string | null;
 };
 
 type AdminAttendanceGroup = {
@@ -716,7 +719,10 @@ function buildAdminAttendanceStatuses(
       workHoursLabel: formatWorkDuration(workMinutes),
       geofenceName: latest?.geofenceName ?? latestCheckIn?.geofenceName ?? latestCheckOut?.geofenceName ?? null,
       locationLabel,
-      approvalStatus: latestCheckIn?.approvalStatus ?? null,
+      approvalStatus: latestCheckOut?.actionSource === "shift_cutoff" ? latestCheckOut.approvalStatus ?? "pending" : latestCheckIn?.approvalStatus ?? null,
+      autoClosed: latestCheckOut?.actionSource === "shift_cutoff",
+      requiresReview: Boolean(latestCheckOut?.requiresReview),
+      closeReason: latestCheckOut?.closeReason ?? null,
     };
   });
 
@@ -924,6 +930,7 @@ export default function AttendanceScreen() {
 }
 
 function AttendanceScreenContent() {
+  const { intent } = useLocalSearchParams<{ intent?: string }>();
   const { user, company, updateCompany } = useAuth();
   const [selectedDate, setSelectedDate] = useState(() => toMumbaiDateKey(new Date()));
   const [datePickerOpen, setDatePickerOpen] = useState(false);
@@ -1120,8 +1127,10 @@ function AttendanceScreenContent() {
       await setCheckedIn(Boolean(scopedActive));
       if (isAdminAttendanceManager || canReviewSignIns) {
         setAdminAttendanceStatuses(buildAdminAttendanceStatuses(companyAttendance, employees, activeUserId, selectedDate));
+        setPendingSignIns(companyAttendance.filter((record) => record.approvalStatus === "pending" && (record.type === "checkin" || (record.requiresReview && (user?.role === "admin" || user?.role === "hr")))));
+      } else {
+        setPendingSignIns([]);
       }
-      setPendingSignIns([]);
       setDataError(null);
     } catch (error) {
       if (requestId === loadBaseDataRequestRef.current) setDataError(error instanceof Error ? error.message : "Attendance refresh failed. Showing last confirmed data.");
@@ -1959,6 +1968,7 @@ function AttendanceScreenContent() {
         await addAttendance(approvalAwareRecord);
         await setCheckedIn(type === "checkin");
         setCheckedInState(type === "checkin");
+        void refreshLocalShiftReminders().catch(console.warn);
         if (type === "checkout") {
           activeAttendanceRef.current = null;
           clearForegroundAutoCheckout(null);
@@ -2037,10 +2047,7 @@ function AttendanceScreenContent() {
       if (!activeUserId || !canReviewSignIns) return;
       setApprovalActionId(attendanceId);
       try {
-        const updated = await updateAttendanceApproval(attendanceId, status, {
-          id: activeUserId,
-          name: activeUserName,
-        });
+        const updated = await updateAttendanceApprovalRemote(attendanceId, status, activeUserName);
         if (!updated) {
           Alert.alert("Not Found", "This sign-in request is no longer available.");
         }
@@ -2645,7 +2652,7 @@ function AttendanceScreenContent() {
                               : isCheckedOut
                                 ? colors.primary
                                 : colors.textTertiary;
-                            const statusLabel = isCheckedIn ? "Checked in" : isCheckedOut ? "Checked out" : "No activity";
+                            const statusLabel = entry.autoClosed ? (entry.requiresReview ? "Auto-closed / review" : "Auto-closed / approved") : isCheckedIn ? "Checked in" : isCheckedOut ? "Checked out" : "No activity";
                             const statusIcon = isCheckedIn
                               ? "log-in-outline"
                               : isCheckedOut
@@ -2657,7 +2664,9 @@ function AttendanceScreenContent() {
                               entry.geofenceName ?? entry.locationLabel,
                             ].filter(Boolean);
                             const approvalLabel =
-                              entry.approvalStatus === "pending"
+                              entry.autoClosed
+                                ? entry.requiresReview ? "Missing checkout / HR review required" : "Auto-closed / HR approved"
+                                : entry.approvalStatus === "pending"
                                 ? "Pending approval"
                                 : entry.approvalStatus === "rejected"
                                   ? "Rejected"
@@ -2715,6 +2724,19 @@ function AttendanceScreenContent() {
 
         {!isSuperAdminAttendanceExempt ? (
           <>
+        {checkedInState ? (
+          <View style={[styles.activeShiftBanner, { borderColor: colors.danger + "55", backgroundColor: colors.danger + "0D" }]}>
+            <View style={styles.activeShiftCopy}>
+              <Text style={[styles.activeShiftEyebrow, { color: colors.danger }]}>ACTIVE SHIFT</Text>
+              <Text style={[styles.activeShiftTitle, { color: colors.text }]}>You are checked in since {activeAttendanceRef.current?.timestamp ? formatAttendanceTime(activeAttendanceRef.current.timestamp) : "today"}</Text>
+              <Text style={[styles.activeShiftHint, { color: colors.textSecondary }]}>{intent === "checkout" ? "Opened from checkout reminder. Close your shift now." : "Checkout stays visible here until your shift is closed."}</Text>
+            </View>
+            <Pressable disabled={actionLoading || permissionLoading} onPress={() => void submitAttendance("checkout")} style={[styles.activeShiftCheckout, { backgroundColor: colors.danger, opacity: actionLoading ? 0.75 : 1 }]}>
+              {actionLoading ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="log-out-outline" size={18} color="#fff" />}
+              <Text style={styles.activeShiftCheckoutText}>Check out</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <View style={[styles.banner, { backgroundColor: banner.bg, borderColor: banner.border }]}>
           <Ionicons name={banner.icon as never} size={18} color={banner.text} />
           <View style={{ flex: 1 }}>
@@ -2894,7 +2916,7 @@ function AttendanceScreenContent() {
           <View style={styles.approvalSection}>
             <View style={styles.approvalHeaderRow}>
               <Text style={[styles.logsTitle, { color: colors.text, marginTop: 4, marginBottom: 0 }]}>
-                Pending Sign-ins
+                Attendance Reviews
               </Text>
               <View style={[styles.approvalCountChip, { backgroundColor: colors.warning + "1A" }]}>
                 <Text style={[styles.approvalCountText, { color: colors.warning }]}>
@@ -2907,7 +2929,7 @@ function AttendanceScreenContent() {
                 <View style={styles.emptyLog}>
                   <Ionicons name="checkmark-done-outline" size={20} color={colors.success} />
                   <Text style={[styles.emptyLogText, { color: colors.textSecondary }]}>
-                    No pending sign-in approvals.
+                    No attendance items need review.
                   </Text>
                 </View>
               ) : (
@@ -2929,6 +2951,7 @@ function AttendanceScreenContent() {
                     >
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.logType, { color: colors.text }]}>{entry.userName}</Text>
+                        {entry.requiresReview ? <Text style={[styles.logMeta, { color: colors.warning }]}>Missing checkout · auto-closed at cutoff</Text> : null}
                         <Text style={[styles.logMeta, { color: colors.textSecondary }]}>
                           {entry.geofenceName ?? locationLabel} -{" "}
                           {new Date(entry.timestamp).toLocaleTimeString([], {
@@ -2988,7 +3011,7 @@ function AttendanceScreenContent() {
             </View>
           ) : (
             records.slice(0, 8).map((entry, idx) => {
-              const approvalState = entry.type === "checkin" ? entry.approvalStatus ?? "approved" : null;
+              const approvalState = entry.type === "checkin" || entry.requiresReview ? entry.approvalStatus ?? "approved" : null;
               const approvalLabel =
                 approvalState === "pending"
                   ? "Pending approval"
@@ -3024,7 +3047,7 @@ function AttendanceScreenContent() {
                           <Text style={[styles.logMeta, { color: colors.textSecondary }]}>
                             {entry.geofenceName ?? locationLabel} -{" "}
                             {new Date(entry.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                            {approvalLabel ? ` | ${approvalLabel}` : ""}
+                            {entry.actionSource === "shift_cutoff" ? ` | Auto-closed / ${entry.requiresReview ? "needs HR review" : "HR approved"}` : approvalLabel ? ` | ${approvalLabel}` : ""}
                           </Text>
                         </>
                       );
@@ -3099,11 +3122,11 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    padding: 12,
+    padding: 8,
     borderRadius: 12,
     borderWidth: 1,
     marginTop: 12,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   dateNavButton: {
     padding: 8,
@@ -3313,20 +3336,20 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   scrollContent: {
-    paddingHorizontal: 20,
+    paddingHorizontal: 14,
   },
   navToggleWrap: {
     alignSelf: "flex-start",
     marginBottom: 10,
   },
   title: {
-    fontSize: 24,
+    fontSize: 21,
     fontFamily: "Inter_700Bold",
     letterSpacing: -0.4,
   },
   subtitle: {
     marginTop: 4,
-    marginBottom: 14,
+    marginBottom: 10,
     fontFamily: "Inter_400Regular",
     fontSize: 13,
   },
@@ -3338,8 +3361,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 10,
-    marginBottom: 12,
+    marginBottom: 9,
   },
+  activeShiftBanner: { borderWidth: 1, borderRadius: 14, padding: 11, marginBottom: 9, flexDirection: "row", alignItems: "center", gap: 10 },
+  activeShiftCopy: { flex: 1, gap: 2 },
+  activeShiftEyebrow: { fontFamily: "Inter_700Bold", fontSize: 9, letterSpacing: 0.8 },
+  activeShiftTitle: { fontFamily: "Inter_700Bold", fontSize: 14 },
+  activeShiftHint: { fontFamily: "Inter_400Regular", fontSize: 10.5, lineHeight: 14 },
+  activeShiftCheckout: { minHeight: 38, borderRadius: 10, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
+  activeShiftCheckoutText: { color: "#fff", fontFamily: "Inter_700Bold", fontSize: 12 },
   bannerText: {
     fontFamily: "Inter_600SemiBold",
     fontSize: 13,
@@ -3391,11 +3421,11 @@ const styles = StyleSheet.create({
   adminNoticePanel: {
     borderWidth: 1,
     borderRadius: 16,
-    padding: 16,
+    padding: 11,
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   adminNoticeIcon: {
     width: 44,
@@ -3476,7 +3506,7 @@ const styles = StyleSheet.create({
   },
   adminAttendanceRow: {
     paddingHorizontal: 12,
-    paddingVertical: 11,
+    paddingVertical: 8,
     flexDirection: "row",
     alignItems: "center",
     gap: 10,

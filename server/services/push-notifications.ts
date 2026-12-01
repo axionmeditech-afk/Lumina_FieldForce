@@ -8,6 +8,7 @@ export type PushPayload = {
   title: string;
   body: string;
   data?: Record<string, string | number | boolean | null>;
+  categoryId?: string;
 };
 
 export type PushSendResult = {
@@ -194,6 +195,7 @@ async function sendExpoPushTokens(pool: Pool, rawTokens: string[], payload: Push
           sound: "default",
           priority: "high",
           channelId: "employee_alerts",
+          ...(payload.categoryId ? { categoryId: payload.categoryId } : {}),
         }))),
         signal: controller.signal,
       });

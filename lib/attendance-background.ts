@@ -57,7 +57,7 @@ function serializeTask<T>(action: () => Promise<T>): Promise<T> {
 }
 
 async function available() {
-  if (Platform.OS === "web" || Constants.appOwnership === "expo") return false;
+  if (Platform.OS === "web" || Constants.appOwnership === "expo" || Constants.expoGoConfig != null) return false;
   try {
     return await TaskManager.isAvailableAsync();
   } catch {
@@ -542,6 +542,9 @@ export async function reconcileAttendanceGeofence() {
   if (!active) {
     const user = await getCurrentUser();
     if (!user) { await stopAttendanceGeofence(); return; }
+    // A server-side shift cutoff may close attendance while the app is asleep.
+    // Retire the old native exit watcher before arming check-in readiness.
+    await stopAttendanceGeofence();
     await startCheckInReadinessGeofences(await getUserGeofences(user.id));
     return;
   }

@@ -34,7 +34,7 @@ export async function syncAttendanceWithDolibarr(
   const payload = {
     user_id: attendance.userId,
     user_name: attendance.userName,
-    check_time: attendance.timestampServer ?? attendance.timestamp,
+    check_time: attendance.actionSource === "shift_cutoff" ? attendance.timestamp : attendance.timestampServer ?? attendance.timestamp,
     geofence_id: attendance.geofenceId ?? null,
     geofence_name: attendance.geofenceName ?? null,
     latitude: attendance.location?.lat ?? null,

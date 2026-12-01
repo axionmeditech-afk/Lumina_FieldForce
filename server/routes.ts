@@ -43,6 +43,8 @@ import {
   registerFieldTrackingRoutes,
 } from "@/server/routes/field-tracking.routes";
 import { registerPushNotificationRoutes } from "@/server/routes/push-notifications.routes";
+import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts.routes";
+import { ensureAttendanceShiftTables, normalizeWorkspaceShift, startAttendanceShiftScheduler, workspaceShiftForUser } from "@/server/services/attendance-shifts";
 
 
 type AdminWsClientMeta = {
@@ -1435,6 +1437,10 @@ async function ensureAttendanceTable(): Promise<void> {
     "company_id",
     "timestamp",
   ]);
+  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS event_status VARCHAR(48) NOT NULL DEFAULT 'normal' AFTER approval_comment");
+  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS action_source VARCHAR(48) NULL AFTER event_status");
+  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS requires_review TINYINT(1) NOT NULL DEFAULT 0 AFTER action_source");
+  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS close_reason VARCHAR(255) NULL AFTER requires_review");
   attendanceTableEnsured = true;
 }
 
@@ -1475,6 +1481,10 @@ function mapAttendanceRow(row: any): AttendanceRecord {
     approvalReviewedByName: row.approval_reviewed_by_name ? String(row.approval_reviewed_by_name) : null,
     approvalReviewedAt: row.approval_reviewed_at ? toIsoTimestamp(row.approval_reviewed_at, new Date().toISOString()) : null,
     approvalComment: row.approval_comment ? String(row.approval_comment) : null,
+    eventStatus: row.event_status === "auto_closed_needs_review" ? "auto_closed_needs_review" : "normal",
+    actionSource: row.action_source || undefined,
+    requiresReview: Boolean(row.requires_review),
+    closeReason: row.close_reason ? String(row.close_reason) : null,
   };
 }
 
@@ -1494,8 +1504,8 @@ async function insertAttendanceInMySql(record: AttendanceRecord): Promise<void> 
       id, user_id, user_name, company_id, type, timestamp, timestamp_server, lat, lng,
       geofence_id, geofence_name, photo_url, device_id, is_inside_geofence, source, notes,
       photo, approval_status, approval_reviewed_by_id, approval_reviewed_by_name, approval_reviewed_at,
-      approval_comment
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      approval_comment, event_status, action_source, requires_review, close_reason
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       user_id = VALUES(user_id),
       user_name = VALUES(user_name),
@@ -1517,7 +1527,11 @@ async function insertAttendanceInMySql(record: AttendanceRecord): Promise<void> 
       approval_reviewed_by_id = VALUES(approval_reviewed_by_id),
       approval_reviewed_by_name = VALUES(approval_reviewed_by_name),
       approval_reviewed_at = VALUES(approval_reviewed_at),
-      approval_comment = VALUES(approval_comment)`,
+      approval_comment = VALUES(approval_comment),
+      event_status = VALUES(event_status),
+      action_source = VALUES(action_source),
+      requires_review = VALUES(requires_review),
+      close_reason = VALUES(close_reason)`,
     [
       record.id,
       record.userId,
@@ -1541,6 +1555,10 @@ async function insertAttendanceInMySql(record: AttendanceRecord): Promise<void> 
       record.approvalReviewedByName ?? null,
       record.approvalReviewedAt ? toSqlTimestamp(record.approvalReviewedAt) : null,
       record.approvalComment ?? null,
+      record.eventStatus ?? "normal",
+      record.actionSource ?? (record.type === "checkout" ? "user" : null),
+      record.requiresReview ? 1 : 0,
+      record.closeReason ?? null,
     ]
   );
 }
@@ -2045,6 +2063,7 @@ function companyProfileFromRow(row: any): CompanyProfile {
     attendanceZoneLabel:
       normalizeWhitespace(String(row?.attendance_zone_label || `${name} Attendance Zone`)) ||
       `${name} Attendance Zone`,
+    attendanceShift: normalizeWorkspaceShift((() => { try { return JSON.parse(String(row?.attendance_shift_json || "null")); } catch { return null; } })()),
     createdAt: row?.created_at ? toIsoTimestamp(row.created_at, nowIso) : nowIso,
     updatedAt: row?.updated_at ? toIsoTimestamp(row.updated_at, nowIso) : nowIso,
   };
@@ -2066,6 +2085,7 @@ function normalizeCompanyProfilePayload(input: Partial<CompanyProfile>): Company
     attendanceZoneLabel:
       normalizeWhitespace(input.attendanceZoneLabel || `${name} Attendance Zone`) ||
       `${name} Attendance Zone`,
+    attendanceShift: normalizeWorkspaceShift(input.attendanceShift),
     createdAt: input.createdAt || nowIso,
     updatedAt: input.updatedAt || nowIso,
   };
@@ -2101,6 +2121,7 @@ async function ensureCompaniesTableInMySql(): Promise<void> {
       support_email VARCHAR(191) NOT NULL DEFAULT 'support@company.com',
       support_phone VARCHAR(64) NOT NULL DEFAULT '',
       attendance_zone_label VARCHAR(191) NOT NULL DEFAULT 'Main Branch',
+      attendance_shift_json TEXT NULL,
       created_at DATETIME NOT NULL,
       updated_at DATETIME NOT NULL,
       PRIMARY KEY (id),
@@ -2108,6 +2129,7 @@ async function ensureCompaniesTableInMySql(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
   );
   try { await conn.execute("ALTER TABLE lff_companies ADD COLUMN weekend_days VARCHAR(255) DEFAULT '[0]'"); } catch(e) {}
+  await conn.execute("ALTER TABLE lff_companies ADD COLUMN IF NOT EXISTS attendance_shift_json TEXT NULL");
   companiesTableEnsured = true;
 }
 
@@ -2119,8 +2141,8 @@ async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<Com
   await conn.execute(
     `INSERT INTO lff_companies (
       id, name, legal_name, industry, headquarters, primary_branch, support_email, support_phone,
-      attendance_zone_label, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      attendance_zone_label, attendance_shift_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       name = VALUES(name),
       legal_name = VALUES(legal_name),
@@ -2130,6 +2152,7 @@ async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<Com
       support_email = VALUES(support_email),
       support_phone = VALUES(support_phone),
       attendance_zone_label = VALUES(attendance_zone_label),
+      attendance_shift_json = VALUES(attendance_shift_json),
       updated_at = VALUES(updated_at)`,
     [
       normalized.id,
@@ -2141,6 +2164,7 @@ async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<Com
       normalized.supportEmail,
       normalized.supportPhone,
       normalized.attendanceZoneLabel,
+      JSON.stringify(normalized.attendanceShift),
       normalized.createdAt.slice(0, 19).replace("T", " "),
       normalized.updatedAt.slice(0, 19).replace("T", " "),
     ]
@@ -2175,7 +2199,7 @@ async function listCompanyProfilesFromMySqlRaw(): Promise<CompanyProfile[]> {
   const conn = await getMySqlPool();
   const [rows] = await conn.query<any[]>(
     `SELECT id, name, legal_name, industry, headquarters, primary_branch, support_email,
-            support_phone, attendance_zone_label, created_at, updated_at
+            support_phone, attendance_zone_label, attendance_shift_json, created_at, updated_at
      FROM lff_companies
      ORDER BY created_at DESC, name ASC`
   );
@@ -3365,6 +3389,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
     insertNotificationInMySql,
   });
 
+  registerAttendanceShiftRoutes(app, {
+    requireAuth,
+    requireRoles,
+    resolveRequestCompanyId,
+    getMySqlPool,
+    getRequestUser,
+    normalizeCompanyIds,
+    listCompanyProfilesFromMySqlRaw,
+    listEmployeesFromMySql,
+    findActiveAttendanceInMySql,
+  });
+
   registerAttendanceActionRoutes(app, {
     getMySqlPool,
     getGeofenceById,
@@ -3404,6 +3440,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   registerAttendanceRoutes(app, {
+    getMySqlPool,
+    getAttendanceByIdFromMySql,
+    syncApprovedAttendance: async (record: AttendanceRecord) => {
+      const config = await resolveDolibarrConfigForUser(record.userId);
+      await syncAttendanceWithDolibarr(record, config);
+    },
+    broadcastAttendanceUpdate,
     findActiveAttendanceInMySql,
     requireAuth,
     firstString,
@@ -3448,7 +3491,46 @@ export async function registerRoutes(app: Express): Promise<Server> {
     forceDolibarrAdminPrivilegesForUserIdentity,
   });
 
+  if (isMySqlStateEnabled()) {
+    await ensureAttendanceTable();
+    await ensureAttendanceShiftTables(await getMySqlPool());
+  }
+
   const httpServer = createServer(app);
+  const stopShiftScheduler = isMySqlStateEnabled()
+    ? startAttendanceShiftScheduler(await getMySqlPool(), async () => {
+        const [companies, employeeRows] = await Promise.all([listCompanyProfilesFromMySqlRaw(), listEmployeesFromMySql()]);
+        const settingsByCompany = new Map(companies.map((profile) => [profile.id, normalizeWorkspaceShift(profile.attendanceShift)]));
+        return employeeRows.flatMap((value) => {
+          const employee = value as Record<string, unknown>;
+          const companyId = String(employee.companyId || "").trim();
+          const userId = String(employee.id || "").trim();
+          const settings = settingsByCompany.get(companyId);
+          if (!companyId || !userId || !settings?.active || employee.role === "admin") return [];
+          return [workspaceShiftForUser(companyId, userId, String(employee.name || "Employee"), settings)];
+        });
+      }, async (shift, date, cutoff, activeId) => {
+        return withAttendanceLock(shift.userId, async () => {
+          const active = await findActiveAttendanceInMySql(shift.userId);
+          if (!active || active.id !== activeId || active.companyId !== shift.companyId || Date.parse(active.timestamp) > cutoff.getTime()) return null;
+          const timestamp = cutoff.toISOString();
+          const id = createHash("sha256").update(`shift-auto-close:${active.id}:${date}`).digest("hex");
+          const reason = `Missing employee checkout. Shift cutoff ${timestamp}; closed by server at ${new Date().toISOString()}.`;
+          const record: AttendanceRecord = {
+            id, userId: active.userId, userName: active.userName, companyId: active.companyId,
+            type: "checkout", timestamp, timestampServer: new Date().toISOString(),
+            location: active.location, geofenceId: active.geofenceId, geofenceName: active.geofenceName,
+            deviceId: active.deviceId, isInsideGeofence: false, source: "manual", notes: reason,
+            approvalStatus: "pending", eventStatus: "auto_closed_needs_review", actionSource: "shift_cutoff",
+            requiresReview: true, closeReason: reason,
+          };
+          await insertAttendanceInMySql(record);
+          try { broadcastAttendanceUpdate(record); } catch { /* saved already */ }
+          return record;
+        });
+      })
+    : () => undefined;
+  httpServer.once("close", stopShiftScheduler);
   const wss = new WebSocketServer({ noServer: true });
 
   httpServer.on("upgrade", async (request, socket, head) => {

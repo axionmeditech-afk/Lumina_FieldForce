@@ -23,9 +23,50 @@ export type AttendanceRouteDeps = {
   normalizeCompanyIds: (value: unknown) => string[];
   resolveRequestCompanyId: (req: any) => Promise<string | null>;
   defaultCompanyId: string;
+  getMySqlPool: () => Promise<any>;
+  getAttendanceByIdFromMySql: (id: string) => Promise<AttendanceRecord | null>;
+  syncApprovedAttendance: (record: AttendanceRecord) => Promise<void>;
+  broadcastAttendanceUpdate: (record: AttendanceRecord) => void;
 };
 
 export function registerAttendanceRoutes(app: Express, deps: AttendanceRouteDeps) {
+  app.patch("/api/attendance/:id/approval", deps.requireAuth, async (req: any, res) => {
+    try {
+      if (!["admin", "hr", "manager"].includes(req.auth?.role || "")) { res.status(403).json({ message: "Attendance review access is required." }); return; }
+      const status = req.body?.status === "approved" || req.body?.status === "rejected" ? req.body.status : null;
+      if (!status) { res.status(400).json({ message: "Choose approved or rejected." }); return; }
+      const existing = await deps.getAttendanceByIdFromMySql(String(req.params.id || ""));
+      if (!existing) { res.status(404).json({ message: "Attendance record not found." }); return; }
+      if (existing.actionSource === "shift_cutoff" && !["admin", "hr"].includes(req.auth?.role || "")) {
+        res.status(403).json({ message: "HR approval is required for an auto-closed checkout." }); return;
+      }
+      const reviewer = deps.getRequestUser(req);
+      const permittedCompanies = new Set(deps.normalizeCompanyIds(reviewer?.companyIds || (reviewer?.companyId ? [reviewer.companyId] : [])));
+      if (req.auth?.role !== "admin" && (!existing.companyId || !permittedCompanies.has(existing.companyId))) {
+        res.status(403).json({ message: "Workspace access denied." }); return;
+      }
+      if (existing.approvalStatus !== "pending") { res.status(409).json({ message: "Attendance has already been reviewed." }); return; }
+      const reviewerName = String(reviewer?.name || req.auth?.email || "Reviewer").slice(0, 191);
+      const comment = String(req.body?.comment || "").slice(0, 2000) || null;
+      const pool = await deps.getMySqlPool();
+      const [result] = await pool.execute(
+        `UPDATE lff_attendance SET approval_status=?, approval_reviewed_by_id=?, approval_reviewed_by_name=?, approval_reviewed_at=NOW(), approval_comment=?, requires_review=CASE WHEN ?='approved' THEN 0 ELSE requires_review END WHERE id=? AND approval_status='pending'`,
+        [status, String(req.auth?.sub || ""), reviewerName, comment, status, existing.id],
+      );
+      if (!Number((result as any).affectedRows || 0)) { res.status(409).json({ message: "Attendance has already been reviewed." }); return; }
+      const updated = await deps.getAttendanceByIdFromMySql(existing.id);
+      if (!updated) { res.status(503).json({ message: "Attendance review was saved but cannot be reloaded." }); return; }
+      res.json(updated);
+      try { deps.broadcastAttendanceUpdate(updated); } catch { /* review is saved */ }
+      if (status === "approved" && updated.actionSource === "shift_cutoff") {
+        void deps.syncApprovedAttendance(updated).catch((error) => console.warn("[attendance] approved auto-close sync failed", error));
+      }
+    } catch (error) {
+      console.error("[attendance] review failed", error);
+      if (!res.headersSent) res.status(503).json({ message: "Unable to review attendance right now." });
+    }
+  });
+
   app.get("/api/attendance/status", deps.requireAuth, async (req, res) => {
     const userId = req.auth!.sub;
     const date = typeof req.query.date === "string" ? req.query.date : toMumbaiDateKey(new Date());

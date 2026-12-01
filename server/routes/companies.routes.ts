@@ -1,5 +1,16 @@
 import type { Express } from "express";
 import type { CompanyProfile } from "@/lib/types";
+import { z } from "zod";
+
+const workspaceShiftSchema = z.object({
+  active: z.boolean(),
+  startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  workingDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).refine((days) => new Set(days).size === days.length),
+  checkInReminderMinutes: z.number().int().min(10).max(60),
+  checkoutReminderMinutes: z.number().int().min(1).max(60),
+  autoCloseMinutes: z.number().int().min(30).max(720),
+});
 
 export type CompanyRouteDeps = Record<string, any>;
 
@@ -47,6 +58,9 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
       return;
     }
     const body = (req.body || {}) as Partial<CompanyProfile>;
+    if (body.attendanceShift && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
+      res.status(400).json({ message: "Invalid workspace shift settings." }); return;
+    }
     const requestedName = normalizeWhitespace(typeof body.name === "string" ? body.name : "");
     if (!requestedName) {
       res.status(400).json({ message: "Company name is required." });
@@ -57,7 +71,7 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
       const conn = await getMySqlPool();
       const [existingRows] = await conn.query(
         `SELECT id, name, legal_name, industry, headquarters, primary_branch, support_email,
-                support_phone, attendance_zone_label, created_at, updated_at
+                support_phone, attendance_zone_label, attendance_shift_json, created_at, updated_at
          FROM lff_companies
          WHERE LOWER(TRIM(name)) = ?
          LIMIT 1`,
@@ -132,6 +146,10 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
     if (!companyId) {
       res.status(400).json({ message: "Company id is required." });
       return;
+    }
+    const body = (req.body || {}) as Partial<CompanyProfile>;
+    if (body.attendanceShift && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
+      res.status(400).json({ message: "Invalid workspace shift settings." }); return;
     }
     try {
       const companies = await listCompaniesFromMySql();
