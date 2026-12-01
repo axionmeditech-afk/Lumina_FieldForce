@@ -13,7 +13,7 @@ function parseCompanyIds(value: unknown): string[] {
   }
 }
 
-async function ensureTable(pool: Pool): Promise<void> {
+export async function ensureUserWorkspaceAccessTable(pool: Pool): Promise<void> {
   if (!tableReady) {
     tableReady = pool.execute(`CREATE TABLE IF NOT EXISTS lff_user_workspace_access (
     user_id VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -29,7 +29,7 @@ async function ensureTable(pool: Pool): Promise<void> {
 }
 
 export async function getUserWorkspaceAccess(pool: Pool, userId: string): Promise<UserWorkspaceAccess | null> {
-  await ensureTable(pool);
+  await ensureUserWorkspaceAccessTable(pool);
   const [rows] = await pool.query<any[]>(
     "SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id = ? LIMIT 1",
     [userId],
@@ -38,14 +38,14 @@ export async function getUserWorkspaceAccess(pool: Pool, userId: string): Promis
 }
 
 export async function listUserWorkspaceAccess(pool: Pool): Promise<Map<string, string[]>> {
-  await ensureTable(pool);
+  await ensureUserWorkspaceAccessTable(pool);
   const [rows] = await pool.query<any[]>("SELECT user_id, company_ids_json FROM lff_user_workspace_access");
   return new Map(rows.map((row) => [String(row.user_id), parseCompanyIds(row.company_ids_json)]));
 }
 
 export async function saveUserWorkspaceAccess(pool: Pool, userId: string, companyIds: string[], actorId: string): Promise<void> {
   if (!userId || !companyIds.length) throw new Error("A user and at least one workspace are required.");
-  await ensureTable(pool);
+  await ensureUserWorkspaceAccessTable(pool);
   await pool.execute(
     `INSERT INTO lff_user_workspace_access (user_id, company_ids_json, updated_by) VALUES (?, ?, ?)
      ON DUPLICATE KEY UPDATE company_ids_json = VALUES(company_ids_json), updated_by = VALUES(updated_by), updated_at = NOW(3)`,
@@ -59,6 +59,6 @@ export async function saveUserWorkspaceAccess(pool: Pool, userId: string, compan
 
 export async function deleteUserWorkspaceAccess(pool: Pool, userId: string): Promise<void> {
   if (!userId) return;
-  await ensureTable(pool);
+  await ensureUserWorkspaceAccessTable(pool);
   await pool.execute("DELETE FROM lff_user_workspace_access WHERE user_id = ?", [userId]);
 }
