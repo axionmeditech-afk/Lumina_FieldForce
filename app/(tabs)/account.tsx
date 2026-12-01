@@ -99,9 +99,6 @@ export default function Account() {
 
           <View style={styles.titleBlock}>
             <Text style={[styles.title, { color: colors.text }]}>Account & Access</Text>
-            <Text style={[styles.titleSubtitle, { color: colors.textSecondary }]}>
-              Profile, company and access controls
-            </Text>
           </View>
 
           <View style={styles.greetingRow}>
@@ -305,11 +302,6 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_700Bold",
     fontSize: 23,
     letterSpacing: -0.5,
-  },
-  titleSubtitle: {
-    fontFamily: "Inter_500Medium",
-    fontSize: 13,
-    lineHeight: 18,
   },
   name: {
     fontFamily: "Inter_700Bold",

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useAuth } from "@/contexts/AuthContext";
 import { useAppTheme } from "@/contexts/ThemeContext";
@@ -82,8 +82,9 @@ export function EmployeeAccessPanel() {
   const [selectedRoleByEmployee, setSelectedRoleByEmployee] = useState<Record<string, UserRole>>({});
   const [selectedCompanyIdsByEmployee, setSelectedCompanyIdsByEmployee] = useState<Record<string, string[]>>({});
   const [autoCheckoutPolicies, setAutoCheckoutPolicies] = useState<Record<string, boolean>>({});
+  const [autoCheckoutDrafts, setAutoCheckoutDrafts] = useState<Record<string, boolean>>({});
   const [autoCheckoutPoliciesLoaded, setAutoCheckoutPoliciesLoaded] = useState(false);
-  const [savingAutoCheckoutId, setSavingAutoCheckoutId] = useState<string | null>(null);
+  const loadSequence = useRef(0);
   const [busy, setBusy] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -99,6 +100,7 @@ export function EmployeeAccessPanel() {
 
   const load = useCallback(async () => {
     if (!isAdmin) return;
+    const sequence = ++loadSequence.current;
     setBusy(true);
     setError("");
     try {
@@ -126,6 +128,7 @@ export function EmployeeAccessPanel() {
           geofenceGroups.flat().map((zone) => [zone.id, zone] as const),
         ).values(),
       );
+      if (sequence !== loadSequence.current) return;
       setRequests(pending);
       setCompanies(companyList);
       setEmployees(employeeList);
@@ -192,10 +195,11 @@ export function EmployeeAccessPanel() {
         return next;
       });
     } catch (event) {
+      if (sequence !== loadSequence.current) return;
       setAutoCheckoutPoliciesLoaded(false);
       setError(event instanceof Error ? event.message : "Unable to load pending registrations.");
     } finally {
-      setBusy(false);
+      if (sequence === loadSequence.current) setBusy(false);
     }
   }, [activeCompanyId, isAdmin]);
 
@@ -245,19 +249,13 @@ export function EmployeeAccessPanel() {
     });
   };
 
-  const toggleAutoCheckout = async (employee: DolibarrUser) => {
+  const toggleAutoCheckout = (employee: DolibarrUser) => {
     const id = getEmployeeId(employee);
-    if (!id || !autoCheckoutPoliciesLoaded || savingAutoCheckoutId) return;
-    const enabled = !(autoCheckoutPolicies[id] ?? true);
-    setSavingAutoCheckoutId(id);
-    try {
-      await saveAdminAutoCheckoutPolicyRemote(id, enabled);
-      setAutoCheckoutPolicies((current) => ({ ...current, [id]: enabled }));
-    } catch (event) {
-      Alert.alert("Auto-checkout update failed", event instanceof Error ? event.message : "Please retry.");
-    } finally {
-      setSavingAutoCheckoutId(null);
-    }
+    if (!id || !autoCheckoutPoliciesLoaded || savingAccessId) return;
+    setAutoCheckoutDrafts((current) => ({
+      ...current,
+      [id]: !(current[id] ?? autoCheckoutPolicies[id] ?? true),
+    }));
   };
 
   const review = async (request: UserAccessRequest, action: "approved" | "rejected") => {
@@ -336,6 +334,7 @@ export function EmployeeAccessPanel() {
     const name = getEmployeeName(employee);
     const employeeKey = id || email;
     const role = selectedRoleByEmployee[employeeKey] || getEmployeeRole(employee);
+    const autoCheckoutEnabled = autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true;
     const companyIds = selectedCompanyIdsByEmployee[employeeKey] || [];
     const validCompanyIds = Array.from(new Set(companyIds.filter((companyId) => companyById.has(companyId))));
     if (!employeeKey) {
@@ -346,10 +345,17 @@ export function EmployeeAccessPanel() {
       Alert.alert("Company required", "Select at least one company before saving access.");
       return;
     }
+    if (!autoCheckoutPoliciesLoaded) {
+      Alert.alert("Settings unavailable", "Refresh the page before saving access and auto-checkout.");
+      return;
+    }
     const performSave = async () => {
       if (savingAccessId) return;
+      // Discard any older roster/policy response started before this save.
+      ++loadSequence.current;
       setSavingAccessId(employeeKey);
       try {
+        await saveAdminAutoCheckoutPolicyRemote(id, autoCheckoutEnabled);
         await updateUserAccessRemote(id || email, {
           email,
           login: employee.login ? String(employee.login) : null,
@@ -357,9 +363,25 @@ export function EmployeeAccessPanel() {
           role,
           companyIds: validCompanyIds,
         });
+        const savedPolicies = await getAdminAutoCheckoutPoliciesRemote();
+        if (savedPolicies[id] !== autoCheckoutEnabled) {
+          throw new Error("Auto-checkout changed during access save. Please retry.");
+        }
+        setAutoCheckoutPolicies(savedPolicies);
+        setAutoCheckoutDrafts((current) => {
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+        setSelectedRoleByEmployee((current) => {
+          const next = { ...current };
+          delete next[employeeKey];
+          return next;
+        });
         await Promise.all([load(), refreshSession()]);
       } catch (event) {
         Alert.alert("Access update failed", event instanceof Error ? event.message : "Please retry.");
+        await load();
       } finally {
         setSavingAccessId(null);
       }
@@ -443,9 +465,6 @@ export function EmployeeAccessPanel() {
         </View>
         <View style={styles.headerCopy}>
           <Text style={[styles.title, { color: colors.text }]}>Employee Registrations</Text>
-          <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-            Approve sign-ups, assign role, and attach company access.
-          </Text>
         </View>
       </View>
 
@@ -570,9 +589,6 @@ export function EmployeeAccessPanel() {
       <View style={styles.subHeaderRow}>
         <View style={styles.headerCopy}>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>Current Employees</Text>
-          <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-            Update role, workspace access, device reset, and employee removal.
-          </Text>
         </View>
         <Text style={[styles.countBadge, { color: colors.primary, backgroundColor: `${colors.primary}12` }]}>
           {managedEmployees.length}
@@ -597,7 +613,7 @@ export function EmployeeAccessPanel() {
         const isDeleting = deletingId === deleteKey;
         const isResetting = resettingId === deleteKey;
         const isSavingAccess = savingAccessId === deleteKey;
-        const autoCheckoutOn = autoCheckoutPoliciesLoaded && (autoCheckoutPolicies[id] ?? true);
+        const autoCheckoutOn = autoCheckoutPoliciesLoaded && (autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true);
         return (
           <View key={`${employee.companyId || company?.id || "company"}:${deleteKey}`} style={[styles.employeeCard, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
             <View style={styles.employeeTopRow}>
@@ -664,34 +680,28 @@ export function EmployeeAccessPanel() {
                 );
               })}
             </View>
-            <Text style={[styles.helperText, { color: colors.textSecondary }]}>
-              Saving access also syncs this employee with the selected workspace office geofences.
-            </Text>
-
             <View style={styles.autoCheckoutRow}>
               <View style={{ flex: 1 }}>
                 <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Auto-checkout</Text>
-                <Text style={[styles.helperText, { color: colors.textSecondary }]}>Controls geofence checkout and shift cutoff. Assigned tasks do not change it.</Text>
               </View>
               <Pressable
-                disabled={!autoCheckoutPoliciesLoaded || Boolean(savingAutoCheckoutId)}
-                onPress={() => void toggleAutoCheckout(employee)}
-                style={[styles.autoCheckoutToggle, { backgroundColor: autoCheckoutOn ? colors.success + "18" : colors.borderLight, opacity: !autoCheckoutPoliciesLoaded || savingAutoCheckoutId ? 0.6 : 1 }]}
+                disabled={!autoCheckoutPoliciesLoaded || Boolean(savingAccessId)}
+                onPress={() => toggleAutoCheckout(employee)}
+                style={[styles.autoCheckoutToggle, { backgroundColor: autoCheckoutOn ? colors.success + "18" : colors.borderLight, opacity: !autoCheckoutPoliciesLoaded || savingAccessId ? 0.6 : 1 }]}
               >
-                {savingAutoCheckoutId === id ? <ActivityIndicator size="small" color={colors.primary} /> :
-                  <Text style={{ color: autoCheckoutOn ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>
-                    {!autoCheckoutPoliciesLoaded ? "..." : autoCheckoutOn ? "ON" : "OFF"}
-                  </Text>}
+                <Text style={{ color: autoCheckoutOn ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>
+                  {!autoCheckoutPoliciesLoaded ? "..." : autoCheckoutOn ? "ON" : "OFF"}
+                </Text>
               </Pressable>
             </View>
 
             <View style={styles.actionRow}>
               <Pressable
-                disabled={Boolean(savingAccessId)}
+                disabled={Boolean(savingAccessId) || !autoCheckoutPoliciesLoaded}
                 onPress={() => saveEmployeeAccess(employee)}
                 style={({ pressed }) => [
                   styles.actionButton,
-                  { backgroundColor: colors.primary, opacity: savingAccessId || pressed ? 0.75 : 1 },
+                  { backgroundColor: colors.primary, opacity: savingAccessId || !autoCheckoutPoliciesLoaded || pressed ? 0.75 : 1 },
                 ]}
               >
                 {isSavingAccess ? (
@@ -757,9 +767,6 @@ export function EmployeeAccessPanel() {
       <View style={styles.subHeaderRow}>
         <View style={styles.headerCopy}>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>Office Geofence Assignments</Text>
-          <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-            Manual view for office GPS zones. Normal workspace access saves auto-sync these assignments.
-          </Text>
         </View>
         <Text style={[styles.countBadge, { color: colors.primary, backgroundColor: `${colors.primary}12` }]}>
           {geofences.length}
@@ -874,11 +881,6 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_700Bold",
     fontSize: 18,
   },
-  subtitle: {
-    fontFamily: "Inter_400Regular",
-    fontSize: 13,
-    lineHeight: 18,
-  },
   refreshButton: {
     minHeight: 38,
     borderRadius: 12,
@@ -957,12 +959,6 @@ const styles = StyleSheet.create({
   chipText: {
     fontFamily: "Inter_600SemiBold",
     fontSize: 12,
-  },
-  helperText: {
-    marginTop: -3,
-    fontFamily: "Inter_400Regular",
-    fontSize: 12,
-    lineHeight: 17,
   },
   actionRow: {
     flexDirection: "row",

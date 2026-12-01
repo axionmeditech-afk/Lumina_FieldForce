@@ -412,9 +412,6 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         </View>
         <View style={styles.headerCopy}>
           <Text style={[styles.title, { color: colors.text }]}>Company & Office Geofence</Text>
-          <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-            Create or edit a workspace and lock attendance to its office location.
-          </Text>
         </View>
       </View>
 
@@ -422,9 +419,6 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         <View style={[styles.editNotice, { borderColor: `${colors.primary}44`, backgroundColor: `${colors.primary}10` }]}>
           <View style={styles.editNoticeCopy}>
             <Text style={[styles.editNoticeTitle, { color: colors.text }]}>Editing workspace</Text>
-            <Text style={[styles.companyMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-              Changes update the workspace and its office geofence.
-            </Text>
           </View>
           <Pressable onPress={resetForm}>
             <Text style={[styles.linkText, { color: colors.primary }]}>Cancel</Text>
@@ -465,10 +459,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
       <View style={[styles.shiftBox, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.shiftHeader}>
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.shiftTitle, { color: colors.text }]}>Workspace attendance shift</Text>
-            <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Applies automatically to every employee assigned to this workspace.</Text>
-          </View>
+          <Text style={[styles.shiftTitle, { color: colors.text, flex: 1 }]}>Workspace attendance shift</Text>
           <Pressable onPress={() => setAttendanceShift((current) => ({ ...current, active: !current.active }))} style={[styles.shiftToggle, { backgroundColor: attendanceShift.active ? colors.success + "18" : colors.borderLight }]}>
             <Text style={{ color: attendanceShift.active ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>{attendanceShift.active ? "ON" : "OFF"}</Text>
           </Pressable>
@@ -481,7 +472,6 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         <View style={styles.shiftInputRow}>
           {([["Check-in reminder (+min)", "checkInReminderMinutes"], ["Checkout reminder (+min)", "checkoutReminderMinutes"], ["Auto-close (+min)", "autoCloseMinutes"]] as const).map(([label, key]) => <View key={key} style={styles.shiftField}><Text style={[styles.shiftLabel, { color: colors.textSecondary }]}>{label}</Text><TextInput value={String(attendanceShift[key])} onChangeText={(value) => setAttendanceShift((current) => ({ ...current, [key]: Number(value) }))} keyboardType="number-pad" maxLength={3} style={[styles.shiftInput, { color: colors.text, borderColor: colors.border }]} /></View>)}
         </View>
-        <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Checkout reminder is sent after shift end. Auto-close is marked for HR review, not a normal checkout.</Text>
       </View>
 
       <View style={styles.searchRow}>
@@ -648,18 +638,12 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_700Bold",
     fontSize: 18,
   },
-  subtitle: {
-    fontFamily: "Inter_400Regular",
-    fontSize: 13,
-    lineHeight: 18,
-  },
   formGrid: {
     gap: 10,
   },
   shiftBox: { borderWidth: 1, borderRadius: 14, padding: 12, gap: 10 },
   shiftHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
   shiftTitle: { fontFamily: "Inter_700Bold", fontSize: 13 },
-  shiftHelp: { fontFamily: "Inter_400Regular", fontSize: 11, lineHeight: 16 },
   shiftToggle: { minWidth: 42, minHeight: 28, borderRadius: 999, alignItems: "center", justifyContent: "center" },
   shiftInputRow: { flexDirection: "row", gap: 8 },
   shiftField: { flex: 1, gap: 4 },
