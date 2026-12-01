@@ -6,6 +6,7 @@ import { useAppTheme } from "@/contexts/ThemeContext";
 import {
   deleteUserRemote,
   getAdminAutoCheckoutPoliciesRemote,
+  getAdminTrackingPoliciesRemote,
   getAdminAccessRequests,
   getCompanyGeofences,
   getCompanyProfilesRemote,
@@ -13,6 +14,7 @@ import {
   resetUserSessionRemote,
   reviewAdminAccessRequest,
   saveAdminAutoCheckoutPolicyRemote,
+  saveAdminTrackingPolicyRemote,
   type DolibarrUser,
   updateGeofence,
   updateUserAccessRemote,
@@ -84,6 +86,9 @@ export function EmployeeAccessPanel() {
   const [autoCheckoutPolicies, setAutoCheckoutPolicies] = useState<Record<string, boolean>>({});
   const [autoCheckoutDrafts, setAutoCheckoutDrafts] = useState<Record<string, boolean>>({});
   const [autoCheckoutPoliciesLoaded, setAutoCheckoutPoliciesLoaded] = useState(false);
+  const [trackingPolicies, setTrackingPolicies] = useState<Record<string, boolean>>({});
+  const [trackingDrafts, setTrackingDrafts] = useState<Record<string, boolean>>({});
+  const [trackingPoliciesLoaded, setTrackingPoliciesLoaded] = useState(false);
   const loadSequence = useRef(0);
   const [busy, setBusy] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
@@ -104,11 +109,12 @@ export function EmployeeAccessPanel() {
     setBusy(true);
     setError("");
     try {
-      const [pending, companyList, employeeList, policies] = await Promise.all([
+      const [pending, companyList, employeeList, policies, tracking] = await Promise.all([
         getAdminAccessRequests("pending"),
         getCompanyProfilesRemote(),
         getUsersRemote({ allCompanies: true }),
         getAdminAutoCheckoutPoliciesRemote().catch(() => null),
+        getAdminTrackingPoliciesRemote().catch(() => null),
       ]);
       const geofenceCompanyIds = Array.from(
         new Set(
@@ -136,6 +142,9 @@ export function EmployeeAccessPanel() {
       setAutoCheckoutPolicies(policies || {});
       setAutoCheckoutPoliciesLoaded(Boolean(policies));
       if (!policies) setError("Auto-checkout settings could not be loaded. Check the server connection; switches are disabled until they load.");
+      setTrackingPolicies(tracking || {});
+      setTrackingPoliciesLoaded(Boolean(tracking));
+      if (!tracking) setError("Tracking settings could not be loaded. Check the server connection; switches are disabled until they load.");
       setGeofences(geofenceList);
       setSelectedRoleByRequest((current) => {
         const next = { ...current };
@@ -198,6 +207,7 @@ export function EmployeeAccessPanel() {
     } catch (event) {
       if (sequence !== loadSequence.current) return;
       setAutoCheckoutPoliciesLoaded(false);
+      setTrackingPoliciesLoaded(false);
       setError(event instanceof Error ? event.message : "Unable to load pending registrations.");
     } finally {
       if (sequence === loadSequence.current) setBusy(false);
@@ -256,6 +266,15 @@ export function EmployeeAccessPanel() {
     setAutoCheckoutDrafts((current) => ({
       ...current,
       [id]: !(current[id] ?? autoCheckoutPolicies[id] ?? true),
+    }));
+  };
+
+  const toggleTracking = (employee: DolibarrUser) => {
+    const id = getEmployeeId(employee);
+    if (!id || !trackingPoliciesLoaded || savingAccessId) return;
+    setTrackingDrafts((current) => ({
+      ...current,
+      [id]: !(current[id] ?? trackingPolicies[id] ?? true),
     }));
   };
 
@@ -336,6 +355,7 @@ export function EmployeeAccessPanel() {
     const employeeKey = id || email;
     const role = selectedRoleByEmployee[employeeKey] || getEmployeeRole(employee);
     const autoCheckoutEnabled = autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true;
+    const trackingEnabled = trackingDrafts[id] ?? trackingPolicies[id] ?? true;
     const companyIds = selectedCompanyIdsByEmployee[employeeKey] || [];
     const validCompanyIds = Array.from(new Set(companyIds.filter((companyId) => companyById.has(companyId))));
     if (!employeeKey) {
@@ -346,8 +366,8 @@ export function EmployeeAccessPanel() {
       Alert.alert("Company required", "Select at least one company before saving access.");
       return;
     }
-    if (!autoCheckoutPoliciesLoaded) {
-      Alert.alert("Settings unavailable", "Refresh the page before saving access and auto-checkout.");
+    if (!autoCheckoutPoliciesLoaded || !trackingPoliciesLoaded) {
+      Alert.alert("Settings unavailable", "Refresh the page before saving access and tracking settings.");
       return;
     }
     const performSave = async () => {
@@ -356,7 +376,6 @@ export function EmployeeAccessPanel() {
       ++loadSequence.current;
       setSavingAccessId(employeeKey);
       try {
-        await saveAdminAutoCheckoutPolicyRemote(id, autoCheckoutEnabled);
         await updateUserAccessRemote(id || email, {
           email,
           login: employee.login ? String(employee.login) : null,
@@ -364,12 +383,18 @@ export function EmployeeAccessPanel() {
           role,
           companyIds: validCompanyIds,
         });
-        const [savedPolicies, savedRosterRows] = await Promise.all([
+        await saveAdminAutoCheckoutPolicyRemote(id, autoCheckoutEnabled);
+        await saveAdminTrackingPolicyRemote(id, trackingEnabled);
+        const [savedPolicies, savedTrackingPolicies, savedRosterRows] = await Promise.all([
           getAdminAutoCheckoutPoliciesRemote(),
+          getAdminTrackingPoliciesRemote(),
           getUsersRemote({ allCompanies: true }),
         ]);
         if (savedPolicies[id] !== autoCheckoutEnabled) {
           throw new Error("Auto-checkout changed during access save. Please retry.");
+        }
+        if (savedTrackingPolicies[id] !== trackingEnabled) {
+          throw new Error("Tracking changed during access save. Please retry.");
         }
         const savedEmployee = coalesceEmployeeRoster(savedRosterRows).find((item) =>
           getEmployeeId(item) === id || (email && getEmployeeEmail(item) === email));
@@ -381,7 +406,13 @@ export function EmployeeAccessPanel() {
           throw new Error("Role access was not retained. Please retry; no success was reported.");
         }
         setAutoCheckoutPolicies(savedPolicies);
+        setTrackingPolicies(savedTrackingPolicies);
         setAutoCheckoutDrafts((current) => {
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+        setTrackingDrafts((current) => {
           const next = { ...current };
           delete next[id];
           return next;
@@ -631,6 +662,7 @@ export function EmployeeAccessPanel() {
         const isResetting = resettingId === deleteKey;
         const isSavingAccess = savingAccessId === deleteKey;
         const autoCheckoutOn = autoCheckoutPoliciesLoaded && (autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true);
+        const trackingOn = trackingPoliciesLoaded && (trackingDrafts[id] ?? trackingPolicies[id] ?? true);
         return (
           <View key={`${employee.companyId || company?.id || "company"}:${deleteKey}`} style={[styles.employeeCard, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
             <View style={styles.employeeTopRow}>
@@ -711,14 +743,30 @@ export function EmployeeAccessPanel() {
                 </Text>
               </Pressable>
             </View>
+            <View style={styles.autoCheckoutRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Live tracking during check-in</Text>
+              </View>
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: trackingOn, disabled: !trackingPoliciesLoaded || Boolean(savingAccessId) }}
+                disabled={!trackingPoliciesLoaded || Boolean(savingAccessId)}
+                onPress={() => toggleTracking(employee)}
+                style={[styles.autoCheckoutToggle, { backgroundColor: trackingOn ? colors.success + "18" : colors.borderLight, opacity: !trackingPoliciesLoaded || savingAccessId ? 0.6 : 1 }]}
+              >
+                <Text style={{ color: trackingOn ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>
+                  {!trackingPoliciesLoaded ? "..." : trackingOn ? "ON" : "OFF"}
+                </Text>
+              </Pressable>
+            </View>
 
             <View style={styles.actionRow}>
               <Pressable
-                disabled={Boolean(savingAccessId) || !autoCheckoutPoliciesLoaded}
+                disabled={Boolean(savingAccessId) || !autoCheckoutPoliciesLoaded || !trackingPoliciesLoaded}
                 onPress={() => saveEmployeeAccess(employee)}
                 style={({ pressed }) => [
                   styles.actionButton,
-                  { backgroundColor: colors.primary, opacity: savingAccessId || !autoCheckoutPoliciesLoaded || pressed ? 0.75 : 1 },
+                  { backgroundColor: colors.primary, opacity: savingAccessId || !autoCheckoutPoliciesLoaded || !trackingPoliciesLoaded || pressed ? 0.75 : 1 },
                 ]}
               >
                 {isSavingAccess ? (

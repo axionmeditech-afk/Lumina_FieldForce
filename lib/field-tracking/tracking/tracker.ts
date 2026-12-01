@@ -2,6 +2,7 @@ import * as Crypto from 'expo-crypto';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { AppState, PermissionsAndroid, Platform, type AppStateStatus } from 'react-native';
+import { getCurrentPositionWithTimeout } from '@/lib/location-service';
 import {
   resumeAttendanceWatchdogAfterFieldTracking,
   suspendAttendanceWatchdogForFieldTracking,
@@ -47,6 +48,22 @@ async function requestPermissions() {
     await Location.requestBackgroundPermissionsAsync();
   }
   return readFieldPermissions();
+}
+
+/** Check every prerequisite before attendance is committed. */
+export async function prepareFieldTrackingForCheckIn(): Promise<void> {
+  if (fieldTrackingConfig.isExpoGo) {
+    throw new Error('Expo Go cannot keep tracking after the app closes. Install the latest development or production build before checking in.');
+  }
+  const permissions = await requestPermissions();
+  if (!permissions.locationServicesEnabled) throw new Error('Turn on device location before checking in.');
+  if (!permissions.precisePermission) throw new Error('Allow precise location before checking in.');
+  if (permissions.backgroundCapable && !permissions.backgroundPermission) {
+    throw new Error('Allow background location (all the time) before checking in.');
+  }
+  if (!permissions.backgroundCapable) {
+    throw new Error('This app build cannot run background tracking. Install the latest build.');
+  }
 }
 
 async function getInitialFix(): Promise<Location.LocationObject> {
@@ -117,7 +134,10 @@ function installExpoGoLifecycle() {
 }
 
 function startSyncTimer() {
-  if (!syncTimer) syncTimer = setInterval(() => void syncFieldOutbox(), fieldTrackingConfig.syncIntervalMs);
+  if (!syncTimer) syncTimer = setInterval(() => {
+    void syncFieldOutbox();
+    void maybeSendFieldHeartbeat();
+  }, fieldTrackingConfig.syncIntervalMs);
 }
 
 function stopSyncTimer() {
@@ -150,8 +170,8 @@ async function startNativeTask(): Promise<void> {
       pausesUpdatesAutomatically: false,
       showsBackgroundLocationIndicator: true,
       foregroundService: {
-        notificationTitle: 'Attendance auto-checkout active',
-        notificationBody: 'Lumina is watching your office boundary during this active check-in.',
+        notificationTitle: 'Work shift location tracking active',
+        notificationBody: 'Your route is recorded while you are checked in.',
         notificationColor: '#1769D2',
         killServiceOnDestroy: false,
       },
@@ -248,14 +268,16 @@ export async function startFieldTracking(
   }
 }
 
-export async function stopFieldTracking(employeeId?: string): Promise<void> {
+export async function stopFieldTracking(employeeId?: string, captureFinalLocation = true): Promise<void> {
   const session = await getActiveSession(employeeId);
   if (!session) return;
   await setState('tracker_state', 'stopping');
   await setState('tracking_runtime_state', 'stopping');
   await stopNativeTrackingProducer();
   await waitForFieldCaptures();
-  const finalLocation = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }).catch(() => null);
+  const finalLocation = captureFinalLocation
+    ? await getCurrentPositionWithTimeout({ accuracy: Location.Accuracy.High }, 8_000).catch(() => null)
+    : null;
   if (finalLocation) await persistFieldLocation(finalLocation);
   await waitForFieldCaptures();
   await completeActiveSession(new Date().toISOString(), session.employeeId);

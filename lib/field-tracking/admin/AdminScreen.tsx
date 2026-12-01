@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { trackingGaps } from '../route-gaps';
 import { StyleSheet, Text, View, Pressable, ActivityIndicator, ScrollView } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -7,13 +8,15 @@ import { StatusDot } from '../components/Primitives';
 import { BottomSheet } from '../components/BottomSheet';
 import { useLiveRoute } from './useLiveRoute';
 import { formatDistance, formatDuration } from '../geo';
-import type { FieldSessionKpis, FieldTrackingDaySummary, HaltRecord } from '../types';
+import type { Coordinate, FieldSessionKpis, FieldTrackingDaySummary, HaltRecord } from '../types';
 import { useAuth } from '@/contexts/AuthContext';
+
+const EMPTY_ROUTE: Coordinate[] = [];
 
 export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
   const { company, user } = useAuth();
   const {
-    employee, employees, points, connectionState, error, serverHealth, kpis, kpiState,
+    employee, employees, points, attendanceEvents, connectionState, error, serverHealth, kpis, kpiState,
     refresh, selectEmployee, selectedDate, selectDate, calendarMonth, selectMonth,
     calendarDays, calendarState, viewingLive,
   } = useLiveRoute(company?.id ?? user?.companyId ?? null, user?.role === 'admin');
@@ -30,6 +33,22 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
       : employee?.status === 'stale' ? 'Last known location · GPS offline'
         : employee?.status === 'waiting' ? 'Checked in · waiting for first GPS' : 'Location tracking offline';
   const selectedDateLabel = formatSelectedDate(selectedDate);
+  const gpsGaps = useMemo(() => trackingGaps(points), [points]);
+  const trackingDiagnosis = !employee?.attendanceActive
+    ? 'Not checked in. Select a past date to review its route.'
+    : !employee.trackingEnabled
+      ? 'Live tracking is OFF for this user in Account & Access.'
+    : !employee.trackingActive
+      ? 'No tracking session: tracker did not start, or the device is unavailable.'
+      : (employee.heartbeatGapSeconds ?? Infinity) > 300
+        ? 'App/background task is not reporting. Check device permissions, battery restrictions or connection.'
+        : employee.pendingPoints > 0
+          ? 'Phone has GPS points waiting to upload. Check network or server sync.'
+          : (employee.locationGapSeconds ?? Infinity) > 300
+            ? 'App is reporting, but no recent GPS fix was captured.'
+            : !employee.receivedAt
+              ? 'Tracker started, but no route point has reached the server yet.'
+              : 'GPS capture and server upload are reporting.';
   const routeHalts = useMemo<HaltRecord[]>(() => (kpis?.activity ?? [])
     .filter((activity) => activity.type === 'halt')
     .map((activity) => ({
@@ -46,7 +65,7 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
     })), [kpis?.activity]);
 
   if (selectingEmployee) {
-    return <EmployeePicker employees={employees} connectionState={connectionState} error={error} onOpenMenu={onOpenMenu} onRefresh={refresh} onSelect={(employeeId, companyId) => {
+    return <EmployeePicker employees={employees} connectionState={connectionState} error={error} onOpenMenu={onOpenMenu} onRefresh={() => void refresh(true)} onSelect={(employeeId, companyId) => {
       selectEmployee(employeeId, companyId);
       setSelectingEmployee(false);
     }} />;
@@ -57,17 +76,18 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
       <View style={styles.screen}>
         <RouteMap
           points={points}
-          matchedRoute={[]}
+          matchedRoute={EMPTY_ROUTE}
           matchedRouteSource="raw"
           compact
-          plannedRoute={points.map(({ latitude, longitude }) => ({ latitude, longitude }))}
+          plannedRoute={EMPTY_ROUTE}
           destination={null}
-          waypoints={[]}
+          waypoints={EMPTY_ROUTE}
           progressPercent={0}
           halts={routeHalts}
           interactiveHalts
           follow={viewingLive}
-          previewRoute={!viewingLive && points.length > 1}
+          previewRoute={false}
+          showTrackingGaps
         />
 
         <View style={styles.topBar} pointerEvents="box-none">
@@ -88,7 +108,7 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
             <StatusDot tone={live ? 'live' : connectionState === 'offline' ? 'danger' : 'warning'} />
             <Text style={styles.infoPillText}>{viewingLive ? currentTrackingLabel : connectionState === 'offline' ? 'offline' : 'history'}</Text>
           </View>
-          <Pressable onPress={() => void refresh()} style={({ pressed }) => [styles.infoPill, pressed && { opacity: 0.82 }]}>
+          <Pressable onPress={() => void refresh(true)} style={({ pressed }) => [styles.infoPill, pressed && { opacity: 0.82 }]}>
             <Text style={styles.infoPillMuted}>Refresh</Text>
           </Pressable>
         </View>
@@ -111,6 +131,29 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
             />
           </SectionCard>
 
+          <SectionCard title="Check-in / checkout">
+            {attendanceEvents.length ? attendanceEvents.map((event, index) => (
+              <Text key={`${event.type}:${event.capturedAt}:${index}`} style={styles.noteText}>
+                {event.type === 'checkin' ? 'Check-in' : 'Checkout'} · {new Date(event.capturedAt).toLocaleTimeString()}
+              </Text>
+            )) : <Text style={styles.noteText}>No attendance event recorded for this day.</Text>}
+          </SectionCard>
+
+          <SectionCard title="GPS coverage">
+            <Text style={styles.noteText}>
+              {points.length === 0
+                ? 'No verified route points for this day. This does not prove the employee stayed in one place.'
+                : gpsGaps.length === 0
+                  ? 'No gaps over 5 minutes between verified route points.'
+                  : `${gpsGaps.length} GPS gap${gpsGaps.length === 1 ? '' : 's'} over 5 minutes. Missing sections are not drawn as travelled routes.`}
+            </Text>
+            {gpsGaps.slice(0, 5).map((gap) => (
+              <Text key={`${gap.from}:${gap.to}`} style={styles.noteText}>
+                {new Date(gap.from).toLocaleTimeString()} – {new Date(gap.to).toLocaleTimeString()} · {gap.minutes} min missing
+              </Text>
+            ))}
+          </SectionCard>
+
           <SectionCard title={`Field performance · ${selectedDateLabel}`}>
             {kpis ? <FieldPerformanceKpis kpis={kpis} dateLabel={selectedDateLabel} /> : (
               <LiveKpiPreview employee={employee} loading={kpiState === 'loading'} unavailable={kpiState === 'unavailable'} />
@@ -120,7 +163,10 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
           {error ? <Text style={styles.noteText}>Connection note · {error}</Text> : null}
 
           <SectionCard title="System health">
+            <Text style={styles.noteText}>{trackingDiagnosis}</Text>
             <View style={styles.healthRow}>
+              <HealthChip label="Phone GPS fix" value={employee?.deviceCapturedAt ? formatLastGpsAge(employee.deviceCapturedAt) + ' ago' : 'None'} ready={employee?.locationGapSeconds != null && employee.locationGapSeconds <= 300} warning={Boolean(employee?.attendanceActive)} />
+              <HealthChip label="Server route point" value={employee?.receivedAt ? formatLastGpsAge(employee.receivedAt) + ' ago' : 'None'} ready={Boolean(employee?.receivedAt && Date.now() - Date.parse(employee.receivedAt) <= 300_000)} warning={Boolean(employee?.attendanceActive)} />
               <HealthChip label="API" value={serverHealth.apiReachable ? 'Ready' : 'Offline'} ready={serverHealth.apiReachable} />
               <HealthChip label="Live polling" value={connectionState} ready={connectionState === 'live'} warning={connectionState !== 'offline' && connectionState !== 'live'} />
               <HealthChip
@@ -214,8 +260,8 @@ function EmployeePicker({
           ))}
           {!loading && !employees.length ? (
             <View style={styles.rosterEmpty}>
-              <Text style={styles.rosterEmptyTitle}>No tracking history yet</Text>
-              <Text style={styles.rosterEmptyBody}>An employee appears here after the first verified GPS location sync.</Text>
+          <Text style={styles.rosterEmptyTitle}>No assigned users</Text>
+          <Text style={styles.rosterEmptyBody}>Assign a user to this workspace in Account & Access.</Text>
             </View>
           ) : null}
           {error ? <Text style={styles.noteText}>Connection note · {error}</Text> : null}
@@ -230,10 +276,12 @@ function EmployeeRosterCard({ employee, selected, onPress }: { employee: any; se
   const isGpsOffline = employee.status === 'stale' || employee.status === 'offline';
   const lastGpsAge = formatLastGpsAge(employee.capturedAt);
   const lastHeartbeatAge = formatLastGpsAge(employee.heartbeatAt || employee.capturedAt);
-  const stateLabel = isLive ? 'LIVE' : employee.status === 'waiting' ? 'WAITING GPS' : employee.status === 'delayed' ? 'GPS DELAYED' : 'GPS OFFLINE';
+  const stateLabel = !employee.attendanceActive ? 'NOT CHECKED IN' : !employee.trackingEnabled ? 'TRACKING OFF' : isLive ? 'LIVE' : employee.status === 'waiting' ? 'WAITING GPS' : employee.status === 'delayed' ? 'GPS DELAYED' : 'GPS OFFLINE';
   const speed = employee.speed == null || employee.speed < 0 ? '—' : `${Math.round(employee.speed * 3.6)} km/h`;
   const accuracy = employee.accuracy == null ? 'GPS —' : `GPS ±${Math.round(employee.accuracy)} m`;
-  const stateDetail = isLive
+  const stateDetail = !employee.attendanceActive
+    ? 'Open to review any previous work day'
+    : isLive
     ? employee.runtimeState === 'stationary'
       ? `Tracker live · stationary · last GPS ${lastGpsAge} ago`
       : 'Tracking engine reporting now · tap to open'

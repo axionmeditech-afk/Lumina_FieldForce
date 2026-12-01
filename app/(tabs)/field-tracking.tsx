@@ -275,6 +275,20 @@ function EmployeeTrackingScreen() {
             </Pressable>
           ) : null}
         </View>
+        {active ? (
+          <Text style={styles.statusMeta}>
+            {!snapshot.lastCapturedAt
+              ? 'GPS capture: waiting for first point'
+              : `GPS captured: ${new Date(snapshot.lastCapturedAt).toLocaleTimeString()}`}
+            {'  ·  '}
+            {snapshot.pendingCount > 0
+              ? `${snapshot.pendingCount} point${snapshot.pendingCount === 1 ? '' : 's'} waiting to upload`
+              : snapshot.lastSyncedAt
+                ? `Server upload: ${new Date(snapshot.lastSyncedAt).toLocaleTimeString()}`
+                : 'Server upload: waiting'}
+            {snapshot.lastError ? `  ·  ${snapshot.lastError}` : ''}
+          </Text>
+        ) : null}
 
         {destination && !navigationActive ? (
           <View style={styles.routeRow}>

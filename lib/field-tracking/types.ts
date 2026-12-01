@@ -114,6 +114,8 @@ export type LiveEmployee = {
   battery: number | null;
   capturedAt: string;
   heartbeatAt: string | null;
+  receivedAt: string | null;
+  deviceCapturedAt: string | null;
   runtimeState: TrackingRuntimeState | null;
   pendingPoints: number;
   runtimeError: string | null;
@@ -126,6 +128,7 @@ export type LiveEmployee = {
   sessionStatus: 'active' | 'waiting' | 'completed';
   attendanceActive: boolean;
   trackingActive: boolean;
+  trackingEnabled: boolean;
   offRoute: boolean;
 };
 
@@ -188,6 +191,7 @@ export type FieldTrackingCalendar = {
 
 export type FieldTrackingDaily = {
   date: string;
+  attendance: Array<{ type: string; capturedAt: string }>;
   points: RoutePoint[];
   kpis: FieldSessionKpis;
 };

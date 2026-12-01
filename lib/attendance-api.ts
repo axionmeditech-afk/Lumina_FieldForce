@@ -1037,6 +1037,24 @@ export async function saveAdminAutoCheckoutPolicyRemote(userId: string, enabled:
   return saved;
 }
 
+export async function getAdminTrackingPoliciesRemote(): Promise<Record<string, boolean>> {
+  const result = await fetchJson<{ policies: Record<string, boolean> }>("/admin/tracking-policies", { method: "GET", cache: "no-store" });
+  if (!result?.policies || typeof result.policies !== "object") throw new Error("Server returned invalid tracking settings.");
+  return result.policies;
+}
+
+export async function saveAdminTrackingPolicyRemote(userId: string, enabled: boolean): Promise<void> {
+  const saved = await fetchJson<{ enabled: boolean }>(`/admin/tracking-policies/${encodeURIComponent(userId)}`, {
+    method: "PUT", body: JSON.stringify({ enabled }),
+  });
+  if (saved?.enabled !== enabled) throw new Error("Tracking setting did not persist. Please retry.");
+  const policies = await getAdminTrackingPoliciesRemote();
+  const canonicalId = /^dolibarr_(\d+)$/i.exec(userId)?.[1] || userId;
+  if (policies[canonicalId] !== enabled && policies[userId] !== enabled) {
+    throw new Error("Tracking setting was not retained in the database.");
+  }
+}
+
 export async function getUsersRemote(options?: { companyId?: string | null; allCompanies?: boolean }): Promise<DolibarrUser[]> {
   const params = new URLSearchParams();
   if (options?.companyId) params.set("companyId", options.companyId);

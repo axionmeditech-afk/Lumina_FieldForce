@@ -44,10 +44,12 @@ async function fetchJsonFast<T>(url: string, token: string, timeoutMs = 8_000): 
 }
 
 function mapEmployee(row: any): LiveEmployee {
-  const name = String(row.employee_name || row.employee_id || 'Employee');
+  const name = String(row.employee_name || row.name || row.employee_id || 'Employee');
   const words = name.trim().split(/\s+/).filter(Boolean);
   const capturedAt = row.captured_at ? new Date(row.captured_at).toISOString() : new Date(0).toISOString();
   const heartbeatAt = row.heartbeat_at ? new Date(row.heartbeat_at).toISOString() : null;
+  const receivedAt = row.received_at ? new Date(row.received_at).toISOString() : null;
+  const deviceCapturedAt = row.device_captured_at ? new Date(row.device_captured_at).toISOString() : null;
   // A stationary employee may correctly produce no route geometry. Liveness is
   // therefore driven by the explicit engine heartbeat, with the last GPS point
   // retained only as a compatibility fallback for pre-heartbeat deployments.
@@ -70,7 +72,7 @@ function mapEmployee(row: any): LiveEmployee {
     sessionId: String(row.session_id),
     name,
     initials: (words.length > 1 ? `${words[0]![0]}${words.at(-1)![0]}` : name.slice(0, 2)).toUpperCase(),
-    roleLabel: 'Field employee',
+    roleLabel: String(row.role || 'Employee'),
     sequence: Number(row.sequence_no || 0),
     latitude: Number(row.latitude || 0),
     longitude: Number(row.longitude || 0),
@@ -80,6 +82,8 @@ function mapEmployee(row: any): LiveEmployee {
     battery: row.battery == null ? null : Number(row.battery),
     capturedAt,
     heartbeatAt,
+    receivedAt,
+    deviceCapturedAt,
     runtimeState: row.runtime_state || null,
     pendingPoints: Math.max(0, Number(row.pending_points || 0)),
     runtimeError: row.runtime_error || null,
@@ -96,6 +100,7 @@ function mapEmployee(row: any): LiveEmployee {
     sessionStatus,
     attendanceActive,
     trackingActive,
+    trackingEnabled: row.tracking_enabled !== false && Number(row.tracking_enabled) !== 0,
     offRoute: false,
   };
 }
@@ -105,6 +110,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   const [employee, setEmployee] = useState<LiveEmployee | null>(null);
   const [employees, setEmployees] = useState<LiveEmployee[]>([]);
   const [points, setPoints] = useState<RoutePoint[]>([]);
+  const [attendanceEvents, setAttendanceEvents] = useState<FieldTrackingDaily['attendance']>([]);
   const [connectionState, setConnectionState] = useState<LiveConnectionState>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState({ apiReachable: false, routerReachable: false, geocoderReachable: false });
@@ -121,13 +127,24 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   const selectedDateRef = useRef(today);
   const calendarMonthRef = useRef(today.slice(0, 7));
   const refreshingRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+  const rosterCacheRef = useRef<{ key: string; fetchedAt: number; rows: any[] } | null>(null);
+  const calendarCacheRef = useRef<{ key: string; fetchedAt: number; value: FieldTrackingCalendar } | null>(null);
+  const dailyCacheRef = useRef<{ key: string; fetchedAt: number; value: FieldTrackingDaily } | null>(null);
+  const healthFetchedAtRef = useRef(0);
 
-  const refresh = useCallback(async () => {
-    if (refreshingRef.current) return;
+  const refresh = useCallback(async (force = false) => {
+    if (refreshingRef.current) {
+      if (force) refreshQueuedRef.current = true;
+      return;
+    }
     refreshingRef.current = true;
-    void getFieldHealth().then((nextHealth) => {
-      if (mountedRef.current) setServerHealth(nextHealth);
-    });
+    if (force || Date.now() - healthFetchedAtRef.current > 60_000) {
+      healthFetchedAtRef.current = Date.now();
+      void getFieldHealth().then((nextHealth) => {
+        if (mountedRef.current) setServerHealth(nextHealth);
+      });
+    }
     try {
       const token = await getApiToken();
       if (!token) throw new Error('admin_login_failed');
@@ -138,8 +155,41 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const companyQuery = allCompanies
         ? '?allCompanies=1'
         : encodedCompanyId ? `?companyId=${encodedCompanyId}` : '';
-      const directory = await fetchJsonFast<{ employees: any[] }>(`${base}/field-tracking/employees${companyQuery}`, token);
-      const incomingEmployees = (directory.employees || []).map(mapEmployee);
+      const rosterKey = allCompanies ? 'all' : (companyId || 'current');
+      const cachedRoster = rosterCacheRef.current;
+      const rosterPromise = cachedRoster?.key === rosterKey && Date.now() - cachedRoster.fetchedAt < 5 * 60_000
+        ? Promise.resolve(cachedRoster.rows)
+        : fetchJsonFast<{ items: any[] }>(`${base}/users${companyQuery}`, token, 12_000)
+          .then((response) => {
+            const rows = Array.isArray(response.items) ? response.items : [];
+            rosterCacheRef.current = { key: rosterKey, fetchedAt: Date.now(), rows };
+            return rows;
+          }).catch(() => cachedRoster?.key === rosterKey ? cachedRoster.rows : []);
+      const [directory, rosterRows] = await Promise.all([
+        fetchJsonFast<{ employees: any[] }>(`${base}/field-tracking/employees${companyQuery}`, token),
+        rosterPromise,
+      ]);
+      const identityKey = (workspace: unknown, id: unknown) =>
+        `${String(workspace || '').trim()}:${String(id || '').trim().toLowerCase().replace(/^dolibarr_/, '')}`;
+      const combined = new Map<string, any>();
+      for (const member of rosterRows) {
+        const id = String(member.rowid || member.id || member.user_id || '').trim();
+        const workspace = String(member.companyId || member.company_id || '').trim();
+        if (!id || !workspace) continue;
+        combined.set(identityKey(workspace, id), {
+          employee_id: id,
+          company_id: workspace,
+          employee_name: member.name || `${member.firstname || ''} ${member.lastname || ''}`.trim() || member.login || id,
+          role: member.role,
+          session_id: `roster:${workspace}:${id}`,
+          session_status: 'completed',
+          attendance_active: 0,
+          tracking_active: 0,
+        });
+      }
+      for (const live of directory.employees || []) combined.set(identityKey(live.company_id, live.employee_id), live);
+      const incomingEmployees = [...combined.values()].map(mapEmployee).sort((a, b) =>
+        Number(b.attendanceActive) - Number(a.attendanceActive) || a.name.localeCompare(b.name));
       employeesRef.current = incomingEmployees;
       if (mountedRef.current) setEmployees(incomingEmployees);
       if (!incomingEmployees.length) {
@@ -148,6 +198,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
         if (mountedRef.current) {
           setEmployee(null);
           setPoints([]);
+          setAttendanceEvents([]);
           setKpis(null);
           setCalendarDays([]);
           setKpiState('idle');
@@ -171,6 +222,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
         if (employeeChanged) {
           setKpis(null);
           setPoints([]);
+          setAttendanceEvents([]);
           setKpiState('loading');
           setCalendarState('loading');
         }
@@ -181,14 +233,35 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const companyParam = selectedCompanyId ? `&companyId=${selectedCompanyId}` : '';
       const calendarUrl = `${base}/field-tracking/employees/${encodedEmployee}/calendar?month=${encodeURIComponent(calendarMonthRef.current)}&tzOffsetMinutes=${offset}${companyParam}`;
       const dailyUrl = `${base}/field-tracking/employees/${encodedEmployee}/daily?date=${encodeURIComponent(selectedDateRef.current)}&tzOffsetMinutes=${offset}${companyParam}`;
+      const requestedMonth = calendarMonthRef.current;
+      const requestedDate = selectedDateRef.current;
+      const calendarKey = `${selected.companyId}:${selected.employeeId}:${requestedMonth}`;
+      const dailyKey = `${selected.companyId}:${selected.employeeId}:${requestedDate}`;
+      const cachedCalendar = calendarCacheRef.current;
+      const cachedDaily = dailyCacheRef.current;
       const [calendar, daily] = await Promise.all([
-        fetchJsonFast<FieldTrackingCalendar>(calendarUrl, token, 10_000),
-        fetchJsonFast<FieldTrackingDaily>(dailyUrl, token, 12_000),
+        !force && cachedCalendar?.key === calendarKey && Date.now() - cachedCalendar.fetchedAt < 60_000
+          ? Promise.resolve(cachedCalendar.value)
+          : fetchJsonFast<FieldTrackingCalendar>(calendarUrl, token, 10_000).then((value) => {
+            calendarCacheRef.current = { key: calendarKey, fetchedAt: Date.now(), value };
+            return value;
+          }),
+        !force && selectedDateRef.current !== localDateKey() && cachedDaily?.key === dailyKey && Date.now() - cachedDaily.fetchedAt < 60_000
+          ? Promise.resolve(cachedDaily.value)
+          : fetchJsonFast<FieldTrackingDaily>(dailyUrl, token, 12_000).then((value) => {
+            dailyCacheRef.current = { key: dailyKey, fetchedAt: Date.now(), value };
+            return value;
+          }),
       ]);
-      if (mountedRef.current && selectedEmployeeKeyRef.current === `${selected.companyId}:${selected.employeeId}`) {
+      if (mountedRef.current && selectedEmployeeKeyRef.current === `${selected.companyId}:${selected.employeeId}`
+        && calendarMonthRef.current === requestedMonth && selectedDateRef.current === requestedDate) {
         setCalendarDays(calendar.days);
         setCalendarState('ready');
-        setPoints(daily.points);
+        setPoints((current) => current.length === daily.points.length
+          && current.every((point, index) => point.pointId === daily.points[index]?.pointId
+            && point.routeEligible === daily.points[index]?.routeEligible)
+          ? current : daily.points);
+        setAttendanceEvents(daily.attendance || []);
         setKpis(daily.kpis);
         setKpiState('ready');
         setConnectionState('live');
@@ -204,6 +277,10 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       }
     } finally {
       refreshingRef.current = false;
+      if (mountedRef.current && refreshQueuedRef.current) {
+        refreshQueuedRef.current = false;
+        setTimeout(() => void refresh(true), 0);
+      }
     }
   }, [allCompanies, companyId]);
 
@@ -232,12 +309,13 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       setSelectedDateState(nextToday);
       setCalendarMonthState(nextToday.slice(0, 7));
       setPoints([]);
+      setAttendanceEvents([]);
       setKpis(null);
       setKpiState('loading');
       setCalendarState('loading');
       setConnectionState('recovering');
     }
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
   const selectDate = useCallback((date: string) => {
@@ -249,10 +327,11 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     }
     setSelectedDateState(date);
     setPoints([]);
+    setAttendanceEvents([]);
     setKpis(null);
     setKpiState('loading');
     setConnectionState('recovering');
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
   const selectMonth = useCallback((month: string) => {
@@ -264,11 +343,12 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     setSelectedDateState(nextDate);
     setCalendarDays([]);
     setPoints([]);
+    setAttendanceEvents([]);
     setKpis(null);
     setCalendarState('loading');
     setKpiState('loading');
     setConnectionState('recovering');
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
   // Today remains the live/last-known view while attendance is open. A delayed
@@ -279,6 +359,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     employee,
     employees,
     points,
+    attendanceEvents,
     latest,
     connectionState,
     error,

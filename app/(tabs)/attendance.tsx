@@ -50,7 +50,8 @@ import {
 import { refreshLocalShiftReminders } from "@/lib/employee-notifications";
 import { toMumbaiDateKey, formatMumbaiDateKey, getMumbaiDateKeyByOffset } from "@/lib/ist-time";
 import { reconcileAttendanceGeofence, startAttendanceGeofence, stopAttendanceGeofence } from "@/lib/attendance-background";
-import { startFieldTrackingForCheckIn, stopFieldTrackingForCheckOut } from "@/lib/field-tracking/attendance-lifecycle";
+import { prepareFieldTrackingForCheckIn, restoreFieldTrackingForActiveAttendance, startFieldTrackingForCheckIn, stopFieldTrackingForCheckOut } from "@/lib/field-tracking/attendance-lifecycle";
+import { getActiveSession as getActiveTrackingSession, getState as getTrackingState } from "@/lib/field-tracking/tracking/database";
 import { getFieldCheckInEligibility, type FieldCheckInEligibility } from "@/lib/field-tracking/api";
 import { getClientSecurityStatus } from "@/lib/security-client";
 import { canReviewAttendanceSignIns, isSalesRole } from "@/lib/role-access";
@@ -962,11 +963,14 @@ function AttendanceScreenContent() {
   const [actionLoading, setActionLoading] = useState(false);
   const attendanceSubmissionInProgressRef = useRef<"checkin" | "checkout" | null>(null);
   const activeAttendanceRef = useRef<AttendanceRecord | null>(null);
+  const [activeCheckinTimestamp, setActiveCheckinTimestamp] = useState<string | null>(null);
   const autoCheckoutSamplesRef = useRef<AutoCheckoutClientSample[]>([]);
   const autoCheckoutFirstOutsideAtRef = useRef<number | null>(null);
   const autoCheckoutInFlightRef = useRef(false);
   const [autoCheckoutEnabled, setAutoCheckoutEnabled] = useState(true);
   const [autoCheckoutStatus, setAutoCheckoutStatus] = useState<string | null>(null);
+  const [trackingStartError, setTrackingStartError] = useState<string | null>(null);
+  const [trackingRetrying, setTrackingRetrying] = useState(false);
   const [approvalActionId, setApprovalActionId] = useState<string | null>(null);
   const [permissionLoading, setPermissionLoading] = useState(false);
   const [permissionExplainerOpen, setPermissionExplainerOpen] = useState(true);
@@ -997,6 +1001,33 @@ function AttendanceScreenContent() {
   useEffect(() => { const sub = AppState.addEventListener("change", state => setAppActive(state === "active")); return () => sub.remove(); }, []);
   const canReviewSignIns = canReviewAttendanceSignIns(user?.role);
   const isFocused = useIsFocused();
+  useEffect(() => {
+    if (!checkedInState || !isFocused || !user?.id) return;
+    let cancelled = false;
+    const inspect = async () => {
+      if (attendanceSubmissionInProgressRef.current || trackingRetrying) return;
+      const [policy, session, runtime, trackerError] = await Promise.all([
+        getTrackingState(`tracking_policy:${user.id}`),
+        getActiveTrackingSession(user.id),
+        getTrackingState('tracking_runtime_state'),
+        getTrackingState('last_tracker_error'),
+      ]);
+      if (cancelled) return;
+      if (policy !== '1') {
+        setTrackingStartError(null);
+        return;
+      }
+      const failure = !session
+        ? 'Live tracking is not running.'
+        : runtime === 'permission_blocked' || runtime === 'gps_degraded'
+          ? trackerError || 'Location tracking needs attention.'
+          : null;
+      setTrackingStartError(failure);
+    };
+    void inspect().catch(console.warn);
+    const timer = setInterval(() => void inspect().catch(console.warn), 20_000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [checkedInState, isFocused, trackingRetrying, user?.id]);
   const activeUserId = user?.id || "";
   const activeUserName = user?.name || "";
   const activeCompanyId = company?.id || "";
@@ -1132,6 +1163,7 @@ function AttendanceScreenContent() {
       if (scopedActive) await AsyncStorage.removeItem(`@attendance_request:${activeUserId}:checkin`);
       else await AsyncStorage.removeItem(`@attendance_request:${activeUserId}:checkout`);
       activeAttendanceRef.current = scopedActive;
+      setActiveCheckinTimestamp(scopedActive?.timestamp || null);
       if (!scopedActive) {
         autoCheckoutSamplesRef.current = [];
         autoCheckoutFirstOutsideAtRef.current = null;
@@ -1356,6 +1388,7 @@ function AttendanceScreenContent() {
         await removeQueuedAttendanceAction("checkout", requestId);
         await notifyAutoCheckoutSynced({ detectedAt: queuedPayload.capturedAtClient }).catch(() => undefined);
         activeAttendanceRef.current = null;
+        setActiveCheckinTimestamp(null);
         setCheckedInState(false);
         clearForegroundAutoCheckout("Auto-checkout completed after leaving office geofence.");
         await stopAttendanceGeofence().catch(console.warn);
@@ -1953,6 +1986,10 @@ function AttendanceScreenContent() {
           biometricFailureReason,
         } as const;
 
+        // Resolve admin policy and background-location prerequisites before the
+        // server commits check-in. Do not report a healthy shift if tracking is
+        // enabled but cannot possibly start on this device.
+        const trackingRequired = type === "checkin" ? await prepareFieldTrackingForCheckIn(user) : false;
         let record: AttendanceRecord;
         try {
           record = type === "checkin" ? await attendanceCheckIn(payload) : await attendanceCheckOut(payload);
@@ -1972,11 +2009,17 @@ function AttendanceScreenContent() {
         };
 
         await addAttendance(approvalAwareRecord);
+        if (type === "checkin") {
+          activeAttendanceRef.current = record;
+          setActiveCheckinTimestamp(record.timestamp);
+        }
         await setCheckedIn(type === "checkin");
         setCheckedInState(type === "checkin");
         void refreshLocalShiftReminders().catch(console.warn);
         if (type === "checkout") {
+          setTrackingStartError(null);
           activeAttendanceRef.current = null;
+          setActiveCheckinTimestamp(null);
           clearForegroundAutoCheckout(null);
           await stopAttendanceGeofence().catch(console.warn);
           await stopFieldTrackingForCheckOut(user.id).catch((error) =>
@@ -1984,23 +2027,19 @@ function AttendanceScreenContent() {
           );
           void reconcileAttendanceGeofence().catch(console.warn);
         } else {
-          activeAttendanceRef.current = record;
           clearForegroundAutoCheckout(autoCheckoutEnabled ? "Auto-checkout armed while you are checked in." : "Auto-checkout is off for your account. Check out manually.");
-          // The attendance record is already confirmed above. Location permission prompts and
-          // the first high-accuracy GPS fix may take up to 30 seconds, so they must never keep
-          // the Check in button in its loading state.
-          void (async () => {
+          if (trackingRequired) {
             try {
               await startFieldTrackingForCheckIn(user, record, postCaptureLocation);
+              setTrackingStartError(null);
             } catch (error) {
+              const message = error instanceof Error ? error.message : "Tracking could not start.";
+              setTrackingStartError(message);
               console.warn("Check-in saved but field tracking did not start", error);
-              if (!options?.silent) {
-                Alert.alert(
-                  "Check-in saved",
-                  "Live tracking could not start. Allow Precise and Background location, then reopen the app."
-                );
-              }
+              if (!options?.silent) Alert.alert("Checked in, tracking interrupted", `${message}\n\nTap Retry tracking on this screen. Your check-in is saved.`);
             }
+          } else setTrackingStartError(null);
+          void (async () => {
             await ensureAttendanceNotificationPermission(true).catch(() => false);
             const policy = await getMyAutoCheckoutPolicyRemote().catch(() => null);
             if (policy) setAutoCheckoutEnabled(policy.enabled);
@@ -2038,6 +2077,7 @@ function AttendanceScreenContent() {
       }
     },
     [
+      autoCheckoutEnabled,
       checkedInState,
       ensureAttendanceLocationPreflight,
       geofences,
@@ -2738,7 +2778,7 @@ function AttendanceScreenContent() {
           <View style={[styles.activeShiftBanner, { borderColor: colors.danger + "55", backgroundColor: colors.danger + "0D" }]}>
             <View style={styles.activeShiftCopy}>
               <Text style={[styles.activeShiftEyebrow, { color: colors.danger }]}>ACTIVE SHIFT</Text>
-              <Text style={[styles.activeShiftTitle, { color: colors.text }]}>You are checked in since {activeAttendanceRef.current?.timestamp ? formatAttendanceTime(activeAttendanceRef.current.timestamp) : "today"}</Text>
+              <Text style={[styles.activeShiftTitle, { color: colors.text }]}>You are checked in since {activeCheckinTimestamp ? formatAttendanceTime(activeCheckinTimestamp) : "today"}</Text>
               <Text style={[styles.activeShiftHint, { color: colors.textSecondary }]}>{intent === "checkout" ? "Opened from checkout reminder. Close your shift now." : "Checkout stays visible here until your shift is closed."}</Text>
             </View>
             <Pressable disabled={actionLoading || permissionLoading} onPress={() => void submitAttendance("checkout")} style={[styles.activeShiftCheckout, { backgroundColor: colors.danger, opacity: actionLoading ? 0.75 : 1 }]}>
@@ -2777,6 +2817,26 @@ function AttendanceScreenContent() {
             <Ionicons name="navigate-circle-outline" size={16} color={colors.primary} />
             <Text style={[styles.autoCheckoutStatusText, { color: colors.textSecondary }]}>{autoCheckoutStatus}</Text>
           </View>
+        ) : null}
+        {checkedInState && trackingStartError ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={trackingRetrying}
+            onPress={() => {
+              if (!user || !activeAttendanceRef.current) return;
+              setTrackingRetrying(true);
+              void restoreFieldTrackingForActiveAttendance(user, activeAttendanceRef.current)
+                .then(() => setTrackingStartError(null))
+                .catch((error) => setTrackingStartError(error instanceof Error ? error.message : "Tracking could not restart."))
+                .finally(() => setTrackingRetrying(false));
+            }}
+            style={[styles.geofenceErrorRow, { borderColor: colors.danger + "66" }]}
+          >
+            <Ionicons name="warning-outline" size={17} color={colors.danger} />
+            <Text style={[styles.geofenceErrorText, { color: colors.text }]}>
+              Tracking interrupted: {trackingStartError} {trackingRetrying ? "Retrying..." : "Tap to retry."}
+            </Text>
+          </Pressable>
         ) : null}
         {geofenceLoadError ? (
           <Pressable

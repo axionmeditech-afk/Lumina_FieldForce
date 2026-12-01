@@ -44,6 +44,7 @@ import {
 import { registerPushNotificationRoutes } from "@/server/routes/push-notifications.routes";
 import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts.routes";
 import { registerAutoCheckoutPolicyRoutes } from "@/server/routes/auto-checkout-policy.routes";
+import { registerTrackingPolicyRoutes } from "@/server/routes/tracking-policy.routes";
 import { isAutoCheckoutEnabled } from "@/server/services/auto-checkout-policy";
 import { getUserWorkspaceAccess } from "@/server/services/user-workspace-access";
 import { ensureAttendanceShiftTables, normalizeWorkspaceShift, startAttendanceShiftScheduler, workspaceShiftForUser } from "@/server/services/attendance-shifts";
@@ -3432,6 +3433,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   registerAutoCheckoutPolicyRoutes(app, { requireAuth, requireRoles, getMySqlPool, listEmployeesFromMySql });
+  registerTrackingPolicyRoutes(app, { requireAuth, requireRoles, getMySqlPool, listEmployeesFromMySql });
 
   registerAttendanceActionRoutes(app, {
     getMySqlPool,

@@ -26,7 +26,9 @@ function runtimeStateFor(
   accuracy: number | null,
   speed: number | null,
   capturedPoint: RoutePoint | null | undefined,
+  capturedAt: string | null,
 ): TrackingRuntimeState {
+  if (!capturedAt || Date.now() - Date.parse(capturedAt) > fieldTrackingConfig.trackingGapCriticalMs) return 'gps_degraded';
   if (accuracy == null || accuracy > fieldTrackingConfig.routeAccuracyLimitM) return 'gps_degraded';
   if (capturedPoint?.rejectionReason === 'stationary_noise' || (speed != null && speed >= 0 && speed < 0.8)) {
     return 'stationary';
@@ -69,7 +71,7 @@ async function runHeartbeat(input: HeartbeatInput): Promise<void> {
   const capturedAt = latestLocation
     ? new Date(Number.isFinite(latestLocation.timestamp) ? latestLocation.timestamp : now).toISOString()
     : latestPoint?.capturedAt ?? null;
-  const runtimeState = runtimeStateFor(accuracy, speed, input.capturedPoint);
+  const runtimeState = runtimeStateFor(accuracy, speed, input.capturedPoint, capturedAt);
   const pendingPoints = await countPendingForSession(session.id);
   const trackerError = ((await getState('last_tracker_error')) || null)?.slice(0, 255) ?? null;
   const storedProfile = await getState('tracking_sampling_profile');
@@ -89,6 +91,12 @@ async function runHeartbeat(input: HeartbeatInput): Promise<void> {
       lastError: trackerError,
       samplingProfile,
     });
+    if (response.trackingEnabled === false) {
+      await setState(`tracking_policy:${session.employeeId}`, '0');
+      const { stopFieldTracking } = await import('./tracker');
+      await stopFieldTracking(session.employeeId, false);
+      return;
+    }
     await Promise.all([
       setState('last_heartbeat_sent_at', response.receivedAt),
       setState('last_heartbeat_error', ''),

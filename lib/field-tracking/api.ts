@@ -117,6 +117,10 @@ export async function getFieldHealth(): Promise<{ apiReachable: boolean; provide
   }
 }
 
+export async function getMyTrackingPolicy(): Promise<{ enabled: boolean }> {
+  return requestJson('/field-tracking/policy', { timeoutMs: 8_000, retryAcrossBases: true, retryNotFoundAcrossBases: true });
+}
+
 export async function searchFieldPlaces(query: string, bias?: Coordinate): Promise<PlaceSearchResult[]> {
   const params = new URLSearchParams({ q: query.trim() });
   if (bias) {
@@ -188,7 +192,7 @@ export function sendFieldTrackingHeartbeat(input: {
   accuracy: number | null;
   lastError: string | null;
   samplingProfile: TrackingSamplingProfile;
-}): Promise<{ ok: boolean; receivedAt: string }> {
+}): Promise<{ ok: boolean; trackingEnabled?: boolean; receivedAt: string }> {
   return requestJson('/field-tracking/heartbeat', {
     method: 'POST',
     timeoutMs: 8_000,

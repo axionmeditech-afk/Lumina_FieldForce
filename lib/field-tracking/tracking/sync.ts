@@ -56,7 +56,7 @@ async function runSync(employeeId?: string): Promise<{ uploaded: number; error: 
       await acknowledgeSessionEnd(pending.sessionId, new Date().toISOString());
     }
     await setState('last_sync_error', '');
-    await setState('last_synced_at', new Date().toISOString());
+    // last_synced_at belongs to acknowledged GPS points, not an empty poll.
     await pruneSyncedHistory(fieldTrackingConfig.maxRoutePointsOnDevice);
     await setState('tracker_state', await getActiveSession(employeeId) ? 'tracking' : 'stopped');
     return { uploaded, error: null };

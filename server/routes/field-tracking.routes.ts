@@ -14,6 +14,7 @@ import {
   searchPlaces,
 } from '@/server/services/field-geospatial';
 import { sendPushToCompanySupervisors, sendPushToUsers } from '@/server/services/push-notifications';
+import { isTrackingEnabled, listTrackingPolicies } from '@/server/services/tracking-policy';
 import {
   VISIT_GEOFENCE_RADIUS_METRES,
   VISIT_MAX_ACCURACY_METRES,
@@ -785,6 +786,10 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
+    if (!(await isTrackingEnabled(pool, employeeId))) {
+      res.status(403).json({ code: 'TRACKING_DISABLED', message: 'Tracking disabled by administrator.' });
+      return;
+    }
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
@@ -924,6 +929,10 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
+    if (!(await isTrackingEnabled(pool, employeeId))) {
+      res.set('Cache-Control', 'no-store').json({ ok: true, trackingEnabled: false, receivedAt: new Date().toISOString() });
+      return;
+    }
     const [result] = await pool.execute<any>(
       `UPDATE lff_tracking_sessions
        SET last_gap_started_at=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, DATE_ADD(last_heartbeat_at, INTERVAL 45 SECOND), last_gap_started_at),
@@ -992,6 +1001,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     }
 
     const pool = await deps.getMySqlPool();
+    const trackingPolicies = await listTrackingPolicies(pool);
     const today = toMumbaiDateKey(new Date());
     const todayStart = new Date(`${today}T00:00:00+05:30`);
     const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
@@ -1039,7 +1049,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
                 s.last_heartbeat_at, s.last_location_at, s.runtime_state, s.pending_points, s.last_error,
                 s.sampling_profile, s.last_gap_seconds, s.gap_count,
                 p.latitude, p.longitude, p.accuracy, p.speed, p.heading,
-                p.battery, p.captured_at, p.sequence_no
+                p.battery, p.captured_at, p.created_at AS received_at, p.sequence_no
          FROM lff_tracking_sessions s
          LEFT JOIN lff_tracking_points p ON p.point_id=(
            SELECT p2.point_id FROM lff_tracking_points p2
@@ -1058,7 +1068,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
                 s.last_heartbeat_at, s.last_location_at, s.runtime_state, s.pending_points, s.last_error,
                 s.sampling_profile, s.last_gap_seconds, s.gap_count,
                 p.latitude, p.longitude, p.accuracy, p.speed, p.heading,
-                p.battery, p.captured_at, p.sequence_no
+                p.battery, p.captured_at, p.created_at AS received_at, p.sequence_no
          FROM lff_tracking_sessions s
          LEFT JOIN lff_tracking_points p ON p.point_id=(
            SELECT p2.point_id FROM lff_tracking_points p2
@@ -1090,6 +1100,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         employee_name: attendance.employee_name,
         session_status: session ? 'active' : 'waiting',
         tracking_active: session ? 1 : 0,
+        tracking_enabled: trackingPolicies[String(attendance.employee_id).replace(/^dolibarr_/, '')] !== false,
         attendance_type: 'checkin',
         attendance_active: 1,
         latitude: session?.latitude ?? attendance.lat,
@@ -1098,7 +1109,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         speed: session?.speed ?? null,
         heading: session?.heading ?? null,
         battery: session?.battery ?? null,
-        captured_at: session?.captured_at ?? attendance.timestamp,
+        captured_at: session?.captured_at ?? null,
+        received_at: session?.received_at ?? null,
+        device_captured_at: session?.last_location_at ?? null,
         heartbeat_at: session?.last_heartbeat_at ?? null,
         runtime_state: session?.runtime_state ?? null,
         pending_points: session?.pending_points ?? 0,
@@ -1158,8 +1171,19 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
        LIMIT 120000`,
       [companyId, employeeId, bounds.start, bounds.end],
     );
+    const [attendanceRows] = await pool.execute<any[]>(
+      `SELECT type, \`timestamp\` AS captured_at
+       FROM lff_attendance
+       WHERE company_id=?
+         AND REPLACE(LOWER(TRIM(user_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND \`timestamp\`>=? AND \`timestamp\`<?
+         AND type IN ('checkin','checkout')
+       ORDER BY \`timestamp\` ASC, id ASC`,
+      [companyId, employeeId, bounds.start, bounds.end],
+    );
     const points = rows.map(mapKpiPoint).filter(isValidKpiPoint);
     const routeDates = points.map((point) => localDateKey(point.capturedAt, offsetMinutes));
+    const attendanceDates = attendanceRows.map((row) => localDateKey(asDateMillis(row.captured_at), offsetMinutes));
     const [visitRows] = await pool.execute<any[]>(
       `SELECT status, scheduled_date, execution_date FROM lff_place_assignments
        WHERE company_id=?
@@ -1178,7 +1202,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       if (String(visit.status) === 'completed') counts.completed += 1;
       visitCounts.set(date, counts);
     }
-    const dates = [...new Set([...routeDates, ...visitCounts.keys()])];
+    const dates = [...new Set([...routeDates, ...attendanceDates, ...visitCounts.keys()])];
     const days = dates.map((date) => {
       const summary = summarizeTrackingDay(points, date, offsetMinutes);
       const visits = visitCounts.get(date) ?? { total: 0, completed: 0 };
@@ -1233,6 +1257,16 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
        LIMIT 30000`,
       [companyId, employeeId, bounds.start, bounds.end],
     );
+    const [attendanceRows] = await pool.execute<any[]>(
+      `SELECT type, \`timestamp\` AS captured_at
+       FROM lff_attendance
+       WHERE company_id=?
+         AND REPLACE(LOWER(TRIM(user_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND \`timestamp\`>=? AND \`timestamp\`<?
+         AND type IN ('checkin','checkout')
+       ORDER BY \`timestamp\` ASC, id ASC`,
+      [companyId, employeeId, bounds.start, bounds.end],
+    );
     const points = rows.map(mapKpiPoint).filter(isValidKpiPoint);
     const summary = summarizeTrackingDay(points, date, offsetMinutes);
     const [visitRows] = await pool.execute<any[]>(
@@ -1259,6 +1293,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const routePoints = thinTrackingPoints(points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80)));
     res.json({
       date,
+      attendance: attendanceRows.map((row) => ({ type: String(row.type), capturedAt: asIsoDate(row.captured_at) })),
       points: routePoints.map((point) => ({
         pointId: `${point.sessionId}:${point.sequence}`,
         sessionId: point.sessionId,

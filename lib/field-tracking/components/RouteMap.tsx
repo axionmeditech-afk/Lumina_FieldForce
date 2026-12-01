@@ -4,10 +4,12 @@ import WebView, { type WebViewMessageEvent, type WebViewProps } from 'react-nati
 import type { Coordinate, HaltRecord, RoutePoint } from '../types';
 import { fieldTrackingConfig as appConfig } from '../config';
 import { formatDuration, haversineMetres } from '../geo';
+import { splitTrackedRoute } from '../route-gaps';
 
 type MapPayload = {
   plannedRoute: Coordinate[];
   travelledRoute: Coordinate[];
+  travelledSegments: Coordinate[][];
   destination: Coordinate | null;
   halts: HaltRecord[];
   waypoints: Coordinate[];
@@ -49,6 +51,7 @@ export function RouteMap({
   interactiveHalts = false,
   selectionEnabled = false,
   initialCenter = null,
+  showTrackingGaps = false,
   onMapPress,
 }: {
   points: RoutePoint[];
@@ -68,6 +71,7 @@ export function RouteMap({
   interactiveHalts?: boolean;
   selectionEnabled?: boolean;
   initialCenter?: Coordinate | null;
+  showTrackingGaps?: boolean;
   onMapPress?: (coordinate: Coordinate) => void;
 }) {
   const webRef = useRef<WebViewHandle>(null);
@@ -83,9 +87,12 @@ export function RouteMap({
   );
   const latest = trusted.at(-1);
   const displayTravelRoute = useMemo(
-    () => mergeTravelTrail(compactRawTrace(eligible), matchedRouteSource !== 'raw' ? matchedRoute : []),
-    [eligible, matchedRoute, matchedRouteSource]
+    () => showTrackingGaps ? [] : mergeTravelTrail(compactRawTrace(eligible), matchedRouteSource !== 'raw' ? matchedRoute : []),
+    [eligible, matchedRoute, matchedRouteSource, showTrackingGaps]
   );
+  const travelledSegments = useMemo(() => showTrackingGaps
+    ? splitTrackedRoute(eligible).map((segment) => compactRawTrace(segment, false))
+    : [displayTravelRoute], [showTrackingGaps, eligible, displayTravelRoute]);
   const start = useMemo(
     () => eligible[0] ? { latitude: eligible[0].latitude, longitude: eligible[0].longitude } : null,
     [eligible],
@@ -109,6 +116,7 @@ export function RouteMap({
   const payload = useMemo<MapPayload>(() => ({
     plannedRoute: thinRoute(plannedRoute),
     travelledRoute: displayTravelRoute,
+    travelledSegments,
     destination: destination ?? null,
     halts: halts.map((halt) => ({ ...halt })),
     waypoints,
@@ -122,7 +130,7 @@ export function RouteMap({
     heading: heading != null && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
     selectionEnabled,
     initialCenter,
-  }), [plannedRoute, displayTravelRoute, destination, halts, waypoints, mapPosition, start, latest?.accuracy, progressPercent, follow, previewRoute, navigationActive, heading, selectionEnabled, initialCenter]);
+  }), [plannedRoute, displayTravelRoute, travelledSegments, destination, halts, waypoints, mapPosition, start, latest?.accuracy, progressPercent, follow, previewRoute, navigationActive, heading, selectionEnabled, initialCenter]);
 
   useEffect(() => {
     if (rendererStatus === 'ready') webRef.current?.postMessage(JSON.stringify({ type: 'map_state', payload }));
@@ -200,8 +208,8 @@ export function RouteMap({
   );
 }
 
-function compactRawTrace(points: RoutePoint[]): Coordinate[] {
-  const accepted = points.filter((point) => point.accuracy != null && point.accuracy <= 45);
+function compactRawTrace(points: RoutePoint[], preferHighAccuracy = true): Coordinate[] {
+  const accepted = preferHighAccuracy ? points.filter((point) => point.accuracy != null && point.accuracy <= 45) : points;
   const candidates = accepted.length >= 2 ? accepted : points;
   if (candidates.length < 3) return candidates.map(({ latitude, longitude }) => ({ latitude, longitude }));
 
@@ -386,9 +394,10 @@ function haltMarker(halt){
 }
 function renderLayers(){
   if(!state)return;
-  var planned=points(state.plannedRoute),trail=points(state.travelledRoute),position=state.position,svg='';
+  var planned=points(state.plannedRoute),position=state.position,svg='';
   if(planned.length>1){svg+=polyline(planned,'#ffffff',10)+polyline(planned,'#4a5fd4',6)+polyline(splitRoute(planned,state.progressPercent||0),'#243fce',6)}
-  if(trail.length>1)svg+=polyline(trail,'#ffffff',8)+polyline(trail,'#119B87',4.5);
+  var segments=Array.isArray(state.travelledSegments)?state.travelledSegments:[state.travelledRoute];
+  segments.forEach(function(segment){var line=points(segment);if(line.length>1)svg+=polyline(line,'#ffffff',8)+polyline(line,'#119B87',4.5)});
   if(valid(position)&&Number.isFinite(state.accuracy)&&state.accuracy>0&&state.accuracy<=150){
     var cp=screen(position),radius=Math.max(8,metresToPixels(state.accuracy,position.latitude,cam.zoom));
     svg+='<circle cx="'+cp.x+'" cy="'+cp.y+'" r="'+radius+'" fill="#286be6" fill-opacity=".12" stroke="#286be6" stroke-opacity=".35" stroke-width="1" />'

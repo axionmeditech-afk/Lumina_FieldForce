@@ -59,7 +59,15 @@ function AppShell() {
     reconcile();
     const sub = AppState.addEventListener("change", state => { if (state === "active") reconcile(); });
     const timer = setInterval(() => reconcile(false), 30_000);
-    return () => { sub.remove(); clearInterval(timer); };
+    // Admin tracking switches take effect for an already checked-in user
+    // without requiring another check-in or an app restart.
+    const trackingPolicyTimer = setInterval(() => {
+      if (running || AppState.currentState !== "active") return;
+      void getAttendanceStatus()
+        .then(({ active }) => restoreFieldTrackingForActiveAttendance(user, active))
+        .catch((error) => console.warn("Tracking policy reconciliation pending", error));
+    }, 60_000);
+    return () => { sub.remove(); clearInterval(timer); clearInterval(trackingPolicyTimer); };
   }, [user, userId]);
   const { colors, isDark } = useAppTheme();
   useEffect(() => { void ensureAttendanceNotificationChannel().catch(console.warn); }, []);
