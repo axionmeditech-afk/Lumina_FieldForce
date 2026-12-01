@@ -45,6 +45,7 @@ import { registerPushNotificationRoutes } from "@/server/routes/push-notificatio
 import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts.routes";
 import { registerAutoCheckoutPolicyRoutes } from "@/server/routes/auto-checkout-policy.routes";
 import { isAutoCheckoutEnabled } from "@/server/services/auto-checkout-policy";
+import { getUserWorkspaceAccess } from "@/server/services/user-workspace-access";
 import { ensureAttendanceShiftTables, normalizeWorkspaceShift, startAttendanceShiftScheduler, workspaceShiftForUser } from "@/server/services/attendance-shifts";
 
 
@@ -1106,7 +1107,24 @@ async function hydrateAuthRecordWithAccessRequest(
     };
   }
 
-  const mergedUser = await mergeApprovedAccessRequestIntoUser(record.user, latestRequest);
+  let mergedUser = await mergeApprovedAccessRequestIntoUser(record.user, latestRequest);
+  const savedAccess = isMySqlStateEnabled()
+    ? await getUserWorkspaceAccess(await getMySqlPool(), mergedUser.id)
+    : null;
+  if (savedAccess) {
+    const companiesById = await getCompanyProfilesByIds(savedAccess.companyIds);
+    const companyIds = savedAccess.companyIds.filter((id) => companiesById.has(id));
+    const primary = companyIds.length ? companiesById.get(companyIds[0]) : null;
+    if (primary) {
+      mergedUser = {
+        ...mergedUser,
+        companyId: primary.id,
+        companyName: primary.name,
+        companyIds,
+        branch: primary.primaryBranch || mergedUser.branch,
+      };
+    }
+  }
   return {
     ...record,
     user: mergedUser,

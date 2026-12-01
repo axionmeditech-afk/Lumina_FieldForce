@@ -18,6 +18,7 @@ import {
   updateUserAccessRemote,
 } from "@/lib/attendance-api";
 import type { CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
+import { coalesceEmployeeRoster } from "@/lib/employee-access-roster";
 
 const ASSIGNABLE_ROLES: UserRole[] = ["employee", "salesperson", "manager", "hr", "admin"];
 
@@ -30,7 +31,7 @@ function getRequestLabel(request: UserAccessRequest): string {
 }
 
 function getEmployeeId(employee: DolibarrUser): string {
-  return String(employee.id || employee.rowid || employee.user_id || employee.email || employee.login || "").trim();
+  return String(employee.rowid || employee.id || employee.user_id || employee.email || employee.login || "").trim();
 }
 
 function getEmployeeName(employee: DolibarrUser): string {
@@ -59,14 +60,13 @@ function isAdminLikeEmployee(employee: DolibarrUser): boolean {
   return getEmployeeRole(employee) === "admin" || employee.admin === true || employee.admin === 1 || employee.admin === "1";
 }
 
-function getEmployeeCompanyIds(employee: DolibarrUser, fallbackCompanyId?: string | null): string[] {
+function getEmployeeCompanyIds(employee: DolibarrUser): string[] {
   const ids = [
     ...(Array.isArray(employee.assignedCompanyIds) ? employee.assignedCompanyIds : []),
     employee.companyId,
   ]
     .map((item) => String(item || "").trim())
     .filter(Boolean);
-  if (!ids.length && fallbackCompanyId) ids.push(String(fallbackCompanyId).trim());
   return Array.from(new Set(ids));
 }
 
@@ -106,8 +106,8 @@ export function EmployeeAccessPanel() {
     try {
       const [pending, companyList, employeeList, policies] = await Promise.all([
         getAdminAccessRequests("pending"),
-        getCompanyProfilesRemote().catch(() => [] as CompanyProfile[]),
-        getUsersRemote({ allCompanies: true }).catch(() => [] as DolibarrUser[]),
+        getCompanyProfilesRemote(),
+        getUsersRemote({ allCompanies: true }),
         getAdminAutoCheckoutPoliciesRemote().catch(() => null),
       ]);
       const geofenceCompanyIds = Array.from(
@@ -131,7 +131,8 @@ export function EmployeeAccessPanel() {
       if (sequence !== loadSequence.current) return;
       setRequests(pending);
       setCompanies(companyList);
-      setEmployees(employeeList);
+      const roster = coalesceEmployeeRoster(employeeList);
+      setEmployees(roster);
       setAutoCheckoutPolicies(policies || {});
       setAutoCheckoutPoliciesLoaded(Boolean(policies));
       if (!policies) setError("Auto-checkout settings could not be loaded. Check the server connection; switches are disabled until they load.");
@@ -168,13 +169,13 @@ export function EmployeeAccessPanel() {
       });
       setSelectedRoleByEmployee((current) => {
         const next = { ...current };
-        for (const employee of employeeList) {
+        for (const employee of roster) {
           const employeeKey = getEmployeeId(employee) || getEmployeeEmail(employee);
           if (!employeeKey) continue;
           if (!next[employeeKey]) next[employeeKey] = getEmployeeRole(employee);
         }
         for (const employeeKey of Object.keys(next)) {
-          if (!employeeList.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
+          if (!roster.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
             delete next[employeeKey];
           }
         }
@@ -182,13 +183,13 @@ export function EmployeeAccessPanel() {
       });
       setSelectedCompanyIdsByEmployee((current) => {
         const next = { ...current };
-        for (const employee of employeeList) {
+        for (const employee of roster) {
           const employeeKey = getEmployeeId(employee) || getEmployeeEmail(employee);
           if (!employeeKey) continue;
-          next[employeeKey] = getEmployeeCompanyIds(employee, activeCompanyId);
+          next[employeeKey] = getEmployeeCompanyIds(employee);
         }
         for (const employeeKey of Object.keys(next)) {
-          if (!employeeList.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
+          if (!roster.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
             delete next[employeeKey];
           }
         }
@@ -363,9 +364,21 @@ export function EmployeeAccessPanel() {
           role,
           companyIds: validCompanyIds,
         });
-        const savedPolicies = await getAdminAutoCheckoutPoliciesRemote();
+        const [savedPolicies, savedRosterRows] = await Promise.all([
+          getAdminAutoCheckoutPoliciesRemote(),
+          getUsersRemote({ allCompanies: true }),
+        ]);
         if (savedPolicies[id] !== autoCheckoutEnabled) {
           throw new Error("Auto-checkout changed during access save. Please retry.");
+        }
+        const savedEmployee = coalesceEmployeeRoster(savedRosterRows).find((item) =>
+          getEmployeeId(item) === id || (email && getEmployeeEmail(item) === email));
+        const savedCompanyIds = savedEmployee ? getEmployeeCompanyIds(savedEmployee).filter((companyId) => companyById.has(companyId)) : [];
+        if (!savedEmployee || savedCompanyIds.length !== validCompanyIds.length || validCompanyIds.some((companyId) => !savedCompanyIds.includes(companyId))) {
+          throw new Error("Workspace access was not retained. Please retry; no success was reported.");
+        }
+        if (getEmployeeRole(savedEmployee) !== role) {
+          throw new Error("Role access was not retained. Please retry; no success was reported.");
         }
         setAutoCheckoutPolicies(savedPolicies);
         setAutoCheckoutDrafts((current) => {
@@ -609,6 +622,10 @@ export function EmployeeAccessPanel() {
         const deleteKey = id || email;
         const role = selectedRoleByEmployee[deleteKey] || getEmployeeRole(employee);
         const selectedCompanies = selectedCompanyIdsByEmployee[deleteKey] || [];
+        const savedCompanyNames = getEmployeeCompanyIds(employee)
+          .map((companyId) => companyById.get(companyId)?.name)
+          .filter(Boolean)
+          .join(", ");
         const isProtectedDelete = isAdminLikeEmployee(employee);
         const isDeleting = deletingId === deleteKey;
         const isResetting = resettingId === deleteKey;
@@ -628,7 +645,7 @@ export function EmployeeAccessPanel() {
                   {email || employee.login || "No email"} - current {getEmployeeRole(employee)}
                 </Text>
                 <Text style={[styles.requestMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-                  {employee.companyName || company?.name || "Company"}{employee.branch ? ` - ${employee.branch}` : ""}
+                  {savedCompanyNames || "Unassigned"}{savedCompanyNames && employee.branch ? ` - ${employee.branch}` : ""}
                 </Text>
               </View>
             </View>
@@ -791,7 +808,7 @@ export function EmployeeAccessPanel() {
         for (const employee of managedEmployees) {
           const employeeId = getEmployeeId(employee);
           if (!employeeId) continue;
-          const employeeCompanyIds = getEmployeeCompanyIds(employee, null);
+          const employeeCompanyIds = getEmployeeCompanyIds(employee);
           const belongsToZone = !zone.companyId || employeeCompanyIds.includes(zone.companyId);
           if (!belongsToZone && !assigned.includes(employeeId)) continue;
           const existing = eligibleEmployeesById.get(employeeId);

@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { deleteUserWorkspaceAccess, listUserWorkspaceAccess, saveUserWorkspaceAccess } from "../services/user-workspace-access";
 type AccessRequestRecord = any;
 export function registerUserRoutes(app: Express, deps: Record<string, any>) {
 const {
@@ -150,6 +151,7 @@ app.get("/api/users", requireAuth, async (req, res) => {
       const companyById = new Map<string, any>(
         companies.map((company: any) => [company.id, company]),
       );
+      const workspaceAccessByUserId = await listUserWorkspaceAccess(conn);
       try {
         await ensureAccessRequestAssignmentColumns();
       } catch {
@@ -242,7 +244,10 @@ app.get("/api/users", requireAuth, async (req, res) => {
           statut?: unknown;
         },
       ) => {
-        const assignedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
+        const dolibarrId = normalizeWhitespace(String(options?.dolibarrUser?.rowid || options?.dolibarrUser?.id || ""));
+        const accessId = dolibarrId || normalizeWhitespace(String(options?.appUser?.id || `access_${request.id}`));
+        const assignedCompanyIds = normalizeCompanyIds(workspaceAccessByUserId.get(accessId) || request.assignedCompanyIds)
+          .filter((id: string) => companyById.has(id));
         if (!assignedCompanyIds.length) return;
         if (companyId && !assignedCompanyIds.includes(companyId)) return;
 
@@ -355,10 +360,6 @@ app.get("/api/users", requireAuth, async (req, res) => {
         const request = (email && requestByEmail.get(email)) || (loginKey && requestByLogin.get(loginKey)) || null;
         if (!request) continue;
 
-        const assignedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
-        if (!assignedCompanyIds.length) continue;
-        if (companyId && !assignedCompanyIds.includes(companyId)) continue;
-
         addRosterEntry(request, {
           appUser,
           dolibarrUser: row,
@@ -372,9 +373,6 @@ app.get("/api/users", requireAuth, async (req, res) => {
 
       for (const request of approvedRequests) {
         if (mappedAccessRequestIds.has(String(request.id))) continue;
-        const assignedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
-        if (!assignedCompanyIds.length) continue;
-        if (companyId && !assignedCompanyIds.includes(companyId)) continue;
         addRosterEntry(request);
       }
 
@@ -396,11 +394,18 @@ app.get("/api/users", requireAuth, async (req, res) => {
         const role = normalizeRole(String(appUser.role || "employee"));
         if (!canonicalId || isLegacyDemoProfileName(name) || isLegacyDemoIdentity(email)) continue;
 
-        const assignedCompanyIds = normalizeCompanyIds([
+        const assignedCompanyIds = normalizeCompanyIds(workspaceAccessByUserId.get(canonicalId) || [
           ...parseAssignedEmployeeIds(appUser.company_ids_json),
           appUser.company_id,
-        ]);
-        if (!assignedCompanyIds.length) continue;
+        ]).filter((companyId: string) => companyById.has(companyId));
+        if (!assignedCompanyIds.length) {
+          if (!companyId && !dolibarrUser) mappedByScope.set(`unassigned:${canonicalId}`, {
+            id: canonicalId, user_id: canonicalId, name, email,
+            role, companyId: "", companyName: "Unassigned", assignedCompanyIds: [],
+            login: email ? email.split("@")[0] : canonicalId, statut: 1,
+          });
+          continue;
+        }
         if (companyId && !assignedCompanyIds.includes(companyId)) continue;
         const targetCompanyIds = companyId ? [companyId] : assignedCompanyIds;
         for (const assignedCompanyId of targetCompanyIds) {
@@ -451,10 +456,26 @@ app.get("/api/users", requireAuth, async (req, res) => {
         const name = normalizeWhitespace(`${dolibarrUser.firstname || ""} ${dolibarrUser.lastname || ""}`) || login || email || rowId || "Employee";
         if (!rowId || isLegacyDemoProfileName(name) || isLegacyDemoIdentity(email) || isLegacyDemoIdentity(login)) continue;
 
-        const assignedCompanyIds = normalizeCompanyIds([
+        const assignedCompanyIds = normalizeCompanyIds(workspaceAccessByUserId.get(rowId) || [
           ...parseAssignedEmployeeIds(appUser?.company_ids_json),
           appUser?.company_id || DEFAULT_COMPANY_ID,
-        ]);
+        ]).filter((companyId: string) => companyById.has(companyId));
+        // A legacy/default company id is not an assignment to one of the
+        // actual workspaces. Do not display the current admin workspace as
+        // this employee's office until an admin explicitly saves access.
+        if (!assignedCompanyIds.length) {
+          if (companyId || Array.from(mappedByScope.values()).some((entry) => String(entry.id) === rowId)) continue;
+          mappedByScope.set(`unassigned:${rowId}`, {
+            id: rowId, rowid: rowId, user_id: rowId, login,
+            firstname: normalizeWhitespace(String(dolibarrUser.firstname || "")),
+            lastname: normalizeWhitespace(String(dolibarrUser.lastname || "")),
+            name, email, role: appUser?.role ? normalizeRole(String(appUser.role)) : Number(dolibarrUser.admin || 0) === 1 ? "admin" : "employee",
+            admin: dolibarrUser.admin, employee: dolibarrUser.employee,
+            companyId: "", companyName: "Unassigned", assignedCompanyIds: [],
+            branch: "", statut: dolibarrUser.statut ?? 1,
+          });
+          continue;
+        }
         if (companyId && !assignedCompanyIds.includes(companyId)) continue;
         const targetCompanyIds = companyId ? [companyId] : assignedCompanyIds;
         let role = appUser?.role ? normalizeRole(String(appUser.role)) : Number(dolibarrUser.admin || 0) === 1 ? "admin" : "employee";
@@ -643,6 +664,8 @@ app.delete("/api/users/:id", requireAuth, requireRoles("admin"), async (req, res
           [resolvedUserId, resolvedEmail || "__none__"]
         ).catch(() => undefined);
       }
+
+      if (resolvedUserId) await deleteUserWorkspaceAccess(conn, resolvedUserId);
 
       if (resolvedUserId || resolvedEmail) {
         const [latestRows] = await conn.query(
@@ -925,6 +948,20 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
         ]
       );
       const dolibarrUser = rows?.[0] || null;
+      if (!dolibarrUser) {
+        const [appRows] = await conn.query(
+          "SELECT id FROM lff_users WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND approval_status = 'approved' LIMIT 1",
+          [targetId || "__none__", targetEmail || "__none__"],
+        );
+        const [requestRows] = await conn.query(
+          "SELECT id FROM lff_access_requests WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND status = 'approved' LIMIT 1",
+          [targetId.startsWith("access_") ? targetId.slice(7) : targetId || "__none__", targetEmail || "__none__"],
+        );
+        if (!appRows.length && !requestRows.length) {
+          res.status(404).json({ message: "Employee no longer exists. Refresh the list and retry." });
+          return;
+        }
+      }
       const resolvedUserId = normalizeWhitespace(String(dolibarrUser?.rowid || (targetId.includes("@") ? "" : targetId) || ""));
       const resolvedEmail = normalizeEmail(String(dolibarrUser?.email || targetEmail || ""));
       const resolvedLogin = normalizeLoginKey(String(dolibarrUser?.login || targetLogin || ""));
@@ -1051,6 +1088,13 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
       await syncWorkspaceGeofenceAccess(conn, geofenceIdentityIds, validCompanyIds).catch((error: unknown) => {
         console.warn("Workspace geofence sync failed", error);
       });
+      await saveUserWorkspaceAccess(
+        conn,
+        resolvedUserId || targetId,
+        validCompanyIds,
+        normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin"),
+      );
+
       await closeOpenAttendanceOutsideWorkspaceAccess(
         conn,
         geofenceIdentityIds,
