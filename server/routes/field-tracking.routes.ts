@@ -1719,30 +1719,6 @@ async function ensureIndex(pool: Pool, table: string, index: string, columns: st
   if (!rows.length) await pool.execute(`CREATE INDEX \`${index}\` ON \`${table}\` ${columns}`);
 }
 
-export async function getFieldVisitAutoCheckoutProtection(
-  pool: Pool,
-  employeeId: string,
-  scheduledDate: string,
-  companyId?: string | null,
-): Promise<{ protected: boolean; visitCount: number }> {
-  if (!employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate)) {
-    return { protected: false, visitCount: 0 };
-  }
-  await ensureTables(pool);
-  const params: string[] = [employeeId, scheduledDate, scheduledDate];
-  const companyFilter = companyId ? ' AND company_id=?' : '';
-  if (companyId) params.push(companyId);
-  const [rows] = await pool.execute<any[]>(
-    `SELECT COUNT(*) AS visit_count
-     FROM lff_place_assignments
-     WHERE employee_id=? AND (scheduled_date=? OR execution_date=?)
-       AND status IN ('pending','in_progress')${companyFilter}`,
-    params,
-  );
-  const visitCount = Math.max(0, Number(rows[0]?.visit_count || 0));
-  return { protected: visitCount > 0, visitCount };
-}
-
 /**
  * An employee-facing user may begin a scheduled field-work day from their current
  * location. The server, rather than the mobile client, owns this exception so

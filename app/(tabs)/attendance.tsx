@@ -31,7 +31,7 @@ import {
 } from "@/lib/storage";
 import { getEmployees } from "@/lib/employee-data";
 import type { AppUser, AttendanceCheckPayload, AttendanceRecord, Employee, Geofence, GeofenceEvaluation } from "@/lib/types";
-import { getAttendanceStatus, getCompanyAttendanceMonth, attendanceCheckIn, attendanceCheckOut, enqueueAttendanceAction, flushAttendanceQueue, getApiBaseUrlCandidates, getUserGeofences, getUsersRemote, getCompanyAttendanceToday, getCompanyProfilesRemote, removeQueuedAttendanceAction, isAutoCheckoutProtectedError, updateAttendanceApprovalRemote, type DolibarrUser } from "@/lib/attendance-api";
+import { getAttendanceStatus, getCompanyAttendanceMonth, attendanceCheckIn, attendanceCheckOut, enqueueAttendanceAction, flushAttendanceQueue, getApiBaseUrlCandidates, getUserGeofences, getUsersRemote, getCompanyAttendanceToday, getCompanyProfilesRemote, getMyAutoCheckoutPolicyRemote, removeQueuedAttendanceAction, isAutoCheckoutDisabledError, updateAttendanceApprovalRemote, type DolibarrUser } from "@/lib/attendance-api";
 import {
   ensureLocationServicesEnabled,
   getCurrentPositionWithTimeout,
@@ -965,7 +965,7 @@ function AttendanceScreenContent() {
   const autoCheckoutSamplesRef = useRef<AutoCheckoutClientSample[]>([]);
   const autoCheckoutFirstOutsideAtRef = useRef<number | null>(null);
   const autoCheckoutInFlightRef = useRef(false);
-  const autoCheckoutProtectedDateRef = useRef<string | null>(null);
+  const [autoCheckoutEnabled, setAutoCheckoutEnabled] = useState(true);
   const [autoCheckoutStatus, setAutoCheckoutStatus] = useState<string | null>(null);
   const [approvalActionId, setApprovalActionId] = useState<string | null>(null);
   const [permissionLoading, setPermissionLoading] = useState(false);
@@ -1004,6 +1004,18 @@ function AttendanceScreenContent() {
   const isSuperAdminAttendanceExempt = user ? isSystemAdministratorAccount(user) : false;
   const isEmployeeOfficeAttendance = true;
   const isOfficeGeofenceAttendance = true;
+  useEffect(() => {
+    if (!checkedInState || !user?.id || !appActive) return;
+    const refresh = () => void getMyAutoCheckoutPolicyRemote().then((policy) => setAutoCheckoutEnabled(policy.enabled)).catch(() => undefined);
+    refresh();
+    const timer = setInterval(refresh, 60_000);
+    return () => clearInterval(timer);
+  }, [appActive, checkedInState, user?.id]);
+  useEffect(() => {
+    if (!checkedInState || !user?.id || !isFocused) return;
+    if (autoCheckoutEnabled) void reconcileAttendanceGeofence().catch(console.warn);
+    else void stopAttendanceGeofence().catch(console.warn);
+  }, [autoCheckoutEnabled, checkedInState, isFocused, user?.id]);
   const remoteWindowOpensAt = fieldCheckInEligibility?.remoteCheckInOpensAt
     ? Date.parse(fieldCheckInEligibility.remoteCheckInOpensAt)
     : null;
@@ -1079,7 +1091,7 @@ function AttendanceScreenContent() {
       const rosterKey = `${activeUserId}:${includeAllWorkspaces ? attendanceCompanyIds.join("|") : companyId || ""}`;
       const cache = rosterCacheRef.current;
       const ROSTER_CACHE_TTL_MS = 120_000; // 2 minutes (was 5 min)
-      const [status, companyAttendance, employees, checkInEligibility] = await Promise.all([
+      const [status, companyAttendance, employees, checkInEligibility, autoCheckoutPolicy] = await Promise.all([
         getAttendanceStatus(selectedDate),
         isAdminAttendanceManager
           ? getCompanyAttendanceToday(undefined, selectedDate, true)
@@ -1103,6 +1115,7 @@ function AttendanceScreenContent() {
               scheduledDate: toMumbaiDateKey(new Date()),
             }))
           : Promise.resolve(null),
+        getMyAutoCheckoutPolicyRemote().catch(() => null),
       ]);
       if (requestId !== loadBaseDataRequestRef.current) return;
       const scopedRecords = activeCompanyId
@@ -1115,6 +1128,7 @@ function AttendanceScreenContent() {
       rosterCacheRef.current = { key: rosterKey, at: cache?.key === rosterKey && cache.employees === employees ? cache.at : Date.now(), employees };
       setRecords(scopedRecords);
       setFieldCheckInEligibility(checkInEligibility);
+      if (autoCheckoutPolicy) setAutoCheckoutEnabled(autoCheckoutPolicy.enabled);
       if (scopedActive) await AsyncStorage.removeItem(`@attendance_request:${activeUserId}:checkin`);
       else await AsyncStorage.removeItem(`@attendance_request:${activeUserId}:checkout`);
       activeAttendanceRef.current = scopedActive;
@@ -1352,12 +1366,11 @@ function AttendanceScreenContent() {
         void loadBaseData();
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       } catch (error) {
-        if (isAutoCheckoutProtectedError(error)) {
-          autoCheckoutProtectedDateRef.current = error.protectedDate || toMumbaiDateKey(new Date());
+        if (isAutoCheckoutDisabledError(error)) {
           await removeQueuedAttendanceAction("checkout", requestId).catch(() => undefined);
-          clearForegroundAutoCheckout(
-            `${error.visitCount || "A"} field visit${error.visitCount === 1 ? " is" : "s are"} assigned today. Attendance and tracking remain active outside the office.`,
-          );
+          setAutoCheckoutEnabled(false);
+          clearForegroundAutoCheckout("Auto-checkout is off for your account. Check out manually.");
+          await stopAttendanceGeofence().catch(console.warn);
           return;
         }
         setAutoCheckoutStatus(
@@ -1375,7 +1388,7 @@ function AttendanceScreenContent() {
 
   const processForegroundAutoCheckout = useCallback(
     async (location: LocationObject) => {
-      if (!checkedInState || !user?.id || isSuperAdminAttendanceExempt) {
+      if (!checkedInState || !user?.id || isSuperAdminAttendanceExempt || !autoCheckoutEnabled) {
         clearForegroundAutoCheckout(null);
         return;
       }
@@ -1383,14 +1396,6 @@ function AttendanceScreenContent() {
       if (!active?.id) {
         setAutoCheckoutStatus("Auto-checkout is waiting for the latest check-in session.");
         return;
-      }
-      const today = toMumbaiDateKey(new Date());
-      if (autoCheckoutProtectedDateRef.current === today) {
-        setAutoCheckoutStatus("Field visits are assigned today. Auto-checkout is paused; attendance and tracking remain active.");
-        return;
-      }
-      if (autoCheckoutProtectedDateRef.current && autoCheckoutProtectedDateRef.current !== today) {
-        autoCheckoutProtectedDateRef.current = null;
       }
       if (!active.geofenceId && active.geofenceName === "Remote field-work start") {
         setAutoCheckoutStatus("Field visit mode active. Live route tracking continues until you check out.");
@@ -1449,6 +1454,7 @@ function AttendanceScreenContent() {
       if (ready) await submitAutoCheckout(active, zone, nextSamples);
     },
     [
+      autoCheckoutEnabled,
       checkedInState,
       clearForegroundAutoCheckout,
       geofences,
@@ -1979,7 +1985,7 @@ function AttendanceScreenContent() {
           void reconcileAttendanceGeofence().catch(console.warn);
         } else {
           activeAttendanceRef.current = record;
-          clearForegroundAutoCheckout("Auto-checkout armed while you are checked in.");
+          clearForegroundAutoCheckout(autoCheckoutEnabled ? "Auto-checkout armed while you are checked in." : "Auto-checkout is off for your account. Check out manually.");
           // The attendance record is already confirmed above. Location permission prompts and
           // the first high-accuracy GPS fix may take up to 30 seconds, so they must never keep
           // the Check in button in its loading state.
@@ -1996,15 +2002,19 @@ function AttendanceScreenContent() {
               }
             }
             await ensureAttendanceNotificationPermission(true).catch(() => false);
+            const policy = await getMyAutoCheckoutPolicyRemote().catch(() => null);
+            if (policy) setAutoCheckoutEnabled(policy.enabled);
             const enabled = remoteFieldStart
               ? true
-              : await startAttendanceGeofence(record, geofences, true).catch(() => false);
+              : policy?.enabled === false ? false : await startAttendanceGeofence(record, geofences, true).catch(() => false);
             if (remoteFieldStart) {
               setAutoCheckoutStatus("Field visit mode active. Live route tracking started from your current location.");
+            } else if (policy?.enabled === false) {
+              setAutoCheckoutStatus("Auto-checkout is off for your account. Check out manually.");
             } else if (!enabled) {
               Alert.alert(
                 "Check-in saved",
-                "Auto-checkout needs Always/Background location permission. Enable it from Account or Android App Settings so the app can check out while locked."
+                "Auto-checkout needs Always/Background location permission. Enable it in Android App Settings so the app can check out while locked."
               );
             }
           })();

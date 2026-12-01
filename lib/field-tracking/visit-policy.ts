@@ -53,7 +53,7 @@ export function evaluateVisitSchedulePolicy(
   const directionsAvailableAt = new Date(opensAtMs).toISOString();
   // A pending visit from an earlier day remains executable after a fresh
   // attendance check-in. It never grants remote check-in or protects today's
-  // attendance from auto-checkout; those server queries remain date-exact.
+  // attendance from its normal manual or admin-controlled checkout rules.
   if (scheduledDate < today) {
     return { scheduledAt, directionsAvailableAt, directionsAllowed: true, remoteCheckInAllowed: false, reason: 'overdue' };
   }

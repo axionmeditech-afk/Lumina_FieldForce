@@ -54,6 +54,10 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
           }
           const reject = (message: string) => { res.status(400).json({ message }); };
           const automatic = type === "checkout" && payload.actionSource === "geofence_exit";
+          if (automatic && deps.isAutoCheckoutEnabled && !await deps.isAutoCheckoutEnabled(payload.userId)) {
+            res.status(403).json({ code: "AUTO_CHECKOUT_DISABLED", message: "Admin has turned off auto-checkout for this employee." });
+            return;
+          }
           if (!automatic && !payload.biometricVerified) {
             reject("Identity verification is required for attendance."); return;
           }
@@ -138,30 +142,6 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
             }
             if (capturedAt.getTime() < Date.parse(active.timestamp)) {
               reject("Checkout evidence predates the active check-in."); return;
-            }
-            const exitDate = toMumbaiDateKey(capturedAt);
-            const protection = deps.hasFieldVisitAutoCheckoutProtection
-              ? await deps.hasFieldVisitAutoCheckoutProtection(payload.userId, exitDate, active.companyId || companyId)
-              : { protected: false, visitCount: 0 };
-            if (protection.protected) {
-              res.status(409).json({
-                code: "FIELD_VISIT_DAY_PROTECTED",
-                message: `${protection.visitCount} field visit${protection.visitCount === 1 ? " is" : "s are"} assigned for ${exitDate}. Attendance remains checked in while outside the office.`,
-                attendanceActive: true,
-                protectedDate: exitDate,
-                visitCount: protection.visitCount,
-              });
-              void notifySupervisorsOfOfficeExit(deps, {
-                idSeed: `protected-office-exit:${active.id}`,
-                companyId: active.companyId || companyId || "",
-                employeeId: payload.userId,
-                employeeName: payload.userName,
-                title: "Employee left office for field work",
-                body: `${payload.userName} left the office geofence with ${protection.visitCount} field visit${protection.visitCount === 1 ? "" : "s"} assigned. Attendance remains active.`,
-                kind: "office_exit_field_work",
-                activeAttendanceId: active.id,
-              });
-              return;
             }
           }
           if (type === "checkin" && !zone.insideConfirmed && !remoteFieldCheckIn) {

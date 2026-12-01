@@ -9,15 +9,16 @@ import {
   attendanceCheckOut,
   enqueueAttendanceAction,
   getAttendanceStatus,
+  getCachedAutoCheckoutPolicy,
+  getMyAutoCheckoutPolicyRemote,
   getUserGeofences,
   removeQueuedAttendanceAction,
-  isAutoCheckoutProtectedError,
+  isAutoCheckoutDisabledError,
 } from "./attendance-api";
 import { ensureAttendanceNotificationPermission, notifyAutoCheckoutPending, notifyAutoCheckoutSynced, notifyCheckInAvailable } from "./attendance-notifications";
 import { getVerifiedLocationEvidence } from "./location-service";
 import { evaluateAutoCheckoutExit, getEffectiveGeofenceRadiusMeters } from "./geofence";
 import type { AttendanceCheckPayload, AttendanceRecord, Geofence } from "./types";
-import { toMumbaiDateKey } from "./ist-time";
 import { FIELD_TRACKING_LOCATION_TASK } from "./field-tracking/task-names";
 
 const GEOFENCE_TASK = "BACKGROUND_ATTENDANCE_GEOFENCE_TASK";
@@ -45,7 +46,6 @@ type Session = {
   pendingExitAt?: string;
   exitSamples?: ExitSample[];
   confirmedExit?: AttendanceCheckPayload;
-  autoCheckoutProtectedDate?: string;
   watchdogVersion?: number;
 };
 let running: Promise<void> | null = null;
@@ -225,6 +225,8 @@ export async function startAttendanceGeofence(active: AttendanceRecord, zones: G
 async function startAttendanceGeofenceInternal(active: AttendanceRecord, zones: Geofence[], requestPermission: boolean): Promise<boolean> {
   try {
     if (!await available()) return false;
+    const policy = await getMyAutoCheckoutPolicyRemote().catch(() => getCachedAutoCheckoutPolicy());
+    if (!policy.enabled) { await stopAttendanceGeofenceInternal(); return false; }
     if (!await ensureBackgroundLocationPermission(requestPermission)) return false;
     if (requestPermission) await ensureAttendanceNotificationPermission(true).catch(console.warn);
     const zone = zones.find(item => item.id === active.geofenceId && item.isActive);
@@ -384,12 +386,7 @@ async function clearPendingExit() {
 async function verifyExit(locations?: LocationObject[]) {
   let session = await readSession();
   if (!session) return;
-  const today = toMumbaiDateKey(new Date());
-  if (session.autoCheckoutProtectedDate === today) return;
-  if (session.autoCheckoutProtectedDate && session.autoCheckoutProtectedDate !== today) {
-    session = { ...session, autoCheckoutProtectedDate: undefined };
-    await saveSession(session);
-  }
+  if (!(await getCachedAutoCheckoutPolicy()).enabled) { await stopAttendanceGeofenceInternal(); return; }
   if (!session.pendingExit && !session.confirmedExit) return;
   if (!session.confirmedExit) {
     session = mergeOutsideSamples(session, locations);
@@ -438,21 +435,14 @@ async function verifyExit(locations?: LocationObject[]) {
   try {
     record = await attendanceCheckOut(payload);
   } catch (error) {
-    if (!isAutoCheckoutProtectedError(error)) {
+    if (!isAutoCheckoutDisabledError(error)) {
       if (newlyConfirmed) {
         await notifyAutoCheckoutPending({ detectedAt: payload.capturedAtClient!, distanceMeters: payload.geofenceDistanceMeters }).catch(console.warn);
       }
       throw error;
     }
     await removeQueuedAttendanceAction("checkout", requestId);
-    await saveSession({
-      ...session,
-      pendingExit: false,
-      pendingExitAt: undefined,
-      exitSamples: [],
-      confirmedExit: undefined,
-      autoCheckoutProtectedDate: error.protectedDate || today,
-    });
+    await stopAttendanceGeofenceInternal();
     return;
   }
   await addAttendance(record);
@@ -475,7 +465,7 @@ export async function retryPendingAttendanceExit(locations?: LocationObject[]) {
 async function handleLocationWatchdog(locations: LocationObject[]) {
   const session = await readSession();
   if (!session || locations.length === 0) return;
-  if (session.autoCheckoutProtectedDate === toMumbaiDateKey(new Date())) return;
+  if (!(await getCachedAutoCheckoutPolicy()).enabled) { await stopAttendanceGeofenceInternal(); return; }
   if (session.confirmedExit) { await verifyExit(); return; }
   const hasOutside = locations.some((location) => toExitSample(session.zone, location));
   const hasInside = locations.some((location) => {

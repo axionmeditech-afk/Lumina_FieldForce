@@ -36,6 +36,7 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
   } = deps;
 
   app.get("/api/companies", requireAuth, async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     if (!isMySqlStateEnabled()) {
       res.status(503).json({ message: "Company database storage is not configured." });
       return;

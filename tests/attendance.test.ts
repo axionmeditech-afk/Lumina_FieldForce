@@ -4,6 +4,8 @@ import { once } from "node:events";
 import { test } from "node:test";
 import express from "express";
 import { registerAttendanceActionRoutes } from "../server/routes/attendance-actions.routes";
+import { registerAttendanceShiftRoutes } from "../server/routes/attendance-shifts.routes";
+import { registerAutoCheckoutPolicyRoutes } from "../server/routes/auto-checkout-policy.routes";
 import { resolveGeofenceStatus } from "../server/services/attendance-guard";
 import { normalizeWorkspaceShift, shiftWindow, workspaceShiftForUser } from "../server/services/attendance-shifts";
 import type { AttendanceRecord, AttendanceShift, Geofence } from "../lib/types";
@@ -18,6 +20,73 @@ test("workspace shift is opt-in for existing workspaces and inherited by assigne
   assert.equal(first.startTime, "08:30");
   assert.equal(second.autoCloseMinutes, 90);
   assert.notEqual(first.userId, second.userId);
+});
+
+test("employee shift endpoint reads the workspace and exposes no individual override route", async () => {
+  const app = express();
+  let active = true;
+  registerAttendanceShiftRoutes(app, {
+    requireAuth: (req: any, _res: any, next: any) => { req.auth = { sub: "51", role: "employee" }; next(); },
+    findActiveAttendanceInMySql: async () => null,
+    resolveRequestCompanyId: async () => "office",
+    listCompanyProfilesFromMySqlRaw: async () => [{ id: "office", attendanceShift: { active, startTime: "08:30", endTime: "17:30", workingDays: [1, 2, 3, 4, 5], checkInReminderMinutes: 15, checkoutReminderMinutes: 10, autoCloseMinutes: 90 } }],
+    getRequestUser: () => ({ name: "First" }),
+  });
+  const server = app.listen(0);
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Test server has no port");
+    const url = `http://127.0.0.1:${address.port}`;
+    const first = await fetch(`${url}/api/attendance/shift`);
+    assert.equal((await first.json()).shift.active, true);
+    active = false;
+    const second = await fetch(`${url}/api/attendance/shift`);
+    assert.equal((await second.json()).shift.active, false);
+    assert.equal((await fetch(`${url}/api/attendance/shifts`)).status, 404);
+    assert.equal((await fetch(`${url}/api/attendance/shifts/51`, { method: "PUT" })).status, 404);
+  } finally {
+    server.close();
+  }
+});
+
+test("admin auto-checkout switch persists and employee endpoint reads the saved value", async () => {
+  const values = new Map<string, boolean>();
+  const pool = {
+    execute: async (sql: string, params: any[] = []) => {
+      if (sql.includes("INSERT INTO lff_auto_checkout_policy")) values.set(String(params[0]), Number(params[1]) === 1);
+      return [{ affectedRows: 1 }];
+    },
+    query: async (sql: string, params: any[] = []) => {
+      if (sql.includes("WHERE user_id=?")) return [values.has(String(params[0])) ? [{ enabled: values.get(String(params[0])) ? 1 : 0 }] : []];
+      return [[...values].map(([user_id, enabled]) => ({ user_id, enabled: enabled ? 1 : 0 }))];
+    },
+  };
+  const app = express();
+  app.use(express.json());
+  registerAutoCheckoutPolicyRoutes(app, {
+    requireAuth: (req: any, _res: any, next: any) => { req.auth = { sub: req.header("x-test-role") === "admin" ? "admin" : req.header("x-test-user") || "51", role: req.header("x-test-role") || "employee" }; next(); },
+    requireRoles: (role: string) => (req: any, res: any, next: any) => req.auth.role === role ? next() : res.status(403).json({ message: "Forbidden" }),
+    getMySqlPool: async () => pool,
+    listEmployeesFromMySql: async () => [{ id: "51" }],
+  });
+  const server = app.listen(0);
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Test server has no port");
+    const url = `http://127.0.0.1:${address.port}`;
+    assert.equal((await (await fetch(`${url}/api/attendance/auto-checkout-policy`)).json()).enabled, true);
+    assert.equal((await fetch(`${url}/api/admin/auto-checkout-policies/51`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) })).status, 403);
+    const saved = await fetch(`${url}/api/admin/auto-checkout-policies/51`, { method: "PUT", headers: { "content-type": "application/json", "x-test-role": "admin" }, body: JSON.stringify({ enabled: false }) });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).enabled, false);
+    assert.equal((await (await fetch(`${url}/api/attendance/auto-checkout-policy`)).json()).enabled, false);
+    assert.equal((await (await fetch(`${url}/api/attendance/auto-checkout-policy`, { headers: { "x-test-user": "dolibarr_51" } })).json()).enabled, false);
+    assert.equal((await (await fetch(`${url}/api/admin/auto-checkout-policies`, { headers: { "x-test-role": "admin" } })).json()).policies["51"], false);
+  } finally {
+    server.close();
+  }
 });
 
 test("shift reminders and auto-close follow the configured IST shift, including overnight work", () => {
@@ -94,7 +163,9 @@ test("background exit submits while stationary and survives offline restart with
     },
     "./attendance-api": {
       enqueueAttendanceAction: async (_: string, payload: any) => payload, removeQueuedAttendanceAction: async () => {},
-      isAutoCheckoutProtectedError: (error: any) => error?.code === "FIELD_VISIT_DAY_PROTECTED",
+      isAutoCheckoutDisabledError: (error: any) => error?.code === "AUTO_CHECKOUT_DISABLED",
+      getMyAutoCheckoutPolicyRemote: async () => ({ enabled: true }),
+      getCachedAutoCheckoutPolicy: async () => ({ enabled: true }),
       attendanceCheckOut: async (payload: any) => {
         requests++; lastPayload = payload;
         if (!networkWorks) throw new Error("Network unavailable");
@@ -187,7 +258,32 @@ test("queue retry keeps concurrent new events, uses one flush and updates local 
   assert.equal(notifications, 1);
 });
 
-test("scheduled visit protection removes queued auto-checkout without stopping attendance", async () => {
+test("admin OFF setting prevents the native auto-checkout watcher from starting", async () => {
+  let geofenceStarts = 0;
+  let watchdogStarts = 0;
+  const runtime = await mobileModule("lib/attendance-background.ts", {
+    "expo-task-manager": { defineTask: () => {}, isAvailableAsync: async () => true },
+    "expo-location": {
+      Accuracy: { High: 4 }, GeofencingEventType: { Enter: 1, Exit: 2 },
+      hasStartedGeofencingAsync: async () => false, hasStartedLocationUpdatesAsync: async () => false,
+      stopGeofencingAsync: async () => {}, stopLocationUpdatesAsync: async () => {},
+      startGeofencingAsync: async () => { geofenceStarts++; },
+      startLocationUpdatesAsync: async () => { watchdogStarts++; },
+    },
+    "expo-constants": { appOwnership: "standalone" }, "react-native": { Platform: { OS: "android" } },
+    "@react-native-async-storage/async-storage": { getItem: async () => null, setItem: async () => {}, removeItem: async () => {} },
+    "./storage": { getCurrentUser: async () => ({ id: "51" }), getApiToken: async () => "token", getOrCreateDeviceId: async () => "device" },
+    "./attendance-api": { getMyAutoCheckoutPolicyRemote: async () => ({ enabled: false }), getCachedAutoCheckoutPolicy: async () => ({ enabled: false }) },
+    "./attendance-notifications": {}, "./field-tracking/attendance-lifecycle": {}, "./location-service": {},
+  });
+  const active = { id: "checkin", userId: "51", deviceId: "device", geofenceId: "office" };
+  const zone = { id: "office", companyId: "company", isActive: true, latitude: 23, longitude: 72, radiusMeters: 500 };
+  assert.equal(await runtime.startAttendanceGeofence(active, [zone], true), false);
+  assert.equal(geofenceStarts, 0);
+  assert.equal(watchdogStarts, 0);
+});
+
+test("admin OFF setting removes queued auto-checkout without stopping attendance", async () => {
   let queue: any[] = [];
   let checkedIn = true;
   let trackerStops = 0;
@@ -204,20 +300,17 @@ test("scheduled visit protection removes queued auto-checkout without stopping a
       addAttendance: async () => {}, setCheckedIn: async (value: boolean) => { checkedIn = value; },
     },
   }, { fetch: async () => new Response(JSON.stringify({
-    code: "FIELD_VISIT_DAY_PROTECTED",
-    message: "A field visit is assigned today.",
-    attendanceActive: true,
-    protectedDate: "2026-11-18",
-    visitCount: 1,
-  }), { status: 409, headers: { "content-type": "application/json" } }) });
+    code: "AUTO_CHECKOUT_DISABLED",
+    message: "Admin has turned off auto-checkout.",
+  }), { status: 403, headers: { "content-type": "application/json" } }) });
   await api.enqueueAttendanceAction("checkout", {
-    userId: "employee", actionSource: "geofence_exit", requestId: "protected-exit-event",
+    userId: "employee", actionSource: "geofence_exit", requestId: "disabled-exit-event",
     capturedAtClient: "2026-11-18T06:00:00.000Z",
   });
   await api.flushAttendanceQueue();
-  assert.equal(queue.length, 0, "protected geofence evidence must not retry into a later checkout");
-  assert.equal(checkedIn, true, "attendance must remain active on the scheduled visit date");
-  assert.equal(trackerStops, 0, "field tracking must continue when auto-checkout is suppressed");
+  assert.equal(queue.length, 0, "disabled geofence evidence must not retry into a later checkout");
+  assert.equal(checkedIn, true, "attendance must remain active when admin switched auto-checkout off");
+  assert.equal(trackerStops, 0, "field tracking must continue when auto-checkout is off");
 });
 
 test("geofenced attendance accepts valid evidence, rejects invalid evidence, and allows checkout", async () => {
@@ -230,7 +323,7 @@ test("geofenced attendance accepts valid evidence, rejects invalid evidence, and
   let zones = [office];
   let databaseEnabled = false;
   let rejectDatabaseWrite = false;
-  let fieldVisitProtected = false;
+  let autoCheckoutAllowed = true;
   let remoteFieldCheckInAllowed = false;
   let authRole = "salesperson";
   registerAttendanceActionRoutes(app, {
@@ -259,7 +352,8 @@ test("geofenced attendance accepts valid evidence, rejects invalid evidence, and
     resolveGeofenceStatus,
     randomUUID, insertAttendanceInMySql: async (record: AttendanceRecord) => { if (rejectDatabaseWrite) throw new Error("Simulated DB outage"); records.push(record); }, broadcastAttendanceUpdate: () => {},
     resolveDolibarrConfigForUser: async () => null, syncAttendanceWithDolibarr: async () => {},
-    hasFieldVisitAutoCheckoutProtection: async () => ({ protected: fieldVisitProtected, visitCount: fieldVisitProtected ? 2 : 0 }),
+    isAutoCheckoutEnabled: async () => autoCheckoutAllowed,
+    hasFieldVisitAutoCheckoutProtection: async () => { throw new Error("Task assignments must not control auto-checkout"); },
     getFieldVisitRemoteCheckInEligibility: async () => ({ remoteCheckInAllowed: remoteFieldCheckInAllowed, visitCount: remoteFieldCheckInAllowed ? 1 : 0 }),
   });
   const server = app.listen(0, "127.0.0.1");
@@ -323,10 +417,10 @@ test("geofenced attendance accepts valid evidence, rejects invalid evidence, and
     records.at(-1)!.timestamp = new Date(Date.now() - 4 * 3600000).toISOString();
     const detectedAt = new Date(Date.now() - 3 * 3600000).toISOString();
     zones = [];
-    fieldVisitProtected = true;
-    assert.equal(await post("checkout", { ...automatic, capturedAtClient: detectedAt }), 409, "a scheduled field-visit day must suppress geofence auto-checkout");
-    assert.equal(records.at(-1)!.type, "checkin", "suppressed auto-checkout must leave attendance active");
-    fieldVisitProtected = false;
+    autoCheckoutAllowed = false;
+    assert.equal(await post("checkout", { ...automatic, capturedAtClient: detectedAt }), 403, "admin OFF must block geofence auto-checkout");
+    assert.equal(records.at(-1)!.type, "checkin", "admin OFF must leave attendance active");
+    autoCheckoutAllowed = true;
     assert.equal(await post("checkout", { ...automatic, capturedAtClient: detectedAt }), 201);
     const afterExitCount = records.length;
     assert.equal(records.at(-1)!.timestamp, detectedAt);

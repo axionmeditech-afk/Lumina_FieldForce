@@ -64,6 +64,8 @@ export interface DolibarrUser {
   branch?: string;
 }
 
+export type AutoCheckoutPolicy = { enabled: boolean };
+
 export interface RemoteStateResponse<T> {
   key: string;
   value: T | null;
@@ -370,23 +372,15 @@ class ApiHttpError extends Error {
   ) { super(message); }
 }
 
-export class AutoCheckoutProtectedError extends Error {
-  readonly code = "FIELD_VISIT_DAY_PROTECTED" as const;
-
-  constructor(
-    message: string,
-    readonly protectedDate: string,
-    readonly visitCount: number,
-  ) {
-    super(message);
-    this.name = "AutoCheckoutProtectedError";
-  }
+export class AutoCheckoutDisabledError extends Error {
+  readonly code = "AUTO_CHECKOUT_DISABLED" as const;
+  constructor(message: string) { super(message); this.name = "AutoCheckoutDisabledError"; }
 }
 
-export function isAutoCheckoutProtectedError(error: unknown): error is AutoCheckoutProtectedError {
-  return error instanceof AutoCheckoutProtectedError || (
+export function isAutoCheckoutDisabledError(error: unknown): error is AutoCheckoutDisabledError {
+  return error instanceof AutoCheckoutDisabledError || (
     error instanceof Error &&
-    (error as { code?: unknown }).code === "FIELD_VISIT_DAY_PROTECTED"
+    (error as { code?: unknown }).code === "AUTO_CHECKOUT_DISABLED"
   );
 }
 
@@ -760,6 +754,7 @@ export async function reviewAdminAccessRequest(payload: {
 export async function getCompanyProfilesRemote(): Promise<CompanyProfile[]> {
   return fetchJson<CompanyProfile[]>("/companies", {
     method: "GET",
+    cache: "no-store",
   });
 }
 
@@ -823,13 +818,9 @@ async function submitAttendanceAction(type: "checkin" | "checkout", payload: Att
     if (!automatic) await AsyncStorage.removeItem(key);
     return record;
   } catch (error) {
-    if (automatic && error instanceof ApiHttpError && error.code === "FIELD_VISIT_DAY_PROTECTED") {
+    if (automatic && error instanceof ApiHttpError && error.code === "AUTO_CHECKOUT_DISABLED") {
       if (payload.requestId) await removeQueuedAttendanceAction(type, payload.requestId);
-      throw new AutoCheckoutProtectedError(
-        error.message,
-        typeof error.details?.protectedDate === "string" ? error.details.protectedDate : "",
-        Math.max(0, Number(error.details?.visitCount || 0)),
-      );
+      throw new AutoCheckoutDisabledError(error.message);
     }
     if (!automatic && error instanceof ApiHttpError && error.status >= 400 && error.status < 500) await AsyncStorage.removeItem(key);
     throw error;
@@ -1002,9 +993,8 @@ async function flushAttendanceQueueOnce(): Promise<void> {
       }
       if (entry.payload.requestId) await removeQueuedAttendanceAction(entry.type, entry.payload.requestId);
     } catch (error) {
-      if (isAutoCheckoutProtectedError(error)) {
-        // The server deliberately kept attendance open for a scheduled field
-        // visit. submitAttendanceAction already removed this stale exit item.
+      if (isAutoCheckoutDisabledError(error)) {
+        // The admin policy keeps attendance open. The stale exit was removed.
         continue;
       }
       await updateQueue(items => items.map(item => item.type === entry.type && item.payload.requestId === entry.payload.requestId
@@ -1017,6 +1007,36 @@ async function flushAttendanceQueueOnce(): Promise<void> {
 
 
 // --- Users ---
+export async function getMyAutoCheckoutPolicyRemote(): Promise<AutoCheckoutPolicy> {
+  const result = await fetchJsonWithTimeout<AutoCheckoutPolicy>("/attendance/auto-checkout-policy", { method: "GET", cache: "no-store", skipGlobalLoading: true }, 8000);
+  if (typeof result?.enabled !== "boolean") throw new Error("Server returned an invalid auto-checkout setting.");
+  const user = await getCurrentUser();
+  if (user?.id) await AsyncStorage.setItem(`@auto_checkout_policy:${user.id}`, result.enabled ? "1" : "0");
+  return result;
+}
+
+export async function getCachedAutoCheckoutPolicy(): Promise<AutoCheckoutPolicy> {
+  const user = await getCurrentUser();
+  const value = user?.id ? await AsyncStorage.getItem(`@auto_checkout_policy:${user.id}`) : null;
+  return { enabled: value !== "0" };
+}
+
+export async function getAdminAutoCheckoutPoliciesRemote(): Promise<Record<string, boolean>> {
+  const result = await fetchJson<{ policies: Record<string, boolean> }>("/admin/auto-checkout-policies", { method: "GET", cache: "no-store" });
+  if (!result?.policies || typeof result.policies !== "object") throw new Error("Server returned invalid auto-checkout settings.");
+  return result.policies;
+}
+
+export async function saveAdminAutoCheckoutPolicyRemote(userId: string, enabled: boolean): Promise<AutoCheckoutPolicy> {
+  const saved = await fetchJson<AutoCheckoutPolicy>(`/admin/auto-checkout-policies/${encodeURIComponent(userId)}`, {
+    method: "PUT", body: JSON.stringify({ enabled }),
+  });
+  if (saved?.enabled !== enabled) throw new Error("Auto-checkout setting did not persist. Please update the server and retry.");
+  const policies = await getAdminAutoCheckoutPoliciesRemote();
+  if (policies[userId] !== enabled) throw new Error("Auto-checkout setting was not retained in the database.");
+  return saved;
+}
+
 export async function getUsersRemote(options?: { companyId?: string | null; allCompanies?: boolean }): Promise<DolibarrUser[]> {
   const params = new URLSearchParams();
   if (options?.companyId) params.set("companyId", options.companyId);
@@ -1123,22 +1143,9 @@ export async function updateAttendanceApprovalRemote(attendanceId: string, statu
   });
 }
 
-export async function getAttendanceShiftsRemote(companyId?: string | null): Promise<AttendanceShift[]> {
-  const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
-  const result = await fetchJson<{ items: AttendanceShift[] }>(`/attendance/shifts${query}`, { method: "GET" });
-  return Array.isArray(result.items) ? result.items : [];
-}
-
 export async function getMyAttendanceShiftRemote(): Promise<AttendanceShift | null> {
-  const result = await fetchJson<{ shift: AttendanceShift | null }>("/attendance/shift", { method: "GET", skipGlobalLoading: true });
+  const result = await fetchJson<{ shift: AttendanceShift | null }>("/attendance/shift", { method: "GET", cache: "no-store", skipGlobalLoading: true });
   return result.shift || null;
-}
-
-export async function saveAttendanceShiftRemote(shift: AttendanceShift): Promise<AttendanceShift> {
-  return fetchJson<AttendanceShift>(`/attendance/shifts/${encodeURIComponent(shift.userId)}`, {
-    method: "PUT",
-    body: JSON.stringify(shift),
-  });
 }
 
 export async function getCompanyAttendanceMonth(companyId: string | undefined, month: string, allCompanies = false): Promise<AttendanceRecord[]> {

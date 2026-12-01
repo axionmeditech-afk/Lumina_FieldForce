@@ -30,23 +30,8 @@ export function workspaceShiftForUser(companyId: string, userId: string, userNam
 export async function ensureAttendanceShiftTables(pool: Pool): Promise<void> {
   if (!tablesReady) {
     tablesReady = (async () => {
-      await pool.execute(`CREATE TABLE IF NOT EXISTS lff_attendance_shifts (
-        company_id VARCHAR(64) NOT NULL,
-        user_id VARCHAR(64) NOT NULL,
-        user_name VARCHAR(191) NOT NULL,
-        timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Kolkata',
-        start_time TIME NOT NULL DEFAULT '09:00:00',
-        end_time TIME NOT NULL DEFAULT '18:00:00',
-        working_days_json VARCHAR(64) NOT NULL DEFAULT '[1,2,3,4,5,6]',
-        checkin_reminder_minutes SMALLINT NOT NULL DEFAULT 15,
-        checkout_reminder_minutes SMALLINT NOT NULL DEFAULT 10,
-        auto_close_minutes SMALLINT NOT NULL DEFAULT 120,
-        active TINYINT(1) NOT NULL DEFAULT 1,
-        created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-        updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-        PRIMARY KEY (company_id, user_id),
-        KEY idx_lff_attendance_shifts_active (active, company_id)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      // Legacy per-user shift rows are deliberately left in place for audit,
+      // but are no longer read or written by the application.
       await pool.execute(`CREATE TABLE IF NOT EXISTS lff_attendance_shift_events (
         id VARCHAR(64) NOT NULL,
         company_id VARCHAR(64) NOT NULL,
@@ -55,59 +40,21 @@ export async function ensureAttendanceShiftTables(pool: Pool): Promise<void> {
         event_kind VARCHAR(48) NOT NULL,
         details LONGTEXT NULL,
         created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        sent_at DATETIME(3) NULL,
+        last_attempt_at DATETIME(3) NULL,
+        attempt_count INT NOT NULL DEFAULT 0,
         PRIMARY KEY (id),
         UNIQUE KEY uk_lff_shift_event_once (company_id, user_id, event_date, event_kind)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await pool.execute("ALTER TABLE lff_attendance_shift_events ADD COLUMN IF NOT EXISTS sent_at DATETIME(3) NULL");
+      await pool.execute("ALTER TABLE lff_attendance_shift_events ADD COLUMN IF NOT EXISTS last_attempt_at DATETIME(3) NULL");
+      await pool.execute("ALTER TABLE lff_attendance_shift_events ADD COLUMN IF NOT EXISTS attempt_count INT NOT NULL DEFAULT 0");
     })().catch((error) => {
       tablesReady = null;
       throw error;
     });
   }
   return tablesReady;
-}
-
-export function mapAttendanceShift(row: any): AttendanceShift {
-  let workingDays = [1, 2, 3, 4, 5, 6];
-  try {
-    const parsed = JSON.parse(String(row.working_days_json || "[]"));
-    if (Array.isArray(parsed)) workingDays = parsed.map(Number).filter((day) => Number.isInteger(day) && day >= 0 && day <= 6);
-  } catch { /* use default */ }
-  return {
-    userId: String(row.user_id),
-    userName: String(row.user_name || "Employee"),
-    companyId: String(row.company_id),
-    timezone: String(row.timezone || "Asia/Kolkata"),
-    startTime: String(row.start_time || "09:00").slice(0, 5),
-    endTime: String(row.end_time || "18:00").slice(0, 5),
-    workingDays,
-    checkInReminderMinutes: Number(row.checkin_reminder_minutes ?? 15),
-    checkoutReminderMinutes: Number(row.checkout_reminder_minutes ?? 10),
-    autoCloseMinutes: Number(row.auto_close_minutes ?? 120),
-    active: Boolean(row.active),
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at || ""),
-  };
-}
-
-export async function listAttendanceShifts(pool: Pool, companyId: string): Promise<AttendanceShift[]> {
-  await ensureAttendanceShiftTables(pool);
-  const [rows] = await pool.query<any[]>("SELECT * FROM lff_attendance_shifts WHERE company_id=? ORDER BY user_name", [companyId]);
-  return rows.map(mapAttendanceShift);
-}
-
-export async function upsertAttendanceShift(pool: Pool, shift: AttendanceShift): Promise<AttendanceShift> {
-  await ensureAttendanceShiftTables(pool);
-  await pool.execute(
-    `INSERT INTO lff_attendance_shifts
-      (company_id,user_id,user_name,timezone,start_time,end_time,working_days_json,checkin_reminder_minutes,checkout_reminder_minutes,auto_close_minutes,active)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)
-     ON DUPLICATE KEY UPDATE user_name=VALUES(user_name), timezone=VALUES(timezone), start_time=VALUES(start_time),
-       end_time=VALUES(end_time), working_days_json=VALUES(working_days_json), checkin_reminder_minutes=VALUES(checkin_reminder_minutes),
-       checkout_reminder_minutes=VALUES(checkout_reminder_minutes), auto_close_minutes=VALUES(auto_close_minutes), active=VALUES(active)`,
-    [shift.companyId, shift.userId, shift.userName, "Asia/Kolkata", `${shift.startTime}:00`, `${shift.endTime}:00`,
-      JSON.stringify(shift.workingDays), shift.checkInReminderMinutes, shift.checkoutReminderMinutes, shift.autoCloseMinutes, shift.active ? 1 : 0],
-  );
-  const [rows] = await pool.query<any[]>("SELECT * FROM lff_attendance_shifts WHERE company_id=? AND user_id=? LIMIT 1", [shift.companyId, shift.userId]);
-  return mapAttendanceShift(rows[0]);
 }
 
 function minutes(value: string): number {
@@ -128,13 +75,19 @@ export function shiftWindow(shift: AttendanceShift, date: string) {
   };
 }
 
-async function claimEvent(pool: Pool, shift: AttendanceShift, date: string, kind: string, details: object): Promise<boolean> {
+async function queueEvent(pool: Pool, shift: AttendanceShift, date: string, kind: string, details: object): Promise<void> {
   const id = createHash("sha256").update(`${shift.companyId}:${shift.userId}:${date}:${kind}`).digest("hex");
-  const [result] = await pool.execute<any>(
+  await pool.execute(
     "INSERT IGNORE INTO lff_attendance_shift_events (id,company_id,user_id,event_date,event_kind,details) VALUES (?,?,?,?,?,?)",
     [id, shift.companyId, shift.userId, date, kind, JSON.stringify(details)],
   );
-  return Number(result.affectedRows || 0) === 1;
+}
+
+async function cancelQueuedEvent(pool: Pool, shift: AttendanceShift, date: string, kind: string): Promise<void> {
+  await pool.execute(
+    "UPDATE lff_attendance_shift_events SET sent_at=NOW(3) WHERE company_id=? AND user_id=? AND event_date=? AND event_kind=? AND sent_at IS NULL",
+    [shift.companyId, shift.userId, date, kind],
+  );
 }
 
 async function getDayState(pool: Pool, shift: AttendanceShift, window: ReturnType<typeof shiftWindow>) {
@@ -152,17 +105,47 @@ async function getDayState(pool: Pool, shift: AttendanceShift, window: ReturnTyp
   return { hasCheckIn: rows.some((row) => row.type === "checkin"), active };
 }
 
-async function sendReminder(pool: Pool, shift: AttendanceShift, title: string, body: string, kind: string) {
-  return sendPushToUsers(pool, {
-    userIds: [shift.userId],
-    companyId: shift.companyId,
-    payload: {
-      title,
-      body,
-      categoryId: kind === "checkout_reminder" ? "ATTENDANCE_CHECKOUT_CATEGORY" : undefined,
-      data: { screen: "attendance", kind, intent: kind === "checkout_reminder" ? "checkout" : "checkin" },
-    },
-  });
+async function deliverPendingReminders(pool: Pool, now: Date): Promise<void> {
+  const [rows] = await pool.query<any[]>(
+    `SELECT id, company_id, user_id, event_kind, details FROM lff_attendance_shift_events
+     WHERE sent_at IS NULL AND event_kind IN ('checkin_reminder','checkout_reminder','auto_close')
+       AND (last_attempt_at IS NULL OR last_attempt_at < DATE_SUB(NOW(3), INTERVAL 2 MINUTE))
+     ORDER BY created_at ASC LIMIT 100`,
+  );
+  for (const row of rows) {
+    let details: any = {};
+    try { details = JSON.parse(String(row.details || "{}")); } catch { /* malformed event expires below */ }
+    const notice = details.notification;
+    const expiry = Date.parse(String(notice?.expiresAt || ""));
+    if (!notice?.title || !notice?.body || !Number.isFinite(expiry) || now.getTime() >= expiry) {
+      await pool.execute("UPDATE lff_attendance_shift_events SET sent_at=NOW(3) WHERE id=? AND sent_at IS NULL", [row.id]);
+      continue;
+    }
+    const [claim] = await pool.execute<any>(
+      `UPDATE lff_attendance_shift_events SET last_attempt_at=NOW(3), attempt_count=attempt_count+1
+       WHERE id=? AND sent_at IS NULL AND (last_attempt_at IS NULL OR last_attempt_at < DATE_SUB(NOW(3), INTERVAL 2 MINUTE))`,
+      [row.id],
+    );
+    if (Number(claim.affectedRows || 0) !== 1) continue;
+    const kind = String(row.event_kind);
+    const userId = String(row.user_id);
+    const recipientIds = /^\d+$/.test(userId) ? [userId, `dolibarr_${userId}`] : [userId];
+    const result = await sendPushToUsers(pool, {
+      // A device may currently be registered under another assigned workspace.
+      // The reminder belongs to this user, so reach every active device they own.
+      userIds: recipientIds,
+      payload: {
+        title: String(notice.title), body: String(notice.body),
+        categoryId: kind === "checkout_reminder" ? "ATTENDANCE_CHECKOUT_CATEGORY" : undefined,
+        data: { screen: "attendance", kind, intent: kind === "checkout_reminder" ? "checkout" : kind === "checkin_reminder" ? "checkin" : "review" },
+      },
+    });
+    if (result.delivered > 0) {
+      await pool.execute("UPDATE lff_attendance_shift_events SET sent_at=NOW(3) WHERE id=? AND sent_at IS NULL", [row.id]);
+    } else {
+      console.warn("[attendance-shifts] push not accepted; queued for retry", row.company_id, row.user_id, kind, result);
+    }
+  }
 }
 
 export function startAttendanceShiftScheduler(
@@ -177,13 +160,7 @@ export function startAttendanceShiftScheduler(
     running = true;
     try {
       await ensureAttendanceShiftTables(pool);
-      const workspaceShifts = await resolveWorkspaceShifts();
-      const [rows] = await pool.query<any[]>("SELECT * FROM lff_attendance_shifts");
-      const overrides = new Map(rows.map((row) => {
-        const shift = mapAttendanceShift(row);
-        return [`${shift.companyId}:${shift.userId}`, shift] as const;
-      }));
-      const shifts = workspaceShifts.map((shift) => overrides.get(`${shift.companyId}:${shift.userId}`) || shift).filter((shift) => shift.active);
+      const shifts = (await resolveWorkspaceShifts()).filter((shift) => shift.active);
       const now = new Date();
       const localMidnight = new Date(now.getTime() + IST_OFFSET_MS);
       // Catch up recent open shifts after a server restart, including overnight
@@ -197,20 +174,23 @@ export function startAttendanceShiftScheduler(
           const window = shiftWindow(shift, date);
           if (now < window.checkInReminder) continue;
           const state = await getDayState(pool, shift, window);
-          if (!state.hasCheckIn && now >= window.checkInReminder && now < window.end && await claimEvent(pool, shift, date, "checkin_reminder", { scheduledAt: window.checkInReminder.toISOString() })) {
-            await sendReminder(pool, shift, "Check-in reminder", `Your shift started at ${shift.startTime}. Please check in now.`, "checkin_reminder");
+          if (state.hasCheckIn || now >= window.end) await cancelQueuedEvent(pool, shift, date, "checkin_reminder");
+          if (!state.hasCheckIn && now >= window.checkInReminder && now < window.end) {
+            await queueEvent(pool, shift, date, "checkin_reminder", { scheduledAt: window.checkInReminder.toISOString(), notification: { title: "Check-in reminder", body: `Your shift started at ${shift.startTime}. Please check in now.`, expiresAt: window.end.toISOString() } });
           }
-          if (state.active && now >= window.checkoutReminder && now < window.cutoff && await claimEvent(pool, shift, date, "checkout_reminder", { activeAttendanceId: state.active.id })) {
-            await sendReminder(pool, shift, "Checkout pending", `Your shift ended at ${shift.endTime}. Tap Check out to close attendance.`, "checkout_reminder");
+          if (!state.active || now >= window.cutoff) await cancelQueuedEvent(pool, shift, date, "checkout_reminder");
+          if (state.active && now >= window.checkoutReminder && now < window.cutoff) {
+            await queueEvent(pool, shift, date, "checkout_reminder", { activeAttendanceId: state.active.id, notification: { title: "Checkout pending", body: `Your shift ended at ${shift.endTime}. Tap Check out to close attendance.`, expiresAt: window.cutoff.toISOString() } });
           }
           if (state.active && now >= window.cutoff) {
             const record = await onAutoClose(shift, date, window.cutoff, String(state.active.id));
-            if (record && await claimEvent(pool, shift, date, "auto_close", { activeAttendanceId: state.active.id, cutoffAt: window.cutoff.toISOString(), closedAt: new Date().toISOString(), reason: "shift_cutoff" })) {
-              await sendReminder(pool, shift, "Shift auto-closed - review needed", "Your shift closed at the configured cutoff because no checkout was received. Open Attendance to review it.", "auto_closed");
+            if (record) {
+              await queueEvent(pool, shift, date, "auto_close", { activeAttendanceId: state.active.id, cutoffAt: window.cutoff.toISOString(), closedAt: new Date().toISOString(), reason: "shift_cutoff", notification: { title: "Shift auto-closed - review needed", body: "Your shift closed at the configured cutoff because no checkout was received. Open Attendance to review it.", expiresAt: new Date(window.cutoff.getTime() + 24 * 60 * 60_000).toISOString() } });
             }
           }
         }
       }
+      await deliverPendingReminders(pool, now);
       firstRun = false;
     } catch (error) {
       console.warn("[attendance-shifts] scheduler tick failed", error instanceof Error ? error.message : error);

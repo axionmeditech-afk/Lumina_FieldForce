@@ -38,12 +38,13 @@ import { registerStateRoutes } from "@/server/routes/state.routes";
 import { registerAttendanceActionRoutes } from "@/server/routes/attendance-actions.routes";
 import { registerGeofenceRoutes } from "@/server/routes/geofences.routes";
 import {
-  getFieldVisitAutoCheckoutProtection,
   getFieldVisitRemoteCheckInEligibility,
   registerFieldTrackingRoutes,
 } from "@/server/routes/field-tracking.routes";
 import { registerPushNotificationRoutes } from "@/server/routes/push-notifications.routes";
 import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts.routes";
+import { registerAutoCheckoutPolicyRoutes } from "@/server/routes/auto-checkout-policy.routes";
+import { isAutoCheckoutEnabled } from "@/server/services/auto-checkout-policy";
 import { ensureAttendanceShiftTables, normalizeWorkspaceShift, startAttendanceShiftScheduler, workspaceShiftForUser } from "@/server/services/attendance-shifts";
 
 
@@ -2169,7 +2170,18 @@ async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<Com
       normalized.updatedAt.slice(0, 19).replace("T", " "),
     ]
   );
-  return normalized;
+  const [savedRows] = await conn.query<any[]>(
+    `SELECT id, name, legal_name, industry, headquarters, primary_branch, support_email,
+            support_phone, attendance_zone_label, attendance_shift_json, created_at, updated_at
+     FROM lff_companies WHERE id=? LIMIT 1`,
+    [normalized.id],
+  );
+  if (!savedRows.length) throw new Error("Workspace save did not persist.");
+  const saved = companyProfileFromRow(savedRows[0]);
+  if (JSON.stringify(saved.attendanceShift) !== JSON.stringify(normalized.attendanceShift)) {
+    throw new Error("Workspace shift settings did not persist. Please retry after updating the server.");
+  }
+  return saved;
 }
 
 async function migrateLegacyCompaniesStateToMySql(): Promise<void> {
@@ -3401,6 +3413,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     findActiveAttendanceInMySql,
   });
 
+  registerAutoCheckoutPolicyRoutes(app, { requireAuth, requireRoles, getMySqlPool, listEmployeesFromMySql });
+
   registerAttendanceActionRoutes(app, {
     getMySqlPool,
     getGeofenceById,
@@ -3429,10 +3443,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     syncAttendanceWithDolibarr,
     insertNotificationInMySql,
     insertNotificationIfAbsentInMySql,
-    hasFieldVisitAutoCheckoutProtection: async (userId: string, scheduledDate: string, companyId?: string | null) => {
-      if (!isMySqlStateEnabled()) return { protected: false, visitCount: 0 };
-      return getFieldVisitAutoCheckoutProtection(await getMySqlPool(), userId, scheduledDate, companyId);
-    },
+    isAutoCheckoutEnabled: async (userId: string) => isAutoCheckoutEnabled(await getMySqlPool(), userId),
     getFieldVisitRemoteCheckInEligibility: async (userId: string, scheduledDate: string, companyId?: string | null, role = "employee") => {
       if (!isMySqlStateEnabled() || !companyId) return { remoteCheckInAllowed: false, visitCount: 0, reason: "no_active_visit", remoteCheckInOpensAt: null, remoteCheckInExpiresAt: null };
       return getFieldVisitRemoteCheckInEligibility(await getMySqlPool(), userId, scheduledDate, companyId, role);
@@ -3511,6 +3522,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }, async (shift, date, cutoff, activeId) => {
         return withAttendanceLock(shift.userId, async () => {
+          if (!await isAutoCheckoutEnabled(await getMySqlPool(), shift.userId)) return null;
           const active = await findActiveAttendanceInMySql(shift.userId);
           if (!active || active.id !== activeId || active.companyId !== shift.companyId || Date.parse(active.timestamp) > cutoff.getTime()) return null;
           const timestamp = cutoff.toISOString();

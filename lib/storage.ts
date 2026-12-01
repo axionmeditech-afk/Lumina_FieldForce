@@ -832,6 +832,7 @@ function normalizeCompanyProfile(input: Partial<CompanyProfile>): CompanyProfile
     attendanceZoneLabel:
       normalizeWhitespace(input.attendanceZoneLabel ?? `${name} Attendance Zone`) ||
       `${name} Attendance Zone`,
+    attendanceShift: input.attendanceShift ? { ...input.attendanceShift, workingDays: Array.isArray(input.attendanceShift.workingDays) ? [...input.attendanceShift.workingDays] : [1, 2, 3, 4, 5, 6] } : undefined,
     createdAt: input.createdAt ?? now,
     updatedAt: input.updatedAt ?? now,
   };

@@ -31,6 +31,13 @@ const MIN_SEARCH_CHARS = 2;
 const SHIFT_DAYS = [{ value: 1, label: "Mon" }, { value: 2, label: "Tue" }, { value: 3, label: "Wed" }, { value: 4, label: "Thu" }, { value: 5, label: "Fri" }, { value: 6, label: "Sat" }, { value: 0, label: "Sun" }];
 const NEW_WORKSPACE_SHIFT: WorkspaceShiftSettings = { active: true, startTime: "09:00", endTime: "18:00", workingDays: [1, 2, 3, 4, 5, 6], checkInReminderMinutes: 15, checkoutReminderMinutes: 10, autoCloseMinutes: 120 };
 
+function sameShift(left: WorkspaceShiftSettings | undefined, right: WorkspaceShiftSettings): boolean {
+  return Boolean(left && left.active === right.active && left.startTime === right.startTime && left.endTime === right.endTime
+    && left.checkInReminderMinutes === right.checkInReminderMinutes && left.checkoutReminderMinutes === right.checkoutReminderMinutes
+    && left.autoCloseMinutes === right.autoCloseMinutes
+    && [...left.workingDays].sort().join(",") === [...right.workingDays].sort().join(","));
+}
+
 type OfficeLocation = {
   id: string;
   label: string;
@@ -254,6 +261,18 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
   }, [name, officeName, selectLocation]);
 
   const editCompany = useCallback(async (company: CompanyProfile) => {
+    let current: CompanyProfile;
+    try {
+      const latest = await getCompanyProfilesRemote();
+      const saved = latest.find((item) => item.id === company.id);
+      if (!saved) throw new Error("Workspace could not be found on the server.");
+      current = saved;
+      setCompanies(latest);
+    } catch (error) {
+      Alert.alert("Workspace edit", error instanceof Error ? error.message : "Unable to load saved workspace settings.");
+      return;
+    }
+    company = current;
     setEditingCompanyId(company.id);
     setEditingGeofence(null);
     setName(company.name || "");
@@ -318,6 +337,14 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
       const company = editingCompanyId
         ? await updateCompanyProfileRemote(editingCompanyId, companyPayload)
         : await createCompanyProfileRemote(companyPayload);
+      if (!sameShift(company.attendanceShift, attendanceShift)) {
+        throw new Error("Server did not save the workspace shift. Update the server and try again.");
+      }
+      const savedProfiles = await getCompanyProfilesRemote();
+      const savedProfile = savedProfiles.find((item) => item.id === company.id);
+      if (!savedProfile || !sameShift(savedProfile.attendanceShift, attendanceShift)) {
+        throw new Error("Workspace shift was not retained in the database. Please retry after updating the server.");
+      }
       const now = new Date().toISOString();
       const geofence: Geofence = {
         id: editingGeofence?.id || `office_${company.id}`,
@@ -345,8 +372,9 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           await updateGeofence(geofence.id, geofence);
         }
       }
+      setCompanies(savedProfiles);
       resetForm();
-      await Promise.all([loadCompanies(), refreshSession()]);
+      await refreshSession();
       onSaved?.();
       Alert.alert(
         isEditing ? "Workspace updated" : "Company ready",
@@ -365,7 +393,6 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
     editingGeofence,
     headquarters,
     isEditing,
-    loadCompanies,
     name,
     onSaved,
     officeName,
@@ -440,7 +467,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         <View style={styles.shiftHeader}>
           <View style={{ flex: 1 }}>
             <Text style={[styles.shiftTitle, { color: colors.text }]}>Workspace attendance shift</Text>
-            <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Applies automatically to every assigned employee. Set an individual exception only if needed.</Text>
+            <Text style={[styles.shiftHelp, { color: colors.textSecondary }]}>Applies automatically to every employee assigned to this workspace.</Text>
           </View>
           <Pressable onPress={() => setAttendanceShift((current) => ({ ...current, active: !current.active }))} style={[styles.shiftToggle, { backgroundColor: attendanceShift.active ? colors.success + "18" : colors.borderLight }]}>
             <Text style={{ color: attendanceShift.active ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>{attendanceShift.active ? "ON" : "OFF"}</Text>

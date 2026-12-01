@@ -5,26 +5,21 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useAppTheme } from "@/contexts/ThemeContext";
 import {
   deleteUserRemote,
+  getAdminAutoCheckoutPoliciesRemote,
   getAdminAccessRequests,
   getCompanyGeofences,
   getCompanyProfilesRemote,
-  getAttendanceShiftsRemote,
   getUsersRemote,
   resetUserSessionRemote,
-  saveAttendanceShiftRemote,
   reviewAdminAccessRequest,
+  saveAdminAutoCheckoutPolicyRemote,
   type DolibarrUser,
   updateGeofence,
   updateUserAccessRemote,
 } from "@/lib/attendance-api";
-import type { AttendanceShift, CompanyProfile, Geofence, UserAccessRequest, UserRole, WorkspaceShiftSettings } from "@/lib/types";
+import type { CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
 
 const ASSIGNABLE_ROLES: UserRole[] = ["employee", "salesperson", "manager", "hr", "admin"];
-const SHIFT_DAYS = [{ value: 1, label: "M" }, { value: 2, label: "T" }, { value: 3, label: "W" }, { value: 4, label: "T" }, { value: 5, label: "F" }, { value: 6, label: "Sa" }, { value: 0, label: "Su" }];
-
-function defaultShift(userId: string, userName: string, companyId: string, settings?: WorkspaceShiftSettings): AttendanceShift {
-  return { userId, userName, companyId, timezone: "Asia/Kolkata", startTime: settings?.startTime || "09:00", endTime: settings?.endTime || "18:00", workingDays: settings?.workingDays || [1, 2, 3, 4, 5, 6], checkInReminderMinutes: settings?.checkInReminderMinutes ?? 15, checkoutReminderMinutes: settings?.checkoutReminderMinutes ?? 10, autoCloseMinutes: settings?.autoCloseMinutes ?? 120, active: settings?.active ?? false };
-}
 
 function normalize(value: string): string {
   return value.trim().toLowerCase();
@@ -86,14 +81,15 @@ export function EmployeeAccessPanel() {
   const [selectedCompanyIdsByRequest, setSelectedCompanyIdsByRequest] = useState<Record<string, string[]>>({});
   const [selectedRoleByEmployee, setSelectedRoleByEmployee] = useState<Record<string, UserRole>>({});
   const [selectedCompanyIdsByEmployee, setSelectedCompanyIdsByEmployee] = useState<Record<string, string[]>>({});
+  const [autoCheckoutPolicies, setAutoCheckoutPolicies] = useState<Record<string, boolean>>({});
+  const [autoCheckoutPoliciesLoaded, setAutoCheckoutPoliciesLoaded] = useState(false);
+  const [savingAutoCheckoutId, setSavingAutoCheckoutId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [savingAccessId, setSavingAccessId] = useState<string | null>(null);
   const [savingGeofenceId, setSavingGeofenceId] = useState<string | null>(null);
-  const [shiftByEmployee, setShiftByEmployee] = useState<Record<string, AttendanceShift>>({});
-  const [savingShiftKey, setSavingShiftKey] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   const isAdmin = user?.role === "admin";
@@ -106,10 +102,11 @@ export function EmployeeAccessPanel() {
     setBusy(true);
     setError("");
     try {
-      const [pending, companyList, employeeList] = await Promise.all([
+      const [pending, companyList, employeeList, policies] = await Promise.all([
         getAdminAccessRequests("pending"),
         getCompanyProfilesRemote().catch(() => [] as CompanyProfile[]),
         getUsersRemote({ allCompanies: true }).catch(() => [] as DolibarrUser[]),
+        getAdminAutoCheckoutPoliciesRemote().catch(() => null),
       ]);
       const geofenceCompanyIds = Array.from(
         new Set(
@@ -124,9 +121,6 @@ export function EmployeeAccessPanel() {
       const geofenceGroups = await Promise.all(
         geofenceCompanyIds.map((companyId) => getCompanyGeofences(companyId).catch(() => [] as Geofence[])),
       );
-      const shiftGroups = await Promise.all(
-        companyList.map((item) => getAttendanceShiftsRemote(item.id).catch(() => [] as AttendanceShift[])),
-      );
       const geofenceList = Array.from(
         new Map(
           geofenceGroups.flat().map((zone) => [zone.id, zone] as const),
@@ -135,8 +129,10 @@ export function EmployeeAccessPanel() {
       setRequests(pending);
       setCompanies(companyList);
       setEmployees(employeeList);
+      setAutoCheckoutPolicies(policies || {});
+      setAutoCheckoutPoliciesLoaded(Boolean(policies));
+      if (!policies) setError("Auto-checkout settings could not be loaded. Check the server connection; switches are disabled until they load.");
       setGeofences(geofenceList);
-      setShiftByEmployee(Object.fromEntries(shiftGroups.flat().map((shift) => [`${shift.companyId}:${shift.userId}`, shift])));
       setSelectedRoleByRequest((current) => {
         const next = { ...current };
         for (const request of pending) {
@@ -196,6 +192,7 @@ export function EmployeeAccessPanel() {
         return next;
       });
     } catch (event) {
+      setAutoCheckoutPoliciesLoaded(false);
       setError(event instanceof Error ? event.message : "Unable to load pending registrations.");
     } finally {
       setBusy(false);
@@ -246,6 +243,21 @@ export function EmployeeAccessPanel() {
         : [...selected, companyId];
       return { ...current, [employeeKey]: next };
     });
+  };
+
+  const toggleAutoCheckout = async (employee: DolibarrUser) => {
+    const id = getEmployeeId(employee);
+    if (!id || !autoCheckoutPoliciesLoaded || savingAutoCheckoutId) return;
+    const enabled = !(autoCheckoutPolicies[id] ?? true);
+    setSavingAutoCheckoutId(id);
+    try {
+      await saveAdminAutoCheckoutPolicyRemote(id, enabled);
+      setAutoCheckoutPolicies((current) => ({ ...current, [id]: enabled }));
+    } catch (event) {
+      Alert.alert("Auto-checkout update failed", event instanceof Error ? event.message : "Please retry.");
+    } finally {
+      setSavingAutoCheckoutId(null);
+    }
   };
 
   const review = async (request: UserAccessRequest, action: "approved" | "rejected") => {
@@ -423,36 +435,6 @@ export function EmployeeAccessPanel() {
     }
   };
 
-  const updateShiftDraft = (key: string, fallback: AttendanceShift, change: Partial<AttendanceShift>) => {
-    setShiftByEmployee((current) => ({ ...current, [key]: { ...(current[key] || fallback), ...change } }));
-  };
-
-  const saveShift = async (key: string, fallback: AttendanceShift) => {
-    const shift = shiftByEmployee[key] || fallback;
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(shift.startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(shift.endTime)) {
-      Alert.alert("Invalid shift time", "Use 24-hour HH:MM format, for example 09:00 and 18:00.");
-      return;
-    }
-    if (!shift.workingDays.length) {
-      Alert.alert("Working day required", "Select at least one working day.");
-      return;
-    }
-    if (!Number.isInteger(shift.autoCloseMinutes) || shift.autoCloseMinutes < 30 || shift.autoCloseMinutes > 720) {
-      Alert.alert("Invalid auto-close time", "Enter a whole number from 30 to 720 minutes after shift end.");
-      return;
-    }
-    setSavingShiftKey(key);
-    try {
-      const saved = await saveAttendanceShiftRemote(shift);
-      setShiftByEmployee((current) => ({ ...current, [key]: saved }));
-      Alert.alert("Shift saved", `${saved.userName}'s reminders are now active.`);
-    } catch (event) {
-      Alert.alert("Shift save failed", event instanceof Error ? event.message : "Please retry.");
-    } finally {
-      setSavingShiftKey(null);
-    }
-  };
-
   return (
     <View style={[styles.panel, { borderColor: colors.border, backgroundColor: colors.backgroundElevated }]}>
       <View style={styles.headerRow}>
@@ -615,10 +597,7 @@ export function EmployeeAccessPanel() {
         const isDeleting = deletingId === deleteKey;
         const isResetting = resettingId === deleteKey;
         const isSavingAccess = savingAccessId === deleteKey;
-        const shiftCompanyId = employee.companyId || selectedCompanies[0] || activeCompanyId;
-        const shiftKey = `${shiftCompanyId}:${id}`;
-        const shiftFallback = defaultShift(id, name, shiftCompanyId, companies.find((item) => item.id === shiftCompanyId)?.attendanceShift);
-        const shift = shiftByEmployee[shiftKey] || shiftFallback;
+        const autoCheckoutOn = autoCheckoutPoliciesLoaded && (autoCheckoutPolicies[id] ?? true);
         return (
           <View key={`${employee.companyId || company?.id || "company"}:${deleteKey}`} style={[styles.employeeCard, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
             <View style={styles.employeeTopRow}>
@@ -689,43 +668,22 @@ export function EmployeeAccessPanel() {
               Saving access also syncs this employee with the selected workspace office geofences.
             </Text>
 
-            {!!id && !!shiftCompanyId && (
-              <View style={[styles.shiftBox, { borderColor: colors.borderLight, backgroundColor: colors.backgroundElevated }]}>
-                <View style={styles.shiftHeaderRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Individual shift exception</Text>
-                    <Text style={[styles.helperText, { color: colors.textSecondary }]}>{shiftByEmployee[shiftKey] ? "This employee has a saved exception to the workspace schedule." : "Uses the workspace shift automatically. Save here only for a different schedule."}</Text>
-                  </View>
-                  <Pressable onPress={() => updateShiftDraft(shiftKey, shiftFallback, { active: !shift.active })} style={[styles.shiftToggle, { backgroundColor: shift.active ? colors.success + "18" : colors.borderLight }]}>
-                    <Text style={[styles.shiftToggleText, { color: shift.active ? colors.success : colors.textTertiary }]}>{shift.active ? "ON" : "OFF"}</Text>
-                  </Pressable>
-                </View>
-                <View style={styles.shiftTimeRow}>
-                  <View style={styles.shiftTimeField}>
-                    <Text style={[styles.shiftFieldLabel, { color: colors.textTertiary }]}>START</Text>
-                    <TextInput value={shift.startTime} onChangeText={(startTime) => updateShiftDraft(shiftKey, shiftFallback, { startTime })} placeholder="09:00" maxLength={5} style={[styles.shiftInput, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]} />
-                  </View>
-                  <View style={styles.shiftTimeField}>
-                    <Text style={[styles.shiftFieldLabel, { color: colors.textTertiary }]}>END</Text>
-                    <TextInput value={shift.endTime} onChangeText={(endTime) => updateShiftDraft(shiftKey, shiftFallback, { endTime })} placeholder="18:00" maxLength={5} style={[styles.shiftInput, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]} />
-                  </View>
-                </View>
-                <View style={styles.shiftTimeField}>
-                  <Text style={[styles.shiftFieldLabel, { color: colors.textTertiary }]}>AUTO-CLOSE AFTER SHIFT END (MINUTES)</Text>
-                  <TextInput value={String(shift.autoCloseMinutes)} onChangeText={(value) => updateShiftDraft(shiftKey, shiftFallback, { autoCloseMinutes: Number(value) })} placeholder="120" keyboardType="number-pad" maxLength={3} style={[styles.shiftInput, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]} />
-                </View>
-                <View style={styles.shiftDaysRow}>
-                  {SHIFT_DAYS.map((day) => {
-                    const selected = shift.workingDays.includes(day.value);
-                    return <Pressable key={`${shiftKey}:day:${day.value}`} onPress={() => updateShiftDraft(shiftKey, shiftFallback, { workingDays: selected ? shift.workingDays.filter((value) => value !== day.value) : [...shift.workingDays, day.value] })} style={[styles.dayChip, { borderColor: selected ? colors.primary : colors.border, backgroundColor: selected ? colors.primary + "16" : colors.surface }]}><Text style={[styles.dayChipText, { color: selected ? colors.primary : colors.textTertiary }]}>{day.label}</Text></Pressable>;
-                  })}
-                </View>
-                <Pressable disabled={Boolean(savingShiftKey)} onPress={() => void saveShift(shiftKey, shiftFallback)} style={[styles.saveShiftButton, { backgroundColor: colors.primary, opacity: savingShiftKey ? 0.7 : 1 }]}>
-                  {savingShiftKey === shiftKey ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="time-outline" size={15} color="#fff" />}
-                  <Text style={styles.actionButtonText}>{savingShiftKey === shiftKey ? "Saving" : "Save Shift"}</Text>
-                </Pressable>
+            <View style={styles.autoCheckoutRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Auto-checkout</Text>
+                <Text style={[styles.helperText, { color: colors.textSecondary }]}>Controls geofence checkout and shift cutoff. Assigned tasks do not change it.</Text>
               </View>
-            )}
+              <Pressable
+                disabled={!autoCheckoutPoliciesLoaded || Boolean(savingAutoCheckoutId)}
+                onPress={() => void toggleAutoCheckout(employee)}
+                style={[styles.autoCheckoutToggle, { backgroundColor: autoCheckoutOn ? colors.success + "18" : colors.borderLight, opacity: !autoCheckoutPoliciesLoaded || savingAutoCheckoutId ? 0.6 : 1 }]}
+              >
+                {savingAutoCheckoutId === id ? <ActivityIndicator size="small" color={colors.primary} /> :
+                  <Text style={{ color: autoCheckoutOn ? colors.success : colors.textSecondary, fontFamily: "Inter_700Bold", fontSize: 11 }}>
+                    {!autoCheckoutPoliciesLoaded ? "..." : autoCheckoutOn ? "ON" : "OFF"}
+                  </Text>}
+              </Pressable>
+            </View>
 
             <View style={styles.actionRow}>
               <Pressable
@@ -1108,18 +1066,8 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_700Bold",
     fontSize: 12,
   },
-  shiftBox: { borderWidth: 1, borderRadius: 12, padding: 10, gap: 8 },
-  shiftHeaderRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  shiftToggle: { minWidth: 42, minHeight: 28, borderRadius: 999, alignItems: "center", justifyContent: "center" },
-  shiftToggleText: { fontFamily: "Inter_700Bold", fontSize: 10 },
-  shiftTimeRow: { flexDirection: "row", gap: 8 },
-  shiftTimeField: { flex: 1, gap: 4 },
-  shiftFieldLabel: { fontFamily: "Inter_700Bold", fontSize: 9 },
-  shiftInput: { height: 36, borderWidth: 1, borderRadius: 9, paddingHorizontal: 10, fontFamily: "Inter_600SemiBold", fontSize: 13 },
-  shiftDaysRow: { flexDirection: "row", gap: 5, flexWrap: "wrap" },
-  dayChip: { minWidth: 32, height: 30, borderWidth: 1, borderRadius: 8, alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
-  dayChipText: { fontFamily: "Inter_700Bold", fontSize: 10 },
-  saveShiftButton: { minHeight: 34, borderRadius: 9, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 },
+  autoCheckoutRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 8 },
+  autoCheckoutToggle: { minWidth: 52, minHeight: 34, borderRadius: 999, alignItems: "center", justifyContent: "center" },
   warningText: {
     fontFamily: "Inter_600SemiBold",
     fontSize: 12,
