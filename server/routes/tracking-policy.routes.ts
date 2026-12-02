@@ -1,3 +1,4 @@
+import { recoverAccountIdentity } from "../services/identity-recovery";
 import type { Express } from "express";
 import { isTrackingEnabled, listTrackingPolicies, saveTrackingPolicy } from "../services/tracking-policy";
 
@@ -28,14 +29,22 @@ export function registerTrackingPolicyRoutes(app: Express, deps: Record<string, 
       res.status(400).json({ message: "Select a user and an ON/OFF setting." }); return;
     }
     try {
-      const canonicalId = /^dolibarr_(\d+)$/i.exec(userId)?.[1] || userId;
       const pool = await deps.getMySqlPool();
+      const canonicalId = (await recoverAccountIdentity(pool, userId)).canonicalId;
       const [dolibarrRows] = /^\d+$/.test(canonicalId)
         ? await pool.query("SELECT rowid FROM nmy5_user WHERE rowid=? AND statut=1 LIMIT 1", [canonicalId])
         : [[]];
       if (!dolibarrRows.length) {
         const users = await deps.listEmployeesFromMySql();
-        const exists = users.some((item: any) => String(item.id) === canonicalId || String(item.id) === userId);
+        let exists = users.some((item: any) => String(item.id) === canonicalId || String(item.id) === userId);
+        if (!exists) {
+          const [appRows] = await pool.query("SELECT id FROM lff_users WHERE id = ? AND approval_status = 'approved' LIMIT 1", [canonicalId]);
+          exists = appRows.length > 0;
+        }
+        if (!exists && canonicalId.startsWith("access_")) {
+          const [requestRows] = await pool.query("SELECT id FROM lff_access_requests WHERE id = ? AND status = 'approved' LIMIT 1", [canonicalId.slice(7)]);
+          exists = requestRows.length > 0;
+        }
         if (!exists) { res.status(404).json({ message: "User not found. Refresh the list and retry." }); return; }
       }
       const enabled = await saveTrackingPolicy(pool, canonicalId, req.body.enabled, String(req.auth?.sub || "admin"));

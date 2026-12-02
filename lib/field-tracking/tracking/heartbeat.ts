@@ -1,7 +1,10 @@
 import type * as Location from 'expo-location';
-import { sendFieldTrackingHeartbeat } from '../api';
+import { getCurrentUser } from '@/lib/storage';
+import { getMyTrackingIdentity, sendFieldTrackingHeartbeat } from '../api';
 import { fieldTrackingConfig } from '../config';
-import type { RoutePoint, TrackingRuntimeState } from '../types';
+import type { RoutePoint } from '../types';
+import { classifyLocation } from './filter';
+import { heartbeatRuntime, validCaptureTime } from './heartbeat-health';
 import {
   countPendingForSession,
   getActiveSession,
@@ -20,20 +23,6 @@ type HeartbeatInput = {
 
 function finiteAccuracy(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function runtimeStateFor(
-  accuracy: number | null,
-  speed: number | null,
-  capturedPoint: RoutePoint | null | undefined,
-  capturedAt: string | null,
-): TrackingRuntimeState {
-  if (!capturedAt || Date.now() - Date.parse(capturedAt) > fieldTrackingConfig.trackingGapCriticalMs) return 'gps_degraded';
-  if (accuracy == null || accuracy > fieldTrackingConfig.routeAccuracyLimitM) return 'gps_degraded';
-  if (capturedPoint?.rejectionReason === 'stationary_noise' || (speed != null && speed >= 0 && speed < 0.8)) {
-    return 'stationary';
-  }
-  return 'tracking';
 }
 
 /**
@@ -63,17 +52,37 @@ async function runHeartbeat(input: HeartbeatInput): Promise<void> {
   if (!input.force && Number.isFinite(lastAttemptAt) && now - lastAttemptAt < minimumInterval) return;
   await setState('last_heartbeat_attempt_at', new Date(now).toISOString());
 
+  const currentUser = await getCurrentUser();
+  if (!currentUser) return;
+  // Old local sessions retain their original owner. Verify the alias before
+  // reading/sending their fix metadata with the current account's token.
+  try {
+    if (session.employeeId !== currentUser.id) {
+      const proof = await getMyTrackingIdentity(currentUser.id);
+      if (!proof.aliases.includes(currentUser.id) || !proof.aliases.includes(session.employeeId)) throw Error('tracking_account_changed');
+    }
+    if ((await getCurrentUser())?.id !== currentUser.id) throw Error('tracking_account_changed');
+  } catch {
+    await setState('last_heartbeat_error', 'tracking_identity_unverified');
+    return;
+  }
+
   const latestLocation = input.locations?.at(-1) ?? null;
   const latestPoint = input.capturedPoint ?? await getLastPoint(session.id);
   const accuracy = finiteAccuracy(latestLocation?.coords.accuracy ?? latestPoint?.accuracy);
   const rawSpeed = latestLocation?.coords.speed ?? latestPoint?.speed;
   const speed = typeof rawSpeed === 'number' && Number.isFinite(rawSpeed) ? rawSpeed : null;
   const capturedAt = latestLocation
-    ? new Date(Number.isFinite(latestLocation.timestamp) ? latestLocation.timestamp : now).toISOString()
+    ? validCaptureTime(latestLocation.timestamp, now)
     : latestPoint?.capturedAt ?? null;
-  const runtimeState = runtimeStateFor(accuracy, speed, input.capturedPoint, capturedAt);
   const pendingPoints = await countPendingForSession(session.id);
   const trackerError = ((await getState('last_tracker_error')) || null)?.slice(0, 255) ?? null;
+  const runtimeState = heartbeatRuntime({
+    capturedAt, accuracy, speed, trackerError, now,
+    rejectionReason: latestLocation ? classifyLocation(latestLocation, null, now).rejectionReason : latestPoint?.rejectionReason ?? null,
+    previousState: await getState('tracking_runtime_state'),
+    maxAgeMs: fieldTrackingConfig.trackingGapCriticalMs, accuracyLimitM: fieldTrackingConfig.routeAccuracyLimitM,
+  });
   const storedProfile = await getState('tracking_sampling_profile');
   const samplingProfile = storedProfile === 'navigation' || storedProfile === 'moving'
     || storedProfile === 'stationary' || storedProfile === 'degraded'
@@ -83,6 +92,7 @@ async function runHeartbeat(input: HeartbeatInput): Promise<void> {
   try {
     const response = await sendFieldTrackingHeartbeat({
       sessionId: session.id,
+      employeeId: session.employeeId,
       companyId: session.companyId,
       runtimeState,
       pendingPoints,
@@ -90,9 +100,9 @@ async function runHeartbeat(input: HeartbeatInput): Promise<void> {
       accuracy,
       lastError: trackerError,
       samplingProfile,
-    });
+    }, currentUser.id);
     if (response.trackingEnabled === false) {
-      await setState(`tracking_policy:${session.employeeId}`, '0');
+      await setState(`tracking_policy:${currentUser.id}`, '0');
       const { stopFieldTracking } = await import('./tracker');
       await stopFieldTracking(session.employeeId, false);
       return;

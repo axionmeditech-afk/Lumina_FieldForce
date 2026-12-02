@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import {
   Animated,
   PanResponder,
@@ -10,7 +10,7 @@ import {
   type LayoutChangeEvent,
   type PanResponderGestureState
 } from 'react-native';
-import { palette, shadow } from '../theme';
+import { palette } from '../theme';
 
 export function BottomSheet({
   collapsedHeight = 190,
@@ -34,13 +34,12 @@ export function BottomSheet({
   const { height } = useWindowDimensions();
   const expandedHeight = Math.max(collapsedHeight + 180, Math.round(height * expandedRatio));
   const collapsedOffset = Math.max(0, expandedHeight - collapsedHeight);
-  const translateY = useRef(new Animated.Value(initiallyExpanded ? 0 : collapsedOffset)).current;
-  const dragStart = useRef(0);
+  const [translateY] = useState(() => new Animated.Value(initiallyExpanded ? 0 : collapsedOffset));
   const [expanded, setExpanded] = useState(initiallyExpanded);
   const [headerHeight, setHeaderHeight] = useState(0);
   const [actionsHeight, setActionsHeight] = useState(0);
 
-  const snapTo = (nextExpanded: boolean) => {
+  const snapTo = useCallback((nextExpanded: boolean) => {
     setExpanded(nextExpanded);
     Animated.spring(translateY, {
       toValue: nextExpanded ? 0 : collapsedOffset,
@@ -49,33 +48,36 @@ export function BottomSheet({
       stiffness: 220,
       mass: 0.9
     }).start();
-  };
+  }, [collapsedOffset, translateY]);
 
-  const settle = (gesture: PanResponderGestureState, current: number) => {
+  const settle = useCallback((gesture: PanResponderGestureState, current: number) => {
     if (gesture.vy < -0.55) return snapTo(true);
     if (gesture.vy > 0.55) return snapTo(false);
     snapTo(current < collapsedOffset * 0.48);
-  };
+  }, [collapsedOffset, snapTo]);
 
-  const panResponder = useMemo(() => PanResponder.create({
+  const panResponder = useMemo(() => {
+    let dragStart = 0;
+    return PanResponder.create({
     onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dy) > 4,
     onPanResponderGrant: () => {
       translateY.stopAnimation((value) => {
-        dragStart.current = typeof value === 'number' ? value : 0;
+        dragStart = typeof value === 'number' ? value : 0;
       });
     },
     onPanResponderMove: (_, gesture) => {
-      translateY.setValue(Math.max(0, Math.min(collapsedOffset, dragStart.current + gesture.dy)));
+      translateY.setValue(Math.max(0, Math.min(collapsedOffset, dragStart + gesture.dy)));
     },
     onPanResponderRelease: (_, gesture) => {
-      const current = Math.max(0, Math.min(collapsedOffset, dragStart.current + gesture.dy));
+      const current = Math.max(0, Math.min(collapsedOffset, dragStart + gesture.dy));
       settle(gesture, current);
     },
     onPanResponderTerminate: (_, gesture) => {
-      const current = Math.max(0, Math.min(collapsedOffset, dragStart.current + gesture.dy));
+      const current = Math.max(0, Math.min(collapsedOffset, dragStart + gesture.dy));
       settle(gesture, current);
     }
-  }), [collapsedOffset, translateY]);
+  });
+  }, [collapsedOffset, settle, translateY]);
 
   const onHeaderLayout = (event: LayoutChangeEvent) => setHeaderHeight(event.nativeEvent.layout.height);
   const onActionsLayout = (event: LayoutChangeEvent) => setActionsHeight(event.nativeEvent.layout.height);

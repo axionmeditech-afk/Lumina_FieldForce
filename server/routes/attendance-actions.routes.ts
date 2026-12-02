@@ -31,10 +31,31 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
         ? createHash("sha256").update(`${payload.userId}:${type}:${payload.requestId}`).digest("hex")
         : randomUUID();
       try {
+        await deps.prepareAttendance?.();
+        await (deps.withAttendanceLock || withAttendanceLock)(payload.userId, async () => {
+          const database = deps.isMySqlStateEnabled();
+          if (payload.requestId) {
+            const owners = database && deps.getAttendanceIdentity
+              ? (await deps.getAttendanceIdentity(payload.userId)).aliases : [payload.userId];
+            for (const owner of owners) {
+              const retryId = createHash("sha256").update(owner + ":" + type + ":" + payload.requestId).digest("hex");
+              const prior = database ? await deps.getAttendanceByIdFromMySql(retryId) : await deps.storage.getAttendanceById(retryId);
+              if (prior) { res.status(200).json(prior); return; }
+            }
+          }
           const companyId = await deps.resolveRequestCompanyId(req);
+          // Auth/cache hydration may have started before Save Access committed.
+          // Recheck the durable assignment under the same attendance lock.
+          if (type === "checkin" && database && deps.getLockedWorkspaceAccess) {
+            const access = await deps.getLockedWorkspaceAccess(payload.userId);
+            if (access && (!companyId || !access.companyIds.includes(companyId))) {
+              res.status(409).json({ message: "Workspace access changed. Reload attendance before checking in." }); return;
+            }
+          }
+          const currentUser = deps.getRequestUser?.(req) || requestUser;
           const zones = await deps.listGeofencesForUserResolved(payload.userId, {
             companyId,
-            companyIds: deps.normalizeCompanyIds?.([...(requestUser?.companyIds || []), requestUser?.companyId, companyId]) || [companyId],
+            companyIds: deps.normalizeCompanyIds?.([...(currentUser?.companyIds || []), currentUser?.companyId, companyId]) || [companyId],
             role: req.auth?.role,
           });
           const zone = deps.resolveGeofenceStatus(payload, zones);
@@ -43,15 +64,6 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
               ? await deps.getFieldVisitRemoteCheckInEligibility(payload.userId, toMumbaiDateKey(new Date()), companyId, req.auth?.role || "employee")
               : { remoteCheckInAllowed: false, visitCount: 0 };
           const remoteFieldCheckIn = Boolean(fieldVisitEligibility.remoteCheckInAllowed && !zone.insideConfirmed);
-        await deps.prepareAttendance?.();
-        await (deps.withAttendanceLock || withAttendanceLock)(payload.userId, async () => {
-          const database = deps.isMySqlStateEnabled();
-          if (payload.requestId) {
-            const prior = database
-              ? await deps.getAttendanceByIdFromMySql(recordId)
-              : await deps.storage.getAttendanceById(recordId);
-            if (prior) { res.status(200).json(prior); return; }
-          }
           const reject = (message: string) => { res.status(400).json({ message }); };
           const automatic = type === "checkout" && payload.actionSource === "geofence_exit";
           if (automatic && deps.isAutoCheckoutEnabled && !await deps.isAutoCheckoutEnabled(payload.userId)) {
@@ -88,40 +100,8 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
           let active = database
             ? await deps.findActiveAttendanceInMySql(payload.userId)
             : await deps.storage.findActiveAttendance(payload.userId);
-          if (
-            type === "checkin" &&
-            active?.companyId &&
-            companyId &&
-            active.companyId !== companyId
-          ) {
-            const staleCheckoutId = deps.randomUUID ? deps.randomUUID() : randomUUID();
-            const staleCheckout: AttendanceRecord = {
-              id: staleCheckoutId,
-              userId: payload.userId,
-              userName: payload.userName,
-              companyId: active.companyId,
-              type: "checkout",
-              timestamp: new Date().toISOString(),
-              timestampServer: new Date().toISOString(),
-              location: { lat: payload.latitude, lng: payload.longitude },
-              geofenceId: active.geofenceId ?? null,
-              geofenceName: active.geofenceName ?? null,
-              deviceId: payload.deviceId,
-              isInsideGeofence: false,
-              notes: `System checkout: workspace changed from ${active.companyId} to ${companyId}; closing stale open session before new check-in.`,
-              source: "manual",
-              approvalStatus: "approved",
-            };
-            if (database) await deps.insertAttendanceInMySql(staleCheckout);
-            else await deps.storage.createAttendance(staleCheckout);
-            try { deps.broadcastAttendanceUpdate(staleCheckout); } catch { /* already committed */ }
-            void Promise.resolve().then(async () => {
-              const config = await deps.resolveDolibarrConfigForUser(staleCheckout.userId);
-              await deps.syncAttendanceWithDolibarr(staleCheckout, config);
-            }).catch(error => console.error("Attendance integration failed after stale checkout save", error));
-            active = null;
-          }
-          if (type === "checkin" && active) {
+          let pendingWorkspaceClose: AttendanceRecord | null = null;
+          if (type === "checkin" && active && (!active.companyId || !companyId || active.companyId === companyId)) {
             res.status(409).json({ message: "User already checked in", active }); return;
           }
           if (type === "checkout" && !active) { reject("No active check-in found for checkout"); return; }
@@ -154,6 +134,35 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
               : zone.inside ? "GPS is uncertain near the office boundary. Move further inside and retry."
               : "Outside geofence. Check-in denied.")); return;
           }
+          if (
+            type === "checkin" &&
+            active?.companyId &&
+            companyId &&
+            active.companyId !== companyId
+          ) {
+            const staleCheckoutId = deps.randomUUID ? deps.randomUUID() : randomUUID();
+            const staleCheckout: AttendanceRecord = {
+              id: staleCheckoutId,
+              userId: payload.userId,
+              userName: payload.userName,
+              companyId: active.companyId,
+              type: "checkout",
+              timestamp: new Date().toISOString(),
+              timestampServer: new Date().toISOString(),
+              location: { lat: payload.latitude, lng: payload.longitude },
+              geofenceId: active.geofenceId ?? null,
+              geofenceName: active.geofenceName ?? null,
+              deviceId: payload.deviceId,
+              isInsideGeofence: false,
+              notes: `System checkout: workspace changed from ${active.companyId} to ${companyId}; closing stale open session before new check-in.`,
+              source: "manual",
+              approvalStatus: "pending", actionSource: "workspace_change",
+              eventStatus: "auto_closed_needs_review", requiresReview: true,
+              closeReason: "Workspace changed during a validated replacement check-in.",
+            };
+            pendingWorkspaceClose = staleCheckout;
+            active = null;
+          }
           // Keep the real server time for overnight shifts; never backdate a checkout.
           const now = new Date().toISOString();
           const eventTimestamp = automatic && capturedAt ? capturedAt.toISOString() : now;
@@ -180,9 +189,18 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
             notes, source: "mobile", approvalStatus: "approved", actionSource: automatic ? "geofence_exit" : "user",
           };
           // Durable persistence is the success boundary. Never fall back to memory on a DB failure.
-          if (database) await deps.insertAttendanceInMySql(record);
-          else await deps.storage.createAttendance(record);
+          if (database) {
+            if (deps.persistAttendanceTransition) {
+              await deps.persistAttendanceTransition(pendingWorkspaceClose ? [pendingWorkspaceClose,record] : [record]);
+            } else if (pendingWorkspaceClose) {
+              throw new Error("Atomic workspace attendance transition is unavailable.");
+            } else await deps.insertAttendanceInMySql(record);
+          } else {
+            if (pendingWorkspaceClose) await deps.storage.createAttendance(pendingWorkspaceClose);
+            await deps.storage.createAttendance(record);
+          }
           res.status(201).json(record);
+          if (pendingWorkspaceClose) { try { deps.broadcastAttendanceUpdate(pendingWorkspaceClose); } catch { /* committed */ } }
           try { deps.broadcastAttendanceUpdate(record); } catch { /* already committed */ }
           if (automatic) {
             const activeZone = zones.find((item: any) => item.id === active?.geofenceId) ||
@@ -205,7 +223,7 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
               });
             }
           }
-          void Promise.resolve().then(async () => {
+          if (!deps.durableAttendanceDelivery) void Promise.resolve().then(async () => {
             const config = await deps.resolveDolibarrConfigForUser(record.userId);
             await deps.syncAttendanceWithDolibarr(record, config);
           }).catch(error => console.error("Attendance integration failed after save", error));

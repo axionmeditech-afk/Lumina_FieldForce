@@ -14,7 +14,6 @@ import {
 } from "react-native";
 import { router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { useAuth } from "@/contexts/AuthContext";
@@ -29,8 +28,6 @@ const SIGNUP_ROLES: { label: string; value: UserRole }[] = [
   { label: "HR", value: "hr" },
 ];
 const AUTH_BRAND_NAME = "Lumina FieldForce";
-const AUTH_HERO_GRADIENT = ["#0F4C81", "#79B9FF"] as const;
-const AUTH_BUTTON_GRADIENT = ["#0E63C9", "#67B7FF"] as const;
 
 export default function LoginScreen() {
   const { login, signup } = useAuth();
@@ -145,21 +142,6 @@ export default function LoginScreen() {
           <View
             style={[styles.header, { paddingTop: insets.top + 8 }]}
           >
-            <View style={styles.heroGlowLayer} pointerEvents="none">
-              <View
-                style={[styles.heroGlowOrb, styles.heroGlowOrbPrimary, { backgroundColor: "rgba(64, 156, 255, 0.28)" }]}
-              />
-              <View
-                style={[styles.heroGlowOrb, styles.heroGlowOrbSecondary, { backgroundColor: "rgba(13, 87, 181, 0.2)" }]}
-              />
-            </View>
-
-            <LinearGradient
-              colors={[...AUTH_HERO_GRADIENT]}
-              start={{ x: 0.1, y: 0 }}
-              end={{ x: 0.9, y: 1 }}
-              style={styles.heroBackdrop}
-            />
             <View style={styles.heroPanel}>
               <View style={styles.brandRow}>
                 <View style={styles.logoContainer}>
@@ -169,22 +151,22 @@ export default function LoginScreen() {
                     resizeMode="contain"
                   />
                 </View>
-                <Text style={[styles.brandRowTitle, { color: "#F7FBFF" }]}>{AUTH_BRAND_NAME}</Text>
+                <Text style={[styles.brandRowTitle, { color: colors.text }]}>{AUTH_BRAND_NAME}</Text>
               </View>
 
               <View
                 style={[
                   styles.heroBadge,
                   styles.heroBadgeMinimal,
-                  { backgroundColor: "rgba(255,255,255,0.14)", borderColor: "rgba(255,255,255,0.16)" },
+                  { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
                 ]}
               >
-                <View style={[styles.heroBadgeDot, { backgroundColor: "#FFFFFF" }]} />
-                <Text style={[styles.heroBadgeText, { color: "#EAF3FF" }]}>
+                <View style={[styles.heroBadgeDot, { backgroundColor: colors.surface }]} />
+                <Text style={[styles.heroBadgeText, { color: colors.textSecondary }]}>
                   Attendance & geofencing
                 </Text>
               </View>
-              <Text style={[styles.subtitle, { color: "rgba(240,247,255,0.84)" }]}>{screenSubtitle}</Text>
+              <Text style={[styles.subtitle, { color: colors.textSecondary }]}>{screenSubtitle}</Text>
             </View>
           </View>
 
@@ -192,9 +174,9 @@ export default function LoginScreen() {
             style={[
               styles.formContainer,
               {
-                backgroundColor: "#FFFFFF",
+                backgroundColor: colors.surface,
                 borderColor: "rgba(15, 76, 129, 0.08)",
-                paddingBottom: 34,
+                paddingBottom: 20,
                 marginBottom: 6,
               },
             ]}
@@ -405,20 +387,17 @@ export default function LoginScreen() {
                 },
               ]}
             >
-              <LinearGradient
-                colors={[...AUTH_BUTTON_GRADIENT]}
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 1 }}
-                style={styles.loginButtonGradient}
+              <View
+                style={[styles.loginButtonGradient, { backgroundColor: colors.primary }]}
               >
                 {loading ? (
                   <ActivityIndicator color="#FFFFFF" />
                 ) : (
                   <Text style={styles.loginButtonText}>
-                    {mode === "signin" ? "Authenticate" : "Request Access"}
+                    {mode === "signin" ? "Sign in" : "Request Access"}
                   </Text>
                 )}
-              </LinearGradient>
+              </View>
             </Pressable>
 
             <View style={[styles.formFooter, { borderTopColor: colors.borderLight }]}>
@@ -481,45 +460,17 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   scrollContent: {
     flexGrow: 1,
-    paddingHorizontal: 22,
+    paddingHorizontal: 16,
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
   },
   header: {
     marginBottom: 0,
-    minHeight: 230,
+    minHeight: 150,
     justifyContent: "center",
     alignItems: "center",
     position: "relative",
-  },
-  heroGlowLayer: {
-    position: "absolute",
-    inset: 0,
-  },
-  heroGlowOrb: {
-    position: "absolute",
-    borderRadius: 999,
-  },
-  heroGlowOrbPrimary: {
-    width: 180,
-    height: 180,
-    top: -18,
-    right: -20,
-  },
-  heroGlowOrbSecondary: {
-    width: 140,
-    height: 140,
-    left: -12,
-    bottom: 8,
-  },
-  heroBackdrop: {
-    position: "absolute",
-    left: -18,
-    right: -18,
-    top: -18,
-    bottom: 18,
-    borderBottomLeftRadius: 68,
-    borderBottomRightRadius: 68,
-    opacity: 0.96,
-    transform: [{ scaleX: 1.04 }],
   },
   heroPanel: {
     paddingHorizontal: 18,
@@ -537,8 +488,8 @@ const styles = StyleSheet.create({
     width: "100%",
   },
   logoContainer: {
-    width: 100,
-    height: 100,
+    width: 64,
+    height: 64,
     alignItems: "center",
     justifyContent: "center",
     position: "relative",
@@ -548,7 +499,7 @@ const styles = StyleSheet.create({
     height: "100%",
   },
   brandRowTitle: {
-    fontSize: 28,
+    fontSize: 22,
     fontFamily: "Inter_700Bold",
     letterSpacing: -0.7,
   },

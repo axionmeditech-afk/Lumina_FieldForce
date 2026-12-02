@@ -1,14 +1,12 @@
-# Attendance & Geofencing
+# Lumina FieldForce
 
-This copy of Lumina FieldForce has three signed-in pages: Dashboard, Attendance & Geofencing, and Account & Access. Employee signup approval is part of Account & Access. Removed features are absent from the route tree, rather than hidden in the sidebar. Lenis, decorative entrance animations and the timed splash delay are removed.
+Expo SDK 58 / React Native Android field-force app with attendance, geofencing, shift tracking, visits/navigation, admin route history and Account & Access. Express/MySQL provides the backend.
 
-Admins configure their office location from the attendance screen. Employees need a verified location inside the assigned office's 500 m geofence to check in. Device identity verification remains enabled. Location previews refresh only while the attendance screen and app are active. With native background permission enabled, OS geofences monitor the active office for automatic checkout. No route history or battery tracking is collected. Failed server requests are shown as failures rather than successful local attendance.
-
-Sales, AI/transcription, visits, tasks, route tracking, payroll, expenses, leave, stock, incentives, banking, support, and notification screens and their feature APIs have been removed. Shared company/account infrastructure and the existing employee/attendance integration remain for compatibility.
+See [the current reliability audit](docs/FIELD_FORCE_AUDIT_2026-12-01.md) for verified changes, device observations and outstanding release work. Automated checks do not certify production or background Android behavior.
 
 ## Run
 
-This project uses Expo SDK 57. Use Node 22.13 or newer in the Node 22 line (`.nvmrc` selects Node 22). Install with `npm install`, then configure `.env` using `.env.example` and your attendance backend/database settings.
+This project uses Expo SDK 58. Use Node 22.13 or newer in the Node 22 line (`.nvmrc` selects Node 22). Install with `npm install`, then configure `.env` using `.env.example` and your attendance backend/database settings.
 
 ```text
 npm run server:dev

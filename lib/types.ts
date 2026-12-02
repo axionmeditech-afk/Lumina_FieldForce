@@ -84,7 +84,7 @@ export interface AttendanceRecord {
   approvalReviewedAt?: string | null;
   approvalComment?: string | null;
   eventStatus?: "normal" | "auto_closed_needs_review";
-  actionSource?: "user" | "geofence_exit" | "shift_cutoff" | "workspace_change";
+  actionSource?: "user" | "geofence_exit" | "shift_cutoff" | "workspace_change" | "account_deactivation";
   requiresReview?: boolean;
   closeReason?: string | null;
 }

@@ -1,5 +1,6 @@
+import { randomUUID } from "expo-crypto";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useAuth } from "@/contexts/AuthContext";
 import { useAppTheme } from "@/contexts/ThemeContext";
@@ -13,14 +14,14 @@ import {
   getUsersRemote,
   resetUserSessionRemote,
   reviewAdminAccessRequest,
-  saveAdminAutoCheckoutPolicyRemote,
-  saveAdminTrackingPolicyRemote,
   type DolibarrUser,
   updateGeofence,
   updateUserAccessRemote,
 } from "@/lib/attendance-api";
 import type { CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
 import { coalesceEmployeeRoster } from "@/lib/employee-access-roster";
+import { employeeAccessKey, retainEmployeeAccessDrafts, sameWorkspaceSelection } from "@/lib/employee-access-drafts";
+import { AccountRecoveryPanel } from './AccountRecoveryPanel';
 
 const ASSIGNABLE_ROLES: UserRole[] = ["employee", "salesperson", "manager", "hr", "admin"];
 
@@ -33,7 +34,7 @@ function getRequestLabel(request: UserAccessRequest): string {
 }
 
 function getEmployeeId(employee: DolibarrUser): string {
-  return String(employee.rowid || employee.id || employee.user_id || employee.email || employee.login || "").trim();
+  return employeeAccessKey(employee);
 }
 
 function getEmployeeName(employee: DolibarrUser): string {
@@ -72,11 +73,12 @@ function getEmployeeCompanyIds(employee: DolibarrUser): string[] {
   return Array.from(new Set(ids));
 }
 
-export function EmployeeAccessPanel() {
+export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: number } = {}) {
   const { user, company, refreshSession } = useAuth();
   const { colors } = useAppTheme();
   const [requests, setRequests] = useState<UserAccessRequest[]>([]);
   const [employees, setEmployees] = useState<DolibarrUser[]>([]);
+  const rosterRef = useRef<DolibarrUser[]>([]);
   const [geofences, setGeofences] = useState<Geofence[]>([]);
   const [companies, setCompanies] = useState<CompanyProfile[]>([]);
   const [selectedRoleByRequest, setSelectedRoleByRequest] = useState<Record<string, UserRole>>({});
@@ -95,8 +97,20 @@ export function EmployeeAccessPanel() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [savingAccessId, setSavingAccessId] = useState<string | null>(null);
+  const savingAccessRef = useRef(false);
+  const accountActionRef = useRef(false);
+  const actionRequests = useRef(new Map<string, string>());
   const [savingGeofenceId, setSavingGeofenceId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [saveFeedback, setSaveFeedback] = useState<Record<string, { failed: boolean; message: string }>>({});
+  const [employeeSearch, setEmployeeSearch] = useState('');
+  const [employeeLimit, setEmployeeLimit] = useState(25);
+  const [expandedEmployee, setExpandedEmployee] = useState<string | null>(null);
+  const [geofencesOpen, setGeofencesOpen] = useState(false);
+  const [geofencesLoading, setGeofencesLoading] = useState(false);
+  const [geofencesError, setGeofencesError] = useState('');
+  const geofenceSequence = useRef(0);
+  const alive = useRef(true);
 
   const isAdmin = user?.role === "admin";
   const activeCompanyId = company?.id || "";
@@ -104,7 +118,7 @@ export function EmployeeAccessPanel() {
   const currentUserEmail = user?.email ? normalize(user.email) : "";
 
   const load = useCallback(async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || !alive.current) return;
     const sequence = ++loadSequence.current;
     setBusy(true);
     setError("");
@@ -116,28 +130,19 @@ export function EmployeeAccessPanel() {
         getAdminAutoCheckoutPoliciesRemote().catch(() => null),
         getAdminTrackingPoliciesRemote().catch(() => null),
       ]);
-      const geofenceCompanyIds = Array.from(
-        new Set(
-          [
-            activeCompanyId,
-            ...companyList.map((item) => item.id),
-          ]
-            .map((item) => String(item || "").trim())
-            .filter(Boolean),
-        ),
-      );
-      const geofenceGroups = await Promise.all(
-        geofenceCompanyIds.map((companyId) => getCompanyGeofences(companyId).catch(() => [] as Geofence[])),
-      );
-      const geofenceList = Array.from(
-        new Map(
-          geofenceGroups.flat().map((zone) => [zone.id, zone] as const),
-        ).values(),
-      );
       if (sequence !== loadSequence.current) return;
+      geofenceSequence.current++;
+      setGeofencesOpen(false); setGeofences([]); setGeofencesLoading(false); setGeofencesError('');
       setRequests(pending);
       setCompanies(companyList);
       const roster = coalesceEmployeeRoster(employeeList);
+      const previousRoster = rosterRef.current;
+      setSelectedRoleByEmployee((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
+      setSelectedCompanyIdsByEmployee((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
+      setAutoCheckoutDrafts((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
+      setTrackingDrafts((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
+      setSaveFeedback((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
+      rosterRef.current = roster;
       setEmployees(roster);
       setAutoCheckoutPolicies(policies || {});
       setAutoCheckoutPoliciesLoaded(Boolean(policies));
@@ -145,7 +150,6 @@ export function EmployeeAccessPanel() {
       setTrackingPolicies(tracking || {});
       setTrackingPoliciesLoaded(Boolean(tracking));
       if (!tracking) setError("Tracking settings could not be loaded. Check the server connection; switches are disabled until they load.");
-      setGeofences(geofenceList);
       setSelectedRoleByRequest((current) => {
         const next = { ...current };
         for (const request of pending) {
@@ -176,34 +180,6 @@ export function EmployeeAccessPanel() {
         }
         return next;
       });
-      setSelectedRoleByEmployee((current) => {
-        const next = { ...current };
-        for (const employee of roster) {
-          const employeeKey = getEmployeeId(employee) || getEmployeeEmail(employee);
-          if (!employeeKey) continue;
-          if (!next[employeeKey]) next[employeeKey] = getEmployeeRole(employee);
-        }
-        for (const employeeKey of Object.keys(next)) {
-          if (!roster.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
-            delete next[employeeKey];
-          }
-        }
-        return next;
-      });
-      setSelectedCompanyIdsByEmployee((current) => {
-        const next = { ...current };
-        for (const employee of roster) {
-          const employeeKey = getEmployeeId(employee) || getEmployeeEmail(employee);
-          if (!employeeKey) continue;
-          next[employeeKey] = getEmployeeCompanyIds(employee);
-        }
-        for (const employeeKey of Object.keys(next)) {
-          if (!roster.some((employee) => (getEmployeeId(employee) || getEmployeeEmail(employee)) === employeeKey)) {
-            delete next[employeeKey];
-          }
-        }
-        return next;
-      });
     } catch (event) {
       if (sequence !== loadSequence.current) return;
       setAutoCheckoutPoliciesLoaded(false);
@@ -214,12 +190,28 @@ export function EmployeeAccessPanel() {
     }
   }, [activeCompanyId, isAdmin]);
 
+  const loadGeofences = useCallback(async () => {
+    if (!alive.current) return;
+    const sequence = ++geofenceSequence.current;
+    setGeofencesLoading(true); setGeofencesError('');
+    try {
+      const ids = [...new Set([activeCompanyId, ...companies.map(item => item.id)].filter(Boolean))];
+      const groups = await Promise.all(ids.map(id => getCompanyGeofences(id)));
+      if (sequence !== geofenceSequence.current) return;
+      setGeofences([...new Map(groups.flat().map(zone => [zone.id, zone] as const)).values()]);
+    } catch {
+      if (sequence === geofenceSequence.current) setGeofencesError('Office assignments could not be refreshed. Retry before changing them.');
+    } finally { if (sequence === geofenceSequence.current) setGeofencesLoading(false); }
+  }, [activeCompanyId, companies]);
+
   useEffect(() => {
+    alive.current = true;
+    const requests = loadSequence, offices = geofenceSequence;
     const timer = setTimeout(() => {
       void load();
     }, 0);
-    return () => clearTimeout(timer);
-  }, [load]);
+    return () => { alive.current = false; clearTimeout(timer); requests.current++; offices.current++; };
+  }, [load, refreshToken]);
 
   const companyById = useMemo(
     () => new Map(companies.map((item) => [item.id, item])),
@@ -231,12 +223,18 @@ export function EmployeeAccessPanel() {
         const id = getEmployeeId(employee);
         const email = getEmployeeEmail(employee);
         if (!id && !email) return false;
-        if (currentUserId && id === currentUserId) return false;
-        if (currentUserEmail && email && email === currentUserEmail) return false;
+        const canonical = (value: string) => value.replace(/^dolibarr_(\d+)$/i, '$1');
+        if (currentUserId && canonical(id) === canonical(currentUserId)) return false;
+        if (!id && !currentUserId && currentUserEmail && email === currentUserEmail) return false;
         return true;
       }),
     [currentUserEmail, currentUserId, employees],
   );
+  const matchingEmployees = useMemo(() => {
+    const search = employeeSearch.trim().toLowerCase();
+    return managedEmployees.filter(employee => !search || [getEmployeeName(employee), getEmployeeEmail(employee), getEmployeeId(employee),
+      ...getEmployeeCompanyIds(employee).map(id => companyById.get(id)?.name || id)].join(' ').toLowerCase().includes(search));
+  }, [managedEmployees, employeeSearch, companyById]);
 
   if (!isAdmin) return null;
 
@@ -250,9 +248,19 @@ export function EmployeeAccessPanel() {
     });
   };
 
-  const toggleEmployeeCompany = (employeeKey: string, companyId: string) => {
+  const clearSaveFeedback = (employeeKey: string) => {
+    setSaveFeedback((current) => {
+      const next = { ...current };
+      delete next[employeeKey];
+      return next;
+    });
+  };
+
+  const toggleEmployeeCompany = (employee: DolibarrUser, companyId: string) => {
+    const employeeKey = getEmployeeId(employee);
+    clearSaveFeedback(employeeKey);
     setSelectedCompanyIdsByEmployee((current) => {
-      const selected = current[employeeKey] || [];
+      const selected = current[employeeKey] ?? getEmployeeCompanyIds(employee);
       const next = selected.includes(companyId)
         ? selected.filter((id) => id !== companyId)
         : [...selected, companyId];
@@ -263,6 +271,7 @@ export function EmployeeAccessPanel() {
   const toggleAutoCheckout = (employee: DolibarrUser) => {
     const id = getEmployeeId(employee);
     if (!id || !autoCheckoutPoliciesLoaded || savingAccessId) return;
+    clearSaveFeedback(id);
     setAutoCheckoutDrafts((current) => ({
       ...current,
       [id]: !(current[id] ?? autoCheckoutPolicies[id] ?? true),
@@ -272,6 +281,7 @@ export function EmployeeAccessPanel() {
   const toggleTracking = (employee: DolibarrUser) => {
     const id = getEmployeeId(employee);
     if (!id || !trackingPoliciesLoaded || savingAccessId) return;
+    clearSaveFeedback(id);
     setTrackingDrafts((current) => ({
       ...current,
       [id]: !(current[id] ?? trackingPolicies[id] ?? true),
@@ -313,24 +323,29 @@ export function EmployeeAccessPanel() {
     const id = getEmployeeId(employee);
     const name = getEmployeeName(employee);
     const email = getEmployeeEmail(employee);
-    if (!id && !email) {
-      Alert.alert("Cannot delete", "This employee record is missing both id and email.");
+    if (!id) {
+      Alert.alert("Cannot deactivate", "Refresh Account & Access to recover this account ID.");
       return;
     }
     Alert.alert(
-      "Delete employee?",
-      `Remove ${name} from app access and office geofence assignments? Previous attendance logs will stay in reports.`,
+      "Deactivate account?",
+      `Remove app and office access for ${name}? History is retained. Any open attendance will be system-closed for administrator review.`,
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Delete",
+          text: "Deactivate",
           style: "destructive",
           onPress: async () => {
             const deleteKey = id || email;
-            if (deletingId) return;
+            if (accountActionRef.current) return;
+            accountActionRef.current = true;
+            const actionKey = `deactivate:${id}:${email}`;
+            const requestId = actionRequests.current.get(actionKey) || randomUUID();
+            actionRequests.current.set(actionKey, requestId);
             setDeletingId(deleteKey);
             try {
-              await deleteUserRemote(id || email, {
+              await deleteUserRemote(id, {
+                requestId,
                 email,
                 login: employee.login ? String(employee.login) : null,
                 companyId: employee.companyId || company?.id || null,
@@ -338,8 +353,9 @@ export function EmployeeAccessPanel() {
               });
               await Promise.all([load(), refreshSession()]);
             } catch (event) {
-              Alert.alert("Delete failed", event instanceof Error ? event.message : "Please retry.");
+              Alert.alert("Deactivation not confirmed", event instanceof Error ? event.message : "Please retry.");
             } finally {
+              accountActionRef.current = false;
               setDeletingId(null);
             }
           },
@@ -356,7 +372,7 @@ export function EmployeeAccessPanel() {
     const role = selectedRoleByEmployee[employeeKey] || getEmployeeRole(employee);
     const autoCheckoutEnabled = autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true;
     const trackingEnabled = trackingDrafts[id] ?? trackingPolicies[id] ?? true;
-    const companyIds = selectedCompanyIdsByEmployee[employeeKey] || [];
+    const companyIds = selectedCompanyIdsByEmployee[employeeKey] ?? getEmployeeCompanyIds(employee);
     const validCompanyIds = Array.from(new Set(companyIds.filter((companyId) => companyById.has(companyId))));
     if (!employeeKey) {
       Alert.alert("Cannot update", "This employee record is missing both id and email.");
@@ -371,33 +387,43 @@ export function EmployeeAccessPanel() {
       return;
     }
     const performSave = async () => {
-      if (savingAccessId) return;
+      if (savingAccessRef.current) return;
+      savingAccessRef.current = true;
       // Discard any older roster/policy response started before this save.
       ++loadSequence.current;
       setSavingAccessId(employeeKey);
+      clearSaveFeedback(employeeKey);
+      let serverConfirmed = false;
       try {
-        await updateUserAccessRemote(id || email, {
+        const result = await updateUserAccessRemote(id || email, {
           email,
           login: employee.login ? String(employee.login) : null,
           name,
           role,
           companyIds: validCompanyIds,
+          autoCheckoutEnabled,
+          trackingEnabled,
         });
-        await saveAdminAutoCheckoutPolicyRemote(id, autoCheckoutEnabled);
-        await saveAdminTrackingPolicyRemote(id, trackingEnabled);
+        const savedId = String(result.user?.id || "").trim();
+        if (!result.ok || !savedId || result.user?.autoCheckoutEnabled !== autoCheckoutEnabled || result.user?.trackingEnabled !== trackingEnabled) {
+          throw new Error("The server did not confirm every access and tracking setting. Update the server before retrying.");
+        }
+        serverConfirmed = true;
         const [savedPolicies, savedTrackingPolicies, savedRosterRows] = await Promise.all([
           getAdminAutoCheckoutPoliciesRemote(),
           getAdminTrackingPoliciesRemote(),
           getUsersRemote({ allCompanies: true }),
         ]);
-        if (savedPolicies[id] !== autoCheckoutEnabled) {
+        if (savedPolicies[savedId] !== autoCheckoutEnabled) {
           throw new Error("Auto-checkout changed during access save. Please retry.");
         }
-        if (savedTrackingPolicies[id] !== trackingEnabled) {
+        if (savedTrackingPolicies[savedId] !== trackingEnabled) {
           throw new Error("Tracking changed during access save. Please retry.");
         }
+        // Save returns the resolved canonical ID. A same-email account is not
+        // proof that this account's role/workspace changes persisted.
         const savedEmployee = coalesceEmployeeRoster(savedRosterRows).find((item) =>
-          getEmployeeId(item) === id || (email && getEmployeeEmail(item) === email));
+          getEmployeeId(item).replace(/^dolibarr_(\d+)$/i, '$1') === savedId.replace(/^dolibarr_(\d+)$/i, '$1'));
         const savedCompanyIds = savedEmployee ? getEmployeeCompanyIds(savedEmployee).filter((companyId) => companyById.has(companyId)) : [];
         if (!savedEmployee || savedCompanyIds.length !== validCompanyIds.length || validCompanyIds.some((companyId) => !savedCompanyIds.includes(companyId))) {
           throw new Error("Workspace access was not retained. Please retry; no success was reported.");
@@ -422,15 +448,27 @@ export function EmployeeAccessPanel() {
           delete next[employeeKey];
           return next;
         });
-        await Promise.all([load(), refreshSession()]);
+        setSelectedCompanyIdsByEmployee((current) => {
+          const next = { ...current };
+          delete next[employeeKey];
+          return next;
+        });
+        await load();
+        await refreshSession().catch(console.warn);
+        setSaveFeedback((current) => ({ ...current, [savedId]: { failed: Boolean(result.warning), message: result.warning || "Access saved and verified." } }));
+        if (result.warning) Alert.alert("Saved with warning", result.warning);
       } catch (event) {
-        Alert.alert("Access update failed", event instanceof Error ? event.message : "Please retry.");
+        const title = serverConfirmed ? "Saved, but verification failed" : "Access update failed";
+        const message = event instanceof Error ? event.message : "Please retry.";
+        setSaveFeedback((current) => ({ ...current, [employeeKey]: { failed: true, message: `${title}. ${message}` } }));
+        Alert.alert(title, message);
         await load();
       } finally {
+        savingAccessRef.current = false;
         setSavingAccessId(null);
       }
     };
-    if (role === "admin") {
+    if (role === "admin" && getEmployeeRole(employee) !== "admin") {
       Alert.alert(
         "Make this user admin?",
         `${name} will get admin access after server verification. Only the primary admin can grant this role.`,
@@ -449,8 +487,8 @@ export function EmployeeAccessPanel() {
     const email = getEmployeeEmail(employee);
     const name = getEmployeeName(employee);
     const employeeKey = id || email;
-    if (!employeeKey) {
-      Alert.alert("Cannot reset", "This employee record is missing both id and email.");
+    if (!id) {
+      Alert.alert("Cannot reset", "Refresh Account & Access to recover this account ID.");
       return;
     }
     Alert.alert(
@@ -462,19 +500,26 @@ export function EmployeeAccessPanel() {
           text: "Reset",
           style: "destructive",
           onPress: async () => {
-            if (resettingId) return;
+            if (accountActionRef.current) return;
+            accountActionRef.current = true;
+            const actionKey = `reset:${id}:${email}`;
+            const requestId = actionRequests.current.get(actionKey) || randomUUID();
+            actionRequests.current.set(actionKey, requestId);
             setResettingId(employeeKey);
             try {
-              await resetUserSessionRemote(id || email, {
+              await resetUserSessionRemote(id, {
+                requestId,
                 email,
                 login: employee.login ? String(employee.login) : null,
                 name,
               });
+              actionRequests.current.delete(actionKey);
               Alert.alert("Session reset", `${name} can now sign in on the correct device.`);
               void load().catch(() => undefined);
             } catch (event) {
               Alert.alert("Reset failed", event instanceof Error ? event.message : "Please retry.");
             } finally {
+              accountActionRef.current = false;
               setResettingId(null);
             }
           },
@@ -508,7 +553,7 @@ export function EmployeeAccessPanel() {
           <Ionicons name="people-outline" size={20} color={colors.primary} />
         </View>
         <View style={styles.headerCopy}>
-          <Text style={[styles.title, { color: colors.text }]}>Employee Registrations</Text>
+          <Text style={[styles.title, { color: colors.text }]}>People & access</Text>
         </View>
       </View>
 
@@ -521,8 +566,10 @@ export function EmployeeAccessPanel() {
         ]}
       >
         {busy ? <ActivityIndicator color={colors.primary} /> : <Ionicons name="refresh" size={17} color={colors.primary} />}
-        <Text style={[styles.refreshText, { color: colors.text }]}>{busy ? "Loading registrations" : "Refresh registrations"}</Text>
+        <Text style={[styles.refreshText, { color: colors.text }]}>{busy ? "Loading people" : "Refresh people"}</Text>
       </Pressable>
+
+      {isAdmin ? <AccountRecoveryPanel key={`${user?.id}:${company?.id || ''}`} /> : null}
 
       {!!error && (
         <Text style={[styles.errorText, { color: colors.danger }]}>
@@ -646,13 +693,15 @@ export function EmployeeAccessPanel() {
         </View>
       ) : null}
 
-      {managedEmployees.map((employee) => {
+      <TextInput accessibilityLabel="Search people" value={employeeSearch} onChangeText={value => { setEmployeeSearch(value); setEmployeeLimit(25); }} placeholder="Search name, account or workspace" placeholderTextColor={colors.textSecondary} style={{ minHeight:44, padding:10, borderWidth:1, borderRadius:8, borderColor:colors.border, color:colors.text }}/>
+      {!!managedEmployees.length && !matchingEmployees.length ? <Text style={{color:colors.textSecondary}}>No matching people.</Text> : null}
+      {matchingEmployees.slice(0, employeeLimit).map((employee) => {
         const id = getEmployeeId(employee);
         const email = getEmployeeEmail(employee);
         const name = getEmployeeName(employee);
         const deleteKey = id || email;
         const role = selectedRoleByEmployee[deleteKey] || getEmployeeRole(employee);
-        const selectedCompanies = selectedCompanyIdsByEmployee[deleteKey] || [];
+        const selectedCompanies = selectedCompanyIdsByEmployee[deleteKey] ?? getEmployeeCompanyIds(employee);
         const savedCompanyNames = getEmployeeCompanyIds(employee)
           .map((companyId) => companyById.get(companyId)?.name)
           .filter(Boolean)
@@ -663,6 +712,11 @@ export function EmployeeAccessPanel() {
         const isSavingAccess = savingAccessId === deleteKey;
         const autoCheckoutOn = autoCheckoutPoliciesLoaded && (autoCheckoutDrafts[id] ?? autoCheckoutPolicies[id] ?? true);
         const trackingOn = trackingPoliciesLoaded && (trackingDrafts[id] ?? trackingPolicies[id] ?? true);
+        const hasUnsavedChanges = role !== getEmployeeRole(employee) ||
+          !sameWorkspaceSelection(selectedCompanies, getEmployeeCompanyIds(employee)) ||
+          (autoCheckoutPoliciesLoaded && autoCheckoutOn !== (autoCheckoutPolicies[id] ?? true)) ||
+          (trackingPoliciesLoaded && trackingOn !== (trackingPolicies[id] ?? true));
+        const feedback = saveFeedback[deleteKey];
         return (
           <View key={`${employee.companyId || company?.id || "company"}:${deleteKey}`} style={[styles.employeeCard, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
             <View style={styles.employeeTopRow}>
@@ -679,9 +733,15 @@ export function EmployeeAccessPanel() {
                 <Text style={[styles.requestMeta, { color: colors.textSecondary }]} numberOfLines={1}>
                   {savedCompanyNames || "Unassigned"}{savedCompanyNames && employee.branch ? ` - ${employee.branch}` : ""}
                 </Text>
+                <Text style={[styles.requestMeta, { color: colors.textTertiary }]}>Account {id || "ID unavailable"}</Text>
               </View>
             </View>
 
+            {hasUnsavedChanges ? <Text accessibilityLiveRegion="polite" style={{color:colors.warning}}>Unsaved changes</Text> : null}
+            <Pressable accessibilityRole="button" accessibilityState={{expanded:expandedEmployee === deleteKey}} onPress={() => setExpandedEmployee(current => current === deleteKey ? null : deleteKey)} style={{minHeight:44,justifyContent:'center'}}>
+              <Text style={{color:colors.primary}}>{expandedEmployee === deleteKey ? 'Close editor' : 'Edit access'}</Text>
+            </Pressable>
+            {expandedEmployee === deleteKey ? <>
             <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Role access</Text>
             <View style={styles.chipRow}>
               {ASSIGNABLE_ROLES.map((item) => {
@@ -689,7 +749,10 @@ export function EmployeeAccessPanel() {
                 return (
                   <Pressable
                     key={`${deleteKey}:role:${item}`}
-                    onPress={() => setSelectedRoleByEmployee((current) => ({ ...current, [deleteKey]: item }))}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: active, disabled: Boolean(savingAccessId) }}
+                    disabled={Boolean(savingAccessId)}
+                    onPress={() => { clearSaveFeedback(deleteKey); setSelectedRoleByEmployee((current) => ({ ...current, [deleteKey]: item })); }}
                     style={[
                       styles.chip,
                       {
@@ -713,7 +776,10 @@ export function EmployeeAccessPanel() {
                 return (
                   <Pressable
                     key={`${deleteKey}:company:${item.id}`}
-                    onPress={() => toggleEmployeeCompany(deleteKey, item.id)}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: active, disabled: Boolean(savingAccessId) }}
+                    disabled={Boolean(savingAccessId)}
+                    onPress={() => toggleEmployeeCompany(employee, item.id)}
                     style={[
                       styles.chip,
                       {
@@ -723,7 +789,7 @@ export function EmployeeAccessPanel() {
                     ]}
                   >
                     <Text style={[styles.chipText, { color: active ? colors.success : colors.textSecondary }]}>
-                      {item.name}
+                      {active ? "\u2713 " : ""}{item.name}
                     </Text>
                   </Pressable>
                 );
@@ -734,6 +800,9 @@ export function EmployeeAccessPanel() {
                 <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Auto-checkout</Text>
               </View>
               <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="Auto-checkout"
+                accessibilityState={{ checked: autoCheckoutOn, disabled: !autoCheckoutPoliciesLoaded || Boolean(savingAccessId) }}
                 disabled={!autoCheckoutPoliciesLoaded || Boolean(savingAccessId)}
                 onPress={() => toggleAutoCheckout(employee)}
                 style={[styles.autoCheckoutToggle, { backgroundColor: autoCheckoutOn ? colors.success + "18" : colors.borderLight, opacity: !autoCheckoutPoliciesLoaded || savingAccessId ? 0.6 : 1 }]}
@@ -749,6 +818,7 @@ export function EmployeeAccessPanel() {
               </View>
               <Pressable
                 accessibilityRole="switch"
+                accessibilityLabel="Live tracking during check-in"
                 accessibilityState={{ checked: trackingOn, disabled: !trackingPoliciesLoaded || Boolean(savingAccessId) }}
                 disabled={!trackingPoliciesLoaded || Boolean(savingAccessId)}
                 onPress={() => toggleTracking(employee)}
@@ -760,6 +830,8 @@ export function EmployeeAccessPanel() {
               </Pressable>
             </View>
 
+            {hasUnsavedChanges ? <Text accessibilityLiveRegion="polite" style={[styles.requestMeta, { color: colors.warning }]}>Unsaved changes</Text> : null}
+            {feedback ? <Text accessibilityLiveRegion="polite" style={[styles.requestMeta, { color: feedback.failed ? colors.danger : colors.success }]}>{feedback.message}</Text> : null}
             <View style={styles.actionRow}>
               <Pressable
                 disabled={Boolean(savingAccessId) || !autoCheckoutPoliciesLoaded || !trackingPoliciesLoaded}
@@ -813,19 +885,22 @@ export function EmployeeAccessPanel() {
                   <ActivityIndicator color={colors.danger} size="small" />
                 ) : (
                   <Ionicons
-                    name={isProtectedDelete ? "lock-closed-outline" : "trash-outline"}
+                    name={isProtectedDelete ? "lock-closed-outline" : "person-remove-outline"}
                     size={17}
                     color={isProtectedDelete ? colors.textTertiary : colors.danger}
                   />
                 )}
                 <Text style={[styles.deleteText, { color: isProtectedDelete ? colors.textTertiary : colors.danger }]}>
-                  {isProtectedDelete ? "Protected" : "Delete"}
+                  {isProtectedDelete ? "Protected" : "Deactivate"}
                 </Text>
               </Pressable>
             </View>
+            </> : null}
           </View>
         );
       })}
+
+      {matchingEmployees.length > employeeLimit ? <Pressable accessibilityRole="button" onPress={() => setEmployeeLimit(value => value + 25)} style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.primary}}>Show more people ({employeeLimit} of {matchingEmployees.length})</Text></Pressable> : null}
 
       <View style={[styles.sectionDivider, { backgroundColor: colors.borderLight }]} />
 
@@ -833,12 +908,16 @@ export function EmployeeAccessPanel() {
         <View style={styles.headerCopy}>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>Office Geofence Assignments</Text>
         </View>
-        <Text style={[styles.countBadge, { color: colors.primary, backgroundColor: `${colors.primary}12` }]}>
-          {geofences.length}
-        </Text>
+        {geofencesOpen && !geofencesError ? <Text style={[styles.countBadge, { color: colors.primary, backgroundColor: `${colors.primary}12` }]}>
+          {geofencesLoading ? '…' : geofences.length}
+        </Text> : null}
       </View>
 
-      {!busy && !error && !geofences.length ? (
+      <Pressable accessibilityRole="button" accessibilityState={{expanded:geofencesOpen}} disabled={busy} onPress={() => { setGeofencesOpen(value => !value); if (!geofencesOpen) void loadGeofences(); }} style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.primary}}>{geofencesOpen ? 'Hide office assignments' : 'Manage office assignments'}</Text></Pressable>
+      {geofencesOpen ? <>
+      {geofencesLoading ? <ActivityIndicator color={colors.primary}/> : null}
+      {geofencesError ? <><Text accessibilityRole="alert" style={{color:colors.danger}}>{geofencesError}</Text><Pressable accessibilityRole="button" onPress={() => void loadGeofences()} style={{minHeight:44}}><Text style={{color:colors.primary}}>Retry office assignments</Text></Pressable></> : null}
+      {!busy && !geofencesLoading && !geofencesError && !geofences.length ? (
         <View style={[styles.emptyBox, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
           <Ionicons name="location-outline" size={22} color={colors.warning} />
           <Text style={[styles.emptyText, { color: colors.textSecondary }]}>No office geofence saved yet.</Text>
@@ -888,7 +967,7 @@ export function EmployeeAccessPanel() {
                 return (
                   <Pressable
                     key={`${zone.id}:${employeeId}`}
-                    disabled={Boolean(savingGeofenceId)}
+                    disabled={Boolean(savingGeofenceId) || geofencesLoading || Boolean(geofencesError)}
                     onPress={() => void toggleGeofenceEmployee(zone, employee)}
                     style={[
                       styles.chip,
@@ -914,6 +993,7 @@ export function EmployeeAccessPanel() {
           </View>
         );
       })}
+      </> : null}
     </View>
   );
 }
@@ -947,7 +1027,7 @@ const styles = StyleSheet.create({
     fontSize: 18,
   },
   refreshButton: {
-    minHeight: 38,
+    minHeight: 44,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 14,
@@ -1014,7 +1094,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   chip: {
-    minHeight: 34,
+    minHeight: 44,
     borderRadius: 999,
     borderWidth: 1,
     paddingHorizontal: 12,
@@ -1033,7 +1113,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   actionButton: {
-    minHeight: 36,
+    minHeight: 44,
     borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
@@ -1100,7 +1180,7 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   deleteButton: {
-    minHeight: 36,
+    minHeight: 44,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 11,
@@ -1110,7 +1190,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   resetButton: {
-    minHeight: 36,
+    minHeight: 44,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 11,
@@ -1128,7 +1208,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   autoCheckoutRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingTop: 8 },
-  autoCheckoutToggle: { minWidth: 52, minHeight: 34, borderRadius: 999, alignItems: "center", justifyContent: "center" },
+  autoCheckoutToggle: { minWidth: 52, minHeight: 44, borderRadius: 999, alignItems: "center", justifyContent: "center" },
   warningText: {
     fontFamily: "Inter_600SemiBold",
     fontSize: 12,

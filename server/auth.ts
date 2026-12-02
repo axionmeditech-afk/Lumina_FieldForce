@@ -1,3 +1,5 @@
+import { isMySqlStateEnabled, getMySqlPool } from './services/mysql-state';
+import { isStoredSessionActive } from './services/account-controls';
 import { isSalesRole } from "@/lib/role-access";
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { Request, Response, NextFunction } from "express";
@@ -7,6 +9,7 @@ type JwtPayload = {
   role: "admin" | "hr" | "manager" | "salesperson" | "employee";
   email: string;
   deviceId?: string;
+  jti?: string;
   iat: number;
   exp: number;
 };
@@ -44,6 +47,7 @@ export function signJwt(payload: Omit<JwtPayload, "iat" | "exp">, expiresInSec =
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: JwtPayload = {
     ...payload,
+    jti: randomBytes(16).toString("hex"),
     iat: now,
     exp: now + expiresInSec,
   };
@@ -84,7 +88,7 @@ declare global {
   }
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.header("authorization");
   const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
   if (!bearer) {
@@ -95,6 +99,13 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   if (!payload) {
     res.status(401).json({ message: "Invalid or expired token" });
     return;
+  }
+  try {
+    if (isMySqlStateEnabled() && !await isStoredSessionActive(await getMySqlPool(), payload, bearer)) {
+      res.status(401).json({ message: 'Session ended. Please sign in again.' }); return;
+    }
+  } catch {
+    res.status(503).json({ message: 'Unable to verify your session. Please retry.' }); return;
   }
   req.auth = payload;
   next();

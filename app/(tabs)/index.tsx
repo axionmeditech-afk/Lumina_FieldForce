@@ -9,7 +9,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { LinearGradient } from "expo-linear-gradient";
+import { createDashboardRefreshGate, createDashboardRosterCache } from "@/lib/dashboard-refresh";
 import { Ionicons } from "@expo/vector-icons";
 import { router, useIsFocused } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -28,6 +28,7 @@ type DashboardSnapshot = {
   active: AttendanceRecord | null;
   companyRecords: AttendanceRecord[];
   syncedAt: string;
+  scope: string;
 };
 
 type MetricCard = {
@@ -162,30 +163,36 @@ export default function Dashboard() {
   const { colors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
-  const busyRef = useRef(false);
-  const lastRefreshAtRef = useRef(0);
+  const refreshGate = useRef(createDashboardRefreshGate());
+  const rosterCache = useRef(createDashboardRosterCache<DolibarrUser[]>(300000));
   const hasSnapshotRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [storedSnapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
 
   const isSupervisor = SUPERVISOR_ROLES.has(user?.role || "");
   const isSuperAdminAttendanceExempt = user ? isSystemAdministratorAccount(user) : false;
   const activeCompanyId = company?.id || "";
+  const scope = JSON.stringify([user?.id, user?.role, activeCompanyId, user?.companyIds]);
+  const snapshot = storedSnapshot?.scope === scope ? storedSnapshot : null;
   const todayKey = toMumbaiDateKey(new Date());
   const todayLabel = formatMumbaiDateKey(todayKey);
 
   const hydrateFromCache = useCallback(async () => {
     if (!user) return;
+    const currentRequest = refreshGate.current.capture();
     try {
       const cachedRecords = await getAttendance();
+      if (!currentRequest()) return;
       setSnapshot((current) => {
         const ownRecords = cachedRecords
           .filter((record) => record.userId === user.id)
           .filter((record) => isRecordForCompany(record, activeCompanyId));
         const cachedActive = getActiveAttendanceForUser(cachedRecords, user.id);
         hasSnapshotRef.current = true;
+        if (current?.scope === scope && current.syncedAt !== "Cached") return current;
         return {
+          scope,
           records: ownRecords,
           active: isRecordForCompany(cachedActive, activeCompanyId)
             ? cachedActive
@@ -193,19 +200,19 @@ export default function Dashboard() {
           companyRecords: isSupervisor
             ? getTodayCompanyRecords(cachedRecords, user.role === "admin" ? undefined : activeCompanyId)
             : [],
-          syncedAt: current?.syncedAt || "Cached",
+          syncedAt: "Cached",
         };
       });
     } catch {
       // Cache hydration is best-effort; network refresh still runs.
     }
-  }, [activeCompanyId, isSupervisor, user]);
+  }, [activeCompanyId, isSupervisor, scope, user]);
 
   const refresh = useCallback(async (force = false) => {
-    if (!user || busyRef.current || AppState.currentState !== "active") return;
-    if (!force && Date.now() - lastRefreshAtRef.current < MIN_REFRESH_GAP_MS) return;
-    busyRef.current = true;
-    lastRefreshAtRef.current = Date.now();
+    if (!user || !focused || AppState.currentState !== "active") return;
+    const ticket = refreshGate.current.begin(force, Date.now(), MIN_REFRESH_GAP_MS);
+    if (!ticket) return;
+    const currentRequest = () => refreshGate.current.current(ticket);
     setBusy(force || !hasSnapshotRef.current);
     try {
       const workspaceIds = isSupervisor && user.role !== "admin"
@@ -219,14 +226,16 @@ export default function Dashboard() {
             : Promise.all(workspaceIds.map((workspaceId) => getCompanyAttendanceToday(workspaceId))).then((groups) => groups.flat())
           : Promise.resolve([]),
         isSupervisor
-          ? getUsersRemote(user.role === "admin" ? { allCompanies: true } : { companyId: activeCompanyId })
+          ? rosterCache.current.read(scope, force, () => getUsersRemote(user.role === "admin" ? { allCompanies: true } : { companyId: activeCompanyId }))
           : Promise.resolve([] as DolibarrUser[]),
       ]);
+      if (!currentRequest()) return;
       const scopedRecords = activeCompanyId
         ? status.records.filter((record) => isRecordForCompany(record, activeCompanyId))
         : status.records;
       const scopedActive = isRecordForCompany(status.active, activeCompanyId) ? status.active : null;
       const nextSnapshot = {
+        scope,
         records: scopedRecords,
         active: scopedActive,
         companyRecords: isSupervisor ? filterToApprovedRoster(companyRecords, roster) : companyRecords,
@@ -236,15 +245,17 @@ export default function Dashboard() {
       setSnapshot(nextSnapshot);
       setError("");
     } catch (event) {
+      if (!currentRequest()) return;
       setError(event instanceof Error ? event.message : "Unable to refresh attendance");
       if (!hasSnapshotRef.current) void hydrateFromCache();
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      if (currentRequest()) { refreshGate.current.finish(ticket); setBusy(false); }
     }
-  }, [activeCompanyId, hydrateFromCache, isSupervisor, user]);
+  }, [activeCompanyId, focused, hydrateFromCache, isSupervisor, scope, user]);
 
   useEffect(() => {
+    refreshGate.current.select(scope);
+    hasSnapshotRef.current = false;
     if (!focused) return;
     const initialTimer = setTimeout(() => {
       void hydrateFromCache();
@@ -259,12 +270,15 @@ export default function Dashboard() {
         void refresh();
       }
     });
+    const gate = refreshGate.current;
+    const cache = rosterCache.current;
     return () => {
+      gate.invalidate(); cache.clear();
       clearTimeout(initialTimer);
       clearInterval(timer);
       subscription.remove();
     };
-  }, [focused, hydrateFromCache, isSupervisor, refresh]);
+  }, [focused, hydrateFromCache, isSupervisor, refresh, scope]);
 
   const teamLatest = useMemo(
     () => getLatestByUser(snapshot?.companyRecords || []),
@@ -429,8 +443,8 @@ export default function Dashboard() {
     () => [
       {
         id: "attendance",
-        title: "Attendance & Geofencing",
-        subtitle: "Check in, check out, office boundary status",
+        title: "Attendance",
+        subtitle: "Check in, check out and view your shifts",
         icon: "location-outline",
         tone: colors.primary,
         route: "/(tabs)/attendance",
@@ -461,30 +475,19 @@ export default function Dashboard() {
         ]}
       >
         <View style={styles.heroWrap}>
-          <LinearGradient
-            colors={isDark ? ["#182338", "#111A2F", "#0E1628"] : ["#FFFFFF", "#FBFAFF", "#F6F8FF"]}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={[styles.heroCard, { paddingTop: insets.top + 10 }]}
-          >
-            <LinearGradient
-              pointerEvents="none"
-              colors={isDark ? ["rgba(59,130,246,0.28)", "rgba(99,102,241,0.14)"] : ["#6A63FF", "#2FA3F6"]}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 0.9 }}
-              style={styles.heroTopCap}
-            />
-
+          <View style={[styles.heroCard, { paddingTop: insets.top + 10, backgroundColor: colors.backgroundElevated, borderColor: colors.border, borderWidth: 1 }]}>
             <View style={styles.heroHeaderRow}>
-              <DrawerToggleButton iconColor="#FFFFFF" iconSize={34} style={styles.menuButton} />
+              <DrawerToggleButton iconColor={colors.text} iconSize={34} style={styles.menuButton} />
               <View style={styles.heroDateChip}>
-                <Ionicons name="calendar-outline" size={13} color="#E8F4FF" />
-                <Text style={styles.heroDateText}>{todayLabel}</Text>
+                <Ionicons name="calendar-outline" size={13} color={colors.textSecondary} />
+                <Text style={[styles.heroDateText, { color: colors.textSecondary }]}>{todayLabel}</Text>
               </View>
             </View>
 
             <View style={styles.heroProfileStack}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open your account"
                 onPress={() => router.push("/(tabs)/account")}
                 style={[
                   styles.heroAvatarWrap,
@@ -543,13 +546,13 @@ export default function Dashboard() {
                 </React.Fragment>
               ))}
             </View>
-          </LinearGradient>
+          </View>
         </View>
 
         {error ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => void refresh()}
+            onPress={() => void refresh(true)}
             style={[styles.syncWarning, { borderColor: `${colors.danger}33`, backgroundColor: `${colors.danger}12` }]}
           >
             <Ionicons name="warning-outline" size={18} color={colors.danger} />
@@ -562,10 +565,10 @@ export default function Dashboard() {
         <View style={styles.sectionHeaderRow}>
           <View>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>
-              {isSupervisor ? "Live Attendance" : "My Attendance"}
+              {isSupervisor ? "Team attendance" : "My attendance"}
             </Text>
             <Text style={[styles.sectionSubtitle, { color: colors.textSecondary }]}>
-              {isSupervisor ? "Team presence and geofence health" : "Server confirmed status and sync health"}
+              {isSupervisor ? "Today across your workspaces" : "Today’s shift"}
             </Text>
           </View>
           <Text style={[styles.lastSyncText, { color: colors.textTertiary }]}>
@@ -711,19 +714,10 @@ const styles = StyleSheet.create({
   },
   heroCard: {
     borderRadius: 0,
-    paddingHorizontal: 24,
+    paddingHorizontal: 16,
     paddingBottom: 18,
     position: "relative",
     overflow: "hidden",
-  },
-  heroTopCap: {
-    position: "absolute",
-    top: -4,
-    left: 0,
-    right: 0,
-    height: 146,
-    borderBottomLeftRadius: 28,
-    borderBottomRightRadius: 28,
   },
   heroHeaderRow: {
     flexDirection: "row",
@@ -754,31 +748,26 @@ const styles = StyleSheet.create({
   },
   heroProfileStack: {
     alignItems: "center",
-    marginTop: -10,
+    marginTop: 4,
     paddingHorizontal: 6,
   },
   heroAvatarWrap: {
-    width: 108,
-    height: 108,
-    borderRadius: 54,
-    borderWidth: 7,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
     marginTop: -2,
     marginBottom: 8,
-    shadowColor: "#0F172A",
-    shadowOpacity: 0.14,
-    shadowRadius: 22,
-    shadowOffset: { width: 0, height: 14 },
-    elevation: 6,
   },
   heroAvatarImage: {
     width: "100%",
     height: "100%",
   },
   heroAvatarFallback: {
-    fontSize: 30,
+    fontSize: 24,
     fontFamily: "Inter_700Bold",
   },
   heroGreetingText: {
@@ -789,7 +778,7 @@ const styles = StyleSheet.create({
   heroTitleText: {
     marginTop: 2,
     fontFamily: "Inter_700Bold",
-    fontSize: 31,
+    fontSize: 22,
     textAlign: "center",
   },
   heroHandleText: {
@@ -898,7 +887,7 @@ const styles = StyleSheet.create({
   metricValue: {
     marginTop: 5,
     fontFamily: "Inter_700Bold",
-    fontSize: 28,
+    fontSize: 24,
   },
   metricHint: {
     marginTop: 6,
@@ -982,7 +971,7 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
   },
   emptyTimeline: {
-    padding: 26,
+    padding: 16,
     alignItems: "center",
     gap: 8,
   },

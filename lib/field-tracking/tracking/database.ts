@@ -372,14 +372,31 @@ export async function getSession(sessionId: string): Promise<TrackingSession | n
   return row ? { id: row.id, employeeId: row.employee_id, companyId: row.company_id, startedAt: row.started_at, endedAt: row.ended_at, status: row.status } : null;
 }
 
-export async function getPendingBatch(limit: number, employeeId?: string): Promise<RoutePoint[]> {
+function queueOwners(employeeId: string | string[]): string[] {
+  const owners = [...new Set((Array.isArray(employeeId) ? employeeId : [employeeId]).filter(Boolean))];
+  if (!owners.length) throw new Error('tracking_queue_owner_required');
+  return owners;
+}
+
+/** IDs only; do not load another account's coordinates to discover recoverable queues. */
+export async function getPendingOwners(): Promise<string[]> {
   const db = await getDatabase();
+  const rows = await db.getAllAsync<{ employee_id: string }>(
+    `SELECT DISTINCT s.employee_id FROM tracking_sessions s WHERE
+      EXISTS (SELECT 1 FROM location_points p WHERE p.session_id=s.id AND p.synced_at IS NULL)
+      OR EXISTS (SELECT 1 FROM session_end_outbox e WHERE e.session_id=s.id AND e.synced_at IS NULL)`);
+  return rows.map((row) => row.employee_id);
+}
+
+export async function getPendingBatch(limit: number, employeeId?: string | string[]): Promise<RoutePoint[]> {
+  const db = await getDatabase();
+  const owners = employeeId ? queueOwners(employeeId) : [];
   const first = await db.getFirstAsync<{ session_id: string }>(
     `SELECT p.session_id FROM location_points p
      JOIN tracking_sessions s ON s.id=p.session_id
-     WHERE p.synced_at IS NULL${employeeId ? ' AND s.employee_id=?' : ''}
+     WHERE p.synced_at IS NULL${employeeId ? ' AND s.employee_id IN (' + owners.map(() => '?').join(',') + ')' : ''}
      ORDER BY p.created_at ASC LIMIT 1`,
-    ...(employeeId ? [employeeId] : []),
+    ...owners,
   );
   if (!first) return [];
   const rows = await db.getAllAsync<Record<string, unknown>>(
@@ -425,14 +442,15 @@ export async function acknowledgeRejectedPoints(
   });
 }
 
-export async function getPendingSessionEnds(employeeId?: string): Promise<{ sessionId: string; endedAt: string }[]> {
+export async function getPendingSessionEnds(employeeId?: string | string[]): Promise<{ sessionId: string; endedAt: string }[]> {
   const db = await getDatabase();
+  const owners = employeeId ? queueOwners(employeeId) : [];
   const rows = await db.getAllAsync<{ session_id: string; ended_at: string }>(
     `SELECT e.session_id, e.ended_at FROM session_end_outbox e
      JOIN tracking_sessions s ON s.id=e.session_id
-     WHERE e.synced_at IS NULL${employeeId ? ' AND s.employee_id=?' : ''}
+     WHERE e.synced_at IS NULL${employeeId ? ' AND s.employee_id IN (' + owners.map(() => '?').join(',') + ')' : ''}
      ORDER BY e.created_at ASC LIMIT 10`,
-    ...(employeeId ? [employeeId] : []),
+    ...owners,
   );
   return rows.map((row) => ({ sessionId: row.session_id, endedAt: row.ended_at }));
 }
@@ -452,15 +470,26 @@ export async function countPendingForSession(sessionId: string): Promise<number>
   return row?.total ?? 0;
 }
 
-export async function countPending(employeeId?: string): Promise<number> {
+export async function countPending(employeeId?: string | string[]): Promise<number> {
   const db = await getDatabase();
+  const owners = employeeId ? queueOwners(employeeId) : null;
   const row = await db.getFirstAsync<{ total: number }>(
     `SELECT COUNT(*) AS total FROM location_points p
      JOIN tracking_sessions s ON s.id=p.session_id
-     WHERE p.synced_at IS NULL${employeeId ? ' AND s.employee_id=?' : ''}`,
-    ...(employeeId ? [employeeId] : []),
+     WHERE p.synced_at IS NULL${owners ? ' AND s.employee_id IN (' + owners.map(() => '?').join(',') + ')' : ''}`,
+    ...(owners || []),
   );
   return row?.total ?? 0;
+}
+
+export async function getOldestPendingAt(employeeId: string | string[]): Promise<string | null> {
+  const db = await getDatabase();
+  const owners = queueOwners(employeeId);
+  const row = await db.getFirstAsync<{ captured_at: string | null }>(
+    'SELECT MIN(p.captured_at) AS captured_at FROM location_points p JOIN tracking_sessions s ON s.id=p.session_id WHERE p.synced_at IS NULL AND s.employee_id IN (' + owners.map(() => '?').join(',') + ')',
+    ...owners,
+  );
+  return row?.captured_at ?? null;
 }
 
 export async function recordSyncEvent(eventType: string, detail?: string): Promise<void> {

@@ -36,6 +36,7 @@ function AppShell() {
   useEffect(() => {
     if (!userId) return;
     let running = false;
+    let disposed = false;
     // One permission sequence per signed-in app launch. Already-granted
     // permissions return immediately and never open another system prompt.
     const permissionsReady = requestMissingAppPermissions().catch((error) => {
@@ -43,14 +44,17 @@ function AppShell() {
       return null;
     });
     const reconcile = (refreshSession = true) => {
-      if (running || AppState.currentState !== "active") return;
+      if (disposed || running || AppState.currentState !== "active") return;
       running = true;
       void (async () => {
         await permissionsReady;
+        if (disposed) return;
         await flushAttendanceQueue();
+        if (disposed) return;
         if (refreshSession) {
           await reconcileAttendanceGeofence();
           const { active } = await getAttendanceStatus();
+          if (disposed) return;
           await restoreFieldTrackingForActiveAttendance(user, active);
           await refreshLocalShiftReminders().catch(console.warn);
         } else await retryPendingAttendanceExit();
@@ -62,12 +66,14 @@ function AppShell() {
     // Admin tracking switches take effect for an already checked-in user
     // without requiring another check-in or an app restart.
     const trackingPolicyTimer = setInterval(() => {
-      if (running || AppState.currentState !== "active") return;
+      if (disposed || running || AppState.currentState !== "active") return;
+      running = true;
       void getAttendanceStatus()
-        .then(({ active }) => restoreFieldTrackingForActiveAttendance(user, active))
-        .catch((error) => console.warn("Tracking policy reconciliation pending", error));
+        .then(({ active }) => disposed ? undefined : restoreFieldTrackingForActiveAttendance(user, active))
+        .catch((error) => console.warn("Tracking policy reconciliation pending", error))
+        .finally(() => { running = false; });
     }, 60_000);
-    return () => { sub.remove(); clearInterval(timer); clearInterval(trackingPolicyTimer); };
+    return () => { disposed = true; sub.remove(); clearInterval(timer); clearInterval(trackingPolicyTimer); };
   }, [user, userId]);
   const { colors, isDark } = useAppTheme();
   useEffect(() => { void ensureAttendanceNotificationChannel().catch(console.warn); }, []);

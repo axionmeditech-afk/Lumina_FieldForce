@@ -1,4 +1,5 @@
 import type { Pool } from "mysql2/promise";
+import { ensurePushReceiptTable,recordPushTickets,type PushRegistration } from './push-receipts';
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 const MAX_BATCH_SIZE = 100;
@@ -9,6 +10,7 @@ export type PushPayload = {
   body: string;
   data?: Record<string, string | number | boolean | null>;
   categoryId?: string;
+  expiration?: number;
 };
 
 export type PushSendResult = {
@@ -70,7 +72,8 @@ export async function registerPushDevice(pool: Pool, input: {
      VALUES (?, ?, ?, ?, ?, 1, NOW(3), NOW(3), NOW(3))
      ON DUPLICATE KEY UPDATE
        user_id=VALUES(user_id), company_id=VALUES(company_id), device_id=VALUES(device_id),
-       platform=VALUES(platform), active=1, updated_at=NOW(3), last_seen_at=NOW(3)`,
+       platform=VALUES(platform), active=1, updated_at=NOW(3),
+       last_seen_at=GREATEST(NOW(3),DATE_ADD(last_seen_at,INTERVAL 1000 MICROSECOND))`,
     [input.token, input.userId, input.companyId || null, input.deviceId, input.platform],
   );
 }
@@ -172,8 +175,11 @@ export async function sendPushToCompanySupervisors(pool: Pool, input: {
 async function sendExpoPushTokens(pool: Pool, rawTokens: string[], payload: PushPayload): Promise<PushSendResult> {
   const tokens = [...new Set(rawTokens.filter(isExpoPushToken))];
   const result: PushSendResult = { attempted: tokens.length, delivered: 0, failed: 0 };
+  if (tokens.length) await ensurePushReceiptTable(pool);
   for (let offset = 0; offset < tokens.length; offset += MAX_BATCH_SIZE) {
+    if (payload.expiration !== undefined && (!Number.isFinite(payload.expiration) || payload.expiration <= Math.floor(Date.now()/1000))) break;
     const chunk = tokens.slice(offset, offset + MAX_BATCH_SIZE);
+    const [registrations]=await pool.execute<any[]>('SELECT push_token,user_id,device_id,last_seen_at FROM lff_push_devices WHERE push_token IN ('+chunk.map(()=>'?').join(',')+')',chunk);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
     try {
@@ -196,28 +202,23 @@ async function sendExpoPushTokens(pool: Pool, rawTokens: string[], payload: Push
           priority: "high",
           channelId: "employee_alerts",
           ...(payload.categoryId ? { categoryId: payload.categoryId } : {}),
+          ...(payload.expiration !== undefined ? { expiration:payload.expiration } : {}),
         }))),
         signal: controller.signal,
       });
       if (!response.ok) throw new Error(`Expo push returned HTTP ${response.status}`);
-      const json = await response.json() as { data?: Array<{ status?: string; details?: { error?: string } }> };
+      const json = await response.json() as { data?: { id?:string;status?: string; details?: { error?: string } }[] };
       const tickets = Array.isArray(json.data) ? json.data : [];
-      const invalid: string[] = [];
-      chunk.forEach((token, index) => {
+      chunk.forEach((_token, index) => {
         const ticket = tickets[index];
         if (ticket?.status === "ok") result.delivered += 1;
         else {
           result.failed += 1;
-          if (ticket?.details?.error === "DeviceNotRegistered") invalid.push(token);
         }
       });
-      if (invalid.length) {
-        await pool.execute(
-          `UPDATE lff_push_devices SET active=0, updated_at=NOW(3)
-           WHERE push_token IN (${invalid.map(() => "?").join(",")})`,
-          invalid,
-        );
-      }
+      // A receipt-store failure must not turn accepted tickets into a resend.
+      try { await recordPushTickets(pool,chunk,registrations as PushRegistration[],tickets); }
+      catch { console.warn('[push] receipt persistence failed; accepted notifications were not replayed'); }
     } catch (error) {
       result.failed += chunk.length;
       console.warn("[push] delivery failed", error instanceof Error ? error.message : error);

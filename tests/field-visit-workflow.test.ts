@@ -71,27 +71,23 @@ test('checkout lifecycle immediately notifies active visit navigation', async ()
   assert.equal(notifications, 1);
 });
 
-test('visit assignment identities resolve legacy app UUIDs to the authenticated Dolibarr user id', async () => {
-  const calls: unknown[][] = [];
-  const pool = {
-    execute: async (_sql: string, params: unknown[]) => {
-      calls.push(params);
-      return [[{ employee_id: '51' }], []];
-    },
-  } as any;
-
-  assert.equal(await resolveCanonicalEmployeeId(pool, 'legacy-app-user-id'), '51');
-  assert.deepEqual(calls[0], ['legacy-app-user-id', 'legacy-app-user-id', 'legacy-app-user-id']);
-
-  const oldInstallPool = {
-    execute: async () => { throw new Error('lff_users is missing'); },
-  } as any;
-  assert.equal(await resolveCanonicalEmployeeId(oldInstallPool, 'dolibarr_51'), '51');
+test('visit assignment identities use approved evidence and fail closed on database errors', async () => {
+  const pool = { query: async (sql: string) => {
+      if (sql.includes("lff_identity_resolutions")) return [[]];
+    if (sql.includes('nmy5_user')) return [[{ rowid: 51, email: 'worker@example.com' }]];
+    if (sql.includes('lff_users')) return [[{ id: 'legacy-app-user-id', email: 'worker@example.com' }]];
+    return [[{ id: 'request-id', email: 'worker@example.com' }]];
+  } } as any;
+  for (const id of ['legacy-app-user-id', 'access_request-id', 'dolibarr_51']) {
+    assert.equal(await resolveCanonicalEmployeeId(pool, id), '51');
+  }
+  await assert.rejects(resolveCanonicalEmployeeId({ query: async () => { throw Error('database offline'); } } as any, 'dolibarr_51'), /database offline/);
 });
 
 test('tracking heartbeat updates liveness independently from route geometry', async () => {
   const updates: { sql: string; params: unknown[] }[] = [];
   const pool = {
+    query: async () => [[], []],
     execute: async (sql: string, params: unknown[] = []) => {
       if (sql.includes('UPDATE lff_tracking_sessions') && sql.includes('last_heartbeat_at=NOW(3)')) {
         updates.push({ sql, params });
@@ -135,9 +131,9 @@ test('tracking heartbeat updates liveness independently from route geometry', as
     assert.equal(response.status, 200);
     assert.equal((await response.json() as any).ok, true);
     assert.equal(updates.length, 1);
-    assert.equal(updates[0]!.params[2], 'stationary');
-    assert.equal(updates[0]!.params[3], 3);
     assert.equal(updates[0]!.params[5], 'stationary');
+    assert.equal(updates[0]!.params[6], 3);
+    assert.equal(updates[0]!.params[8], 'stationary');
     assert.match(updates[0]!.sql, /gap_count=gap_count\+IF/);
   } finally {
     server.closeAllConnections();

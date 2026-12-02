@@ -25,6 +25,7 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
     getMySqlPool,
     companyProfileFromRow,
     upsertCompanyProfileInMySql,
+    updateCompanyProfileInMySql,
     normalizeCompanyProfilePayload,
     getCompanyIdFromName,
     randomUUID,
@@ -59,7 +60,7 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
       return;
     }
     const body = (req.body || {}) as Partial<CompanyProfile>;
-    if (body.attendanceShift && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
+    if (Object.prototype.hasOwnProperty.call(body, "attendanceShift") && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
       res.status(400).json({ message: "Invalid workspace shift settings." }); return;
     }
     const requestedName = normalizeWhitespace(typeof body.name === "string" ? body.name : "");
@@ -149,25 +150,12 @@ export function registerCompanyRoutes(app: Express, deps: CompanyRouteDeps) {
       return;
     }
     const body = (req.body || {}) as Partial<CompanyProfile>;
-    if (body.attendanceShift && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
+    if (Object.prototype.hasOwnProperty.call(body, "attendanceShift") && !workspaceShiftSchema.safeParse(body.attendanceShift).success) {
       res.status(400).json({ message: "Invalid workspace shift settings." }); return;
     }
     try {
-      const companies = await listCompaniesFromMySql();
-      const current = companies.find((company: any) => company.id === companyId);
-      if (!current) {
-        res.status(404).json({ message: "Company not found." });
-        return;
-      }
-      const updated = await upsertCompanyProfileInMySql(
-        normalizeCompanyProfilePayload({
-          ...current,
-          ...((req.body || {}) as Partial<CompanyProfile>),
-          id: current.id,
-          createdAt: current.createdAt,
-          updatedAt: new Date().toISOString(),
-        })
-      );
+      const updated = await updateCompanyProfileInMySql(companyId, req.body || {});
+      if (!updated) { res.status(404).json({ message: "Company not found." }); return; }
       await persistCompaniesLegacyStateFromMySql();
       res.json(updated);
     } catch (error) {

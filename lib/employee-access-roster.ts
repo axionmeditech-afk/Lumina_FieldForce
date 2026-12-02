@@ -11,13 +11,14 @@ function companyIds(user: DolibarrUser): string[] {
   ].map((id) => String(id || "").trim()).filter(Boolean)));
 }
 
-/** The API may return one row per employee/workspace; the admin card is one per person. */
+/** Coalesce workspace rows by account ID. Shared email alone cannot merge accounts. */
 export function coalesceEmployeeRoster(rows: DolibarrUser[]): DolibarrUser[] {
   const byIdentity = new Map<string, DolibarrUser>();
   for (const row of rows) {
     const id = rowId(row);
     const email = String(row.email || "").trim().toLowerCase();
-    const key = email ? `email:${email}` : `id:${id}`;
+    const canonical = id.replace(/^dolibarr_(\d+)$/i, '$1');
+    const key = id ? `id:${canonical}` : `email:${email}`;
     if (!email && !id) continue;
     const previous = byIdentity.get(key);
     if (!previous) {

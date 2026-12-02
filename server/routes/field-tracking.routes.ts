@@ -1,9 +1,16 @@
+import { readHistoryPage, HistoryPageError } from "../services/history-pagination";
+import { normalizeTimezoneOffset, localDateKey, localDateBounds, monthDateBounds, mapDailyActivity, asDateMillis, asIsoDate, mapKpiPoint, isValidKpiPoint, haversineMetres, summarizeTrackingDay, evaluateSignificantMovement } from "@/lib/field-tracking/history-metrics";
+import { recoverAccountIdentity, loadIdentityEvidence } from "../services/identity-recovery";
+import { projectLiveDirectory } from "../services/live-directory-identity";
+import { attendanceConnection, getAttendanceIdentity, withAttendanceLock } from '../services/attendance-lock';
+import { groupHistoryByDate, limitHistoryRows } from "../services/history-completeness";
 import type { Express, Request } from 'express';
 import type { Pool } from 'mysql2/promise';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import type { AppNotification, AttendanceRecord } from '@/lib/types';
 import { toMumbaiDateKey } from '@/lib/ist-time';
+import { simplifyDisplayRoute } from '@/lib/field-tracking/route-display';
 import {
   computeRoute,
   getConfiguredRouteSource,
@@ -24,6 +31,8 @@ import {
   isVisitEvidenceFresh,
   type VisitLocationEvidence,
 } from '@/lib/field-tracking/visit-policy';
+
+export { summarizeTrackingDay, evaluateSignificantMovement } from "@/lib/field-tracking/history-metrics";
 
 type Deps = {
   requireAuth: (req: any, res: any, next: any) => void;
@@ -90,9 +99,17 @@ const pointSchema = z.object({
   rejectionReason: z.string().max(64).nullable(),
 });
 
+export function trackingEmployeeIdMatches(expected: string, actual: string): boolean {
+  const normalize = (id: string) => id.trim().replace(/^dolibarr_(?=\d+$)/i, '');
+  return Boolean(expected.trim() && actual.trim()) && normalize(expected) === normalize(actual);
+}
+
 const batchSchema = z.object({
   sessionId: z.string().uuid(),
+  // Optional for older APKs; new clients bind offline evidence to its owner.
+  employeeId: z.string().trim().min(1).max(128).optional(),
   companyId: z.string().trim().min(1).max(64),
+  recoverHistoricalIdentity: z.boolean().optional(),
   sessionStartedAt: z.string().datetime(),
   points: z.array(pointSchema).min(1).max(100),
 }).superRefine((value, context) => {
@@ -246,12 +263,16 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
           return;
         }
         const pool = await deps.getMySqlPool();
+        const identity = await requireIdentity(pool, employeeId, res);
+        if (!identity) return;
+        const aliases = identity.aliases;
+        const owners = aliases.map(() => '?').join(',');
         const [rows] = await pool.execute<any[]>(
           `SELECT id, company_id, place_id, place_name, place_address, latitude, longitude,
                   scheduled_date, scheduled_time
            FROM lff_place_assignments
-           WHERE id=? AND employee_id=? AND status='pending' LIMIT 1`,
-          [parsed.data.assignmentId, employeeId],
+           WHERE id=? AND employee_id IN (${owners}) AND status='pending' LIMIT 1`,
+          [parsed.data.assignmentId, ...aliases],
         );
         const assignment = rows[0];
         if (!assignment) {
@@ -286,8 +307,8 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
           // protection and reporting.
           await pool.execute(
             `UPDATE lff_place_assignments SET execution_date=?, updated_at=NOW(3)
-             WHERE id=? AND employee_id=? AND status='pending'`,
-            [toMumbaiDateKey(new Date()), parsed.data.assignmentId, employeeId],
+             WHERE id=? AND employee_id IN (${owners}) AND status='pending'`,
+            [toMumbaiDateKey(new Date()), parsed.data.assignmentId, ...aliases],
           );
         }
         destination = {
@@ -337,12 +358,15 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
+    const identity = supervisor ? null : await requireIdentity(pool, employeeId, res);
+    if (!supervisor && !identity) return;
+    const aliases = identity?.aliases || [];
     const scopeSql = wantsAllCompanies
       ? ''
-      : `WHERE company_id=? ${supervisor ? '' : 'AND employee_id=?'}`;
+      : `WHERE company_id=? ${supervisor ? '' : `AND employee_id IN (${aliases.map(() => '?').join(',')})`}`;
     const scopeParams = wantsAllCompanies
       ? []
-      : supervisor ? [requestedScope] : [requestedScope, employeeId];
+      : supervisor ? [requestedScope] : [requestedScope, ...aliases];
     const [rows] = await pool.execute<any[]>(
       `SELECT id, company_id, employee_id, assigned_by, place_id, place_name, place_address,
               latitude, longitude, queue_order, scheduled_date, scheduled_time, execution_date, notes, status, created_at, arrived_at, started_at, completed_at,
@@ -382,12 +406,14 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
-    const employeeId = await resolveCanonicalEmployeeId(pool, parsed.data.employeeId);
+    const identity = await requireIdentity(pool, parsed.data.employeeId, res);
+    if (!identity) return;
+    const employeeId = identity.canonicalId;
     const [sequenceRows] = await pool.execute<any[]>(
       `SELECT COALESCE(MAX(queue_order), 0) AS last_order
        FROM lff_place_assignments
-       WHERE company_id=? AND employee_id=? AND scheduled_date=? AND status IN ('pending','in_progress')`,
-      [companyId, employeeId, parsed.data.scheduledDate],
+       WHERE company_id=? AND employee_id IN (${identity.aliases.map(() => '?').join(',')}) AND scheduled_date=? AND status IN ('pending','in_progress')`,
+      [companyId, ...identity.aliases, parsed.data.scheduledDate],
     );
     const queueOrder = Number(sequenceRows[0]?.last_order || 0) + 1;
     const id = randomUUID();
@@ -546,9 +572,13 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const active = await requireActiveAttendance(employeeId, res, deps);
     if (!active) return;
     const pool = await deps.getMySqlPool();
+    const identity = await requireIdentity(pool, employeeId, res);
+    if (!identity) return;
+    const aliases = identity.aliases;
+    const owners = aliases.map(() => '?').join(',');
     const [rows] = await pool.execute<any[]>(
-      `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id=? AND status='pending' LIMIT 1`,
-      [assignmentId, employeeId],
+      `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id IN (${owners}) AND status='pending' LIMIT 1`,
+      [assignmentId, ...aliases],
     );
     const assignment = rows[0];
     if (!assignment) {
@@ -575,12 +605,12 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
        SET arrived_at=COALESCE(arrived_at, NOW(3)),
            execution_date=CASE WHEN scheduled_date<? THEN ? ELSE execution_date END,
            arrival_latitude=?, arrival_longitude=?, arrival_accuracy=?, updated_at=NOW(3)
-       WHERE id=? AND employee_id=? AND status='pending'`,
-      [toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date()), evidence.sample.latitude, evidence.sample.longitude, evidence.sample.accuracy, assignmentId, employeeId],
+       WHERE id=? AND employee_id IN (${owners}) AND status='pending'`,
+      [toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date()), evidence.sample.latitude, evidence.sample.longitude, evidence.sample.accuracy, assignmentId, ...aliases],
     );
     const [updatedRows] = await pool.execute<any[]>(
-      `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id=? LIMIT 1`,
-      [assignmentId, employeeId],
+      `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id IN (${owners}) LIMIT 1`,
+      [assignmentId, ...aliases],
     );
     res.json({ assignment: mapAssignment(updatedRows[0]), arrival: { distanceMetres: evidence.distanceMetres, radiusMetres: VISIT_GEOFENCE_RADIUS_METRES } });
     if (firstVerifiedArrival) {
@@ -607,12 +637,16 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const active = await requireActiveAttendance(employeeId, res, deps);
     if (!active) return;
     const pool = await deps.getMySqlPool();
+    const identity = await requireIdentity(pool, employeeId, res);
+    if (!identity) return;
+    const aliases = identity.aliases;
+    const owners = aliases.map(() => '?').join(',');
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute<any[]>(
-        `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id=? LIMIT 1 FOR UPDATE`,
-        [assignmentId, employeeId],
+        `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id IN (${owners}) LIMIT 1 FOR UPDATE`,
+        [assignmentId, ...aliases],
       );
       const assignment = rows[0];
       if (!assignment || String(assignment.status) !== 'pending') {
@@ -638,8 +672,8 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       }
       const [activeVisitRows] = await connection.execute<any[]>(
         `SELECT id FROM lff_place_assignments
-         WHERE employee_id=? AND status='in_progress' AND id<>? LIMIT 1 FOR UPDATE`,
-        [employeeId, assignmentId],
+         WHERE employee_id IN (${owners}) AND status='in_progress' AND id<>? LIMIT 1 FOR UPDATE`,
+        [...aliases, assignmentId],
       );
       if (activeVisitRows.length) {
         await connection.rollback();
@@ -663,8 +697,8 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
          SET status='in_progress', arrived_at=COALESCE(arrived_at, NOW(3)), started_at=NOW(3),
              execution_date=CASE WHEN scheduled_date<? THEN ? ELSE execution_date END, arrival_latitude=?, arrival_longitude=?,
              arrival_accuracy=?, updated_at=NOW(3)
-         WHERE id=? AND employee_id=? AND status='pending'`,
-        [toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date()), location.latitude, location.longitude, location.accuracy ?? null, assignmentId, employeeId],
+         WHERE id=? AND employee_id IN (${owners}) AND status='pending'`,
+        [toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date()), location.latitude, location.longitude, location.accuracy ?? null, assignmentId, ...aliases],
       );
       const [updatedRows] = await connection.execute<any[]>(
         `SELECT id, company_id, employee_id, assigned_by, place_id, place_name, place_address,
@@ -709,12 +743,16 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const active = await requireActiveAttendance(employeeId, res, deps);
     if (!active) return;
     const pool = await deps.getMySqlPool();
+    const identity = await requireIdentity(pool, employeeId, res);
+    if (!identity) return;
+    const aliases = identity.aliases;
+    const owners = aliases.map(() => '?').join(',');
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
       const [assignmentRows] = await connection.execute<any[]>(
-        `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id=? LIMIT 1 FOR UPDATE`,
-        [assignmentId, employeeId],
+        `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id IN (${owners}) LIMIT 1 FOR UPDATE`,
+        [assignmentId, ...aliases],
       );
       const assignment = assignmentRows[0];
       if (!assignment || String(assignment.status) !== 'in_progress') {
@@ -738,8 +776,8 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         `UPDATE lff_place_assignments
          SET status='completed', completed_at=NOW(3), completion_latitude=?, completion_longitude=?,
              completion_accuracy=?, updated_at=NOW(3)
-         WHERE id=? AND employee_id=? AND status='in_progress'`,
-        [location.latitude, location.longitude, location.accuracy, assignmentId, employeeId],
+         WHERE id=? AND employee_id IN (${owners}) AND status='in_progress'`,
+        [location.latitude, location.longitude, location.accuracy, assignmentId, ...aliases],
       );
       if (!result.affectedRows) {
         await connection.rollback();
@@ -748,10 +786,10 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       }
       const [nextRows] = await connection.execute<any[]>(
         `SELECT * FROM lff_place_assignments
-         WHERE employee_id=? AND company_id=? AND scheduled_date<=? AND status='pending'
+         WHERE employee_id IN (${owners}) AND company_id=? AND scheduled_date<=? AND status='pending'
          ORDER BY CASE WHEN scheduled_date=? THEN 0 ELSE 1 END,
                   scheduled_date ASC, scheduled_time ASC, queue_order ASC, created_at ASC LIMIT 1`,
-        [employeeId, active.companyId || await deps.resolveRequestCompanyId(req), toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date())],
+        [...aliases, active.companyId || await deps.resolveRequestCompanyId(req), toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date())],
       );
       await connection.commit();
       res.json({ ok: true, nextAssignment: nextRows[0] ? mapAssignment(nextRows[0]) : null });
@@ -773,19 +811,55 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     }
   });
 
+  app.get('/api/field-tracking/outbox/identity', deps.requireAuth, requireStore, async (req, res) => {
+    if (!req.auth?.sub) { res.status(401).json({ message: 'Sign in again.' }); return; }
+    try {
+      const identity = await recoverAccountIdentity(await deps.getMySqlPool(), req.auth.sub);
+      res.set('Cache-Control', 'no-store').json({ aliases: identity.aliases });
+    } catch { res.status(503).json({ message: 'Historical queue ownership could not be verified. Queued points are retained.' }); }
+  });
+  app.get('/api/field-tracking/restoration', deps.requireAuth, requireStore, async (req, res) => {
+    if (!req.auth?.sub) { res.status(401).json({ message: 'Sign in again.' }); return; }
+    try {
+      const context = await withAttendanceLock(req.auth.sub, async () => {
+        const identity = await getAttendanceIdentity(req.auth!.sub);
+        const connection = attendanceConnection.getStore() || await deps.getMySqlPool();
+        const enabled = await isTrackingEnabled(connection as Pool, identity.canonicalId);
+        const active = await deps.findActiveAttendance(identity.canonicalId);
+        return { aliases: identity.aliases, enabled, active: active ? {
+          id: active.id, userId: active.userId, companyId: active.companyId, timestamp: active.timestamp,
+        } : null };
+      });
+      res.set('Cache-Control', 'no-store').json(context);
+    } catch { res.status(503).json({ message: 'Tracking could not be reconciled. Reopen the app and retry tracking.' }); }
+  });
   app.post('/api/field-tracking/locations/batch', deps.requireAuth, requireStore, async (req, res) => {
     const parsed = batchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ message: 'Invalid location batch.', issues: parsed.error.issues });
       return;
     }
-    const companyId = await resolveAuthorizedCompanyId(req, parsed.data.companyId, deps);
+    let companyId = await resolveAuthorizedCompanyId(req, parsed.data.companyId, deps);
     const employeeId = req.auth?.sub || '';
-    if (!companyId || !employeeId) {
-      res.status(403).json({ message: 'Workspace access is required for field tracking.' });
-      return;
+    const queueOwner = parsed.data.employeeId || employeeId;
+    const recovery = parsed.data.recoverHistoricalIdentity === true;
+    if (!employeeId || (!recovery && !trackingEmployeeIdMatches(queueOwner, employeeId))) {
+      res.status(409).json({ message: 'Queued tracking belongs to another account. Sign in with the original account to upload it.' }); return;
     }
     const pool = await deps.getMySqlPool();
+    let ownerAliases = [employeeId];
+    if (recovery) {
+      try { ownerAliases = (await recoverAccountIdentity(pool, employeeId)).aliases; }
+      catch { res.status(503).json({ message: 'Queue identity verification failed. Points remain on the device.' }); return; }
+      if (!ownerAliases.includes(queueOwner)) { res.status(409).json({ message: 'Queued tracking belongs to another account.' }); return; }
+      if (!companyId) {
+        // Former workspace recovery needs an already established server session.
+        // Entirely unsynced historical workspaces stay queued for admin review.
+        const [existing] = await pool.execute<any[]>('SELECT employee_id, company_id FROM lff_tracking_sessions WHERE id=? LIMIT 1', [parsed.data.sessionId]);
+        if (existing[0] && ownerAliases.includes(String(existing[0].employee_id)) && String(existing[0].company_id) === parsed.data.companyId) companyId = parsed.data.companyId;
+      }
+    }
+    if (!companyId) { res.status(403).json({ message: 'Workspace access or an established historical session is required. Points remain queued.' }); return; }
     if (!(await isTrackingEnabled(pool, employeeId))) {
       res.status(403).json({ code: 'TRACKING_DISABLED', message: 'Tracking disabled by administrator.' });
       return;
@@ -795,16 +869,10 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       await connection.beginTransaction();
       await connection.execute(
         `INSERT INTO lff_tracking_sessions
-          (id, company_id, employee_id, started_at, status, last_heartbeat_at,
-           runtime_state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', NOW(3), 'tracking', NOW(3), NOW(3))
-         ON DUPLICATE KEY UPDATE
-           last_gap_started_at=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, DATE_ADD(last_heartbeat_at, INTERVAL 45 SECOND), last_gap_started_at),
-           last_gap_seconds=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3)), last_gap_seconds),
-           gap_count=gap_count+IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120,1,0),
-           last_heartbeat_at=NOW(3), runtime_state='tracking',
-           last_error=NULL, updated_at=NOW(3)`,
-        [parsed.data.sessionId, companyId, employeeId, toSqlDate(parsed.data.sessionStartedAt)],
+          (id, company_id, employee_id, started_at, status, last_heartbeat_at, runtime_state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', NULL, 'starting', NOW(3), NOW(3))
+         ON DUPLICATE KEY UPDATE id=id`,
+        [parsed.data.sessionId, companyId, queueOwner, toSqlDate(parsed.data.sessionStartedAt)],
       );
       const [ownerRows] = await connection.execute<any[]>(
         `SELECT employee_id, company_id, movement_metres_since_alert, last_movement_alert_at
@@ -812,7 +880,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         [parsed.data.sessionId],
       );
       const owner = ownerRows[0];
-      if (!owner || String(owner.employee_id) !== employeeId || String(owner.company_id) !== companyId) {
+      if (!owner || !(recovery ? ownerAliases.includes(String(owner.employee_id)) : trackingEmployeeIdMatches(String(owner.employee_id), employeeId)) || String(owner.company_id) !== companyId) {
         await connection.rollback();
         res.status(409).json({ message: 'Tracking session ownership does not match this account.' });
         return;
@@ -841,7 +909,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
              rejection_reason, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
           [
-            point.pointId, point.sessionId, companyId, employeeId, point.sequence,
+            point.pointId, point.sessionId, companyId, String(owner.employee_id), point.sequence,
             point.latitude, point.longitude, point.accuracy, point.speed, point.heading,
             point.battery, point.mocked ? 1 : 0, toSqlDate(point.capturedAt),
             point.routeEligible ? 1 : 0, point.rejectionReason,
@@ -871,21 +939,17 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         points: insertedRoutePoints,
       });
       const latestPoint = parsed.data.points.at(-1)!;
+      // An upload proves delivery, not native execution. Preserve heartbeat/runtime
+      // and never move last_location_at backwards while draining historical points.
+      const recentMovement = Date.now() - Date.parse(latestPoint.capturedAt) <= 120_000;
+      movement.shouldAlert = movement.shouldAlert && recentMovement;
       await connection.execute(
         `UPDATE lff_tracking_sessions
-         SET last_gap_started_at=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, DATE_ADD(last_heartbeat_at, INTERVAL 45 SECOND), last_gap_started_at),
-             last_gap_seconds=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3)), last_gap_seconds),
-             gap_count=gap_count+IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120,1,0),
-             last_heartbeat_at=NOW(3), last_location_at=?, last_accuracy=?,
-             runtime_state=IF(?='stationary_noise', 'stationary', 'tracking'),
-             movement_metres_since_alert=?,
-             last_movement_alert_at=IF(?, NOW(3), last_movement_alert_at),
-             last_error=NULL, updated_at=NOW(3)
+         SET last_accuracy=IF(last_location_at IS NULL OR last_location_at<=?, ?, last_accuracy),
+             last_location_at=IF(last_location_at IS NULL OR last_location_at<?, ?, last_location_at),
+             movement_metres_since_alert=?, last_movement_alert_at=IF(?, NOW(3), last_movement_alert_at)
          WHERE id=?`,
-        [
-          toSqlDate(latestPoint.capturedAt), latestPoint.accuracy, latestPoint.rejectionReason,
-          movement.accumulatedMetres, movement.shouldAlert ? 1 : 0, parsed.data.sessionId,
-        ],
+        [toSqlDate(latestPoint.capturedAt), latestPoint.accuracy, toSqlDate(latestPoint.capturedAt), toSqlDate(latestPoint.capturedAt), movement.accumulatedMetres, movement.shouldAlert ? 1 : 0, parsed.data.sessionId],
       );
       await connection.commit();
       res.status(201).json({ accepted, rejected, committedAt });
@@ -933,25 +997,30 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       res.set('Cache-Control', 'no-store').json({ ok: true, trackingEnabled: false, receivedAt: new Date().toISOString() });
       return;
     }
+    const identity = await requireIdentity(pool, employeeId, res);
+    if (!identity) return;
     const [result] = await pool.execute<any>(
       `UPDATE lff_tracking_sessions
        SET last_gap_started_at=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, DATE_ADD(last_heartbeat_at, INTERVAL 45 SECOND), last_gap_started_at),
            last_gap_seconds=IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120, TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3)), last_gap_seconds),
            gap_count=gap_count+IF(last_heartbeat_at IS NOT NULL AND TIMESTAMPDIFF(SECOND,last_heartbeat_at,NOW(3))>120,1,0),
            last_heartbeat_at=NOW(3),
-           last_location_at=COALESCE(?, last_location_at),
-           last_accuracy=COALESCE(?, last_accuracy),
+           last_accuracy=IF(? IS NOT NULL AND (last_location_at IS NULL OR ?>=last_location_at), COALESCE(?, last_accuracy), last_accuracy),
+           last_location_at=GREATEST(COALESCE(last_location_at, ?), COALESCE(?, last_location_at)),
            runtime_state=?, pending_points=?, last_error=?, sampling_profile=?, updated_at=NOW(3)
-       WHERE id=? AND employee_id=? AND company_id=? AND status='active'`,
+       WHERE id=? AND employee_id IN (${identity.aliases.map(() => '?').join(',')}) AND company_id=? AND status='active'`,
       [
         parsed.data.lastCapturedAt ? toSqlDate(parsed.data.lastCapturedAt) : null,
+        parsed.data.lastCapturedAt ? toSqlDate(parsed.data.lastCapturedAt) : null,
         parsed.data.accuracy,
+        parsed.data.lastCapturedAt ? toSqlDate(parsed.data.lastCapturedAt) : null,
+        parsed.data.lastCapturedAt ? toSqlDate(parsed.data.lastCapturedAt) : null,
         parsed.data.runtimeState,
         parsed.data.pendingPoints,
         parsed.data.lastError || null,
         parsed.data.samplingProfile,
         parsed.data.sessionId,
-        employeeId,
+        ...identity.aliases,
         companyId,
       ],
     );
@@ -964,17 +1033,22 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
 
   app.post('/api/field-tracking/sessions/:sessionId/complete', deps.requireAuth, requireStore, async (req, res) => {
     const sessionId = String(req.params.sessionId || '');
-    const parsed = z.object({ endedAt: z.string().datetime() }).safeParse(req.body);
+    const parsed = z.object({ endedAt: z.string().datetime(), recoverHistoricalIdentity: z.boolean().optional() }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ message: 'Invalid field shift end time.' });
       return;
     }
     const pool = await deps.getMySqlPool();
+    let aliases = [req.auth?.sub || ''];
+    if (parsed.data.recoverHistoricalIdentity) {
+      try { aliases = (await recoverAccountIdentity(pool, req.auth?.sub || '')).aliases; }
+      catch { res.status(503).json({ message: 'Session owner could not be verified. Completion remains queued.' }); return; }
+    }
     const [result] = await pool.execute<any>(
       `UPDATE lff_tracking_sessions
-       SET ended_at=?, status='completed', updated_at=NOW(3)
-       WHERE id=? AND employee_id=?`,
-      [toSqlDate(parsed.data.endedAt), sessionId, req.auth?.sub || ''],
+       SET ended_at=COALESCE(ended_at, ?), status='completed', updated_at=NOW(3)
+       WHERE id=? AND employee_id IN (${aliases.map(() => '?').join(',')})`,
+      [toSqlDate(parsed.data.endedAt), sessionId, ...aliases],
     );
     if (!result.affectedRows) {
       res.status(404).json({ message: 'Field tracking session was not found.' });
@@ -1030,22 +1104,21 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       : [selectedCompanyId, todayStartSql, tomorrowStartSql];
 
     const [attendanceRows] = await pool.execute<any[]>(attendanceSql, attendanceParams);
-    const identityKey = (companyId: unknown, employeeId: unknown) =>
-      `${String(companyId || '').trim()}:${String(employeeId || '').trim().toLowerCase().replace(/^dolibarr_/, '')}`;
-    const latestAttendance = new Map<string, any>();
-    for (const row of attendanceRows) {
-      const key = identityKey(row.company_id, row.employee_id);
-      if (key && !key.endsWith(':')) latestAttendance.set(key, row);
+    let resolveIdentity: Awaited<ReturnType<typeof loadIdentityEvidence>>;
+    let checkedInRows: any[];
+    try {
+      resolveIdentity = await loadIdentityEvidence(pool);
+      ({ checkedInRows } = projectLiveDirectory(attendanceRows, [], resolveIdentity));
+    } catch {
+      res.status(503).json({ code: 'IDENTITY_REVIEW_REQUIRED', message: 'Live account identities could not be verified. Review Account & Access or retry.' }); return;
     }
-    const checkedInRows = Array.from(latestAttendance.values())
-      .filter((row) => String(row.attendance_type || '').toLowerCase() === 'checkin');
     if (!checkedInRows.length) {
       res.set('Cache-Control', 'no-store').json({ employees: [] });
       return;
     }
 
     const sessionSql = wantsAllCompanies
-      ? `SELECT s.id AS session_id, s.company_id, s.employee_id,
+      ? `SELECT s.id AS session_id, s.company_id, s.employee_id, s.started_at, s.updated_at,
                 s.last_heartbeat_at, s.last_location_at, s.runtime_state, s.pending_points, s.last_error,
                 s.sampling_profile, s.last_gap_seconds, s.gap_count,
                 p.latitude, p.longitude, p.accuracy, p.speed, p.heading,
@@ -1060,11 +1133,11 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
            SELECT s2.id FROM lff_tracking_sessions s2
            WHERE s2.company_id=s.company_id
              AND s2.status='active'
-             AND REPLACE(LOWER(TRIM(s2.employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(s.employee_id)), 'dolibarr_', '')
-           ORDER BY s2.updated_at DESC, s2.started_at DESC LIMIT 1
+             AND s2.employee_id=s.employee_id
+           ORDER BY s2.started_at DESC, s2.updated_at DESC, s2.id DESC LIMIT 1
          )
          ORDER BY p.captured_at DESC LIMIT 1000`
-      : `SELECT s.id AS session_id, s.company_id, s.employee_id,
+      : `SELECT s.id AS session_id, s.company_id, s.employee_id, s.started_at, s.updated_at,
                 s.last_heartbeat_at, s.last_location_at, s.runtime_state, s.pending_points, s.last_error,
                 s.sampling_profile, s.last_gap_seconds, s.gap_count,
                 p.latitude, p.longitude, p.accuracy, p.speed, p.heading,
@@ -1079,8 +1152,8 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
            SELECT s2.id FROM lff_tracking_sessions s2
            WHERE s2.company_id=s.company_id
              AND s2.status='active'
-             AND REPLACE(LOWER(TRIM(s2.employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(s.employee_id)), 'dolibarr_', '')
-           ORDER BY s2.updated_at DESC, s2.started_at DESC LIMIT 1
+             AND s2.employee_id=s.employee_id
+           ORDER BY s2.started_at DESC, s2.updated_at DESC, s2.id DESC LIMIT 1
          )
          ORDER BY p.captured_at DESC LIMIT 1000`;
     const sessionParams = wantsAllCompanies
@@ -1088,11 +1161,12 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       : [selectedCompanyId, todayStartSql, tomorrowStartSql];
 
     const [sessionRows] = await pool.execute<any[]>(sessionSql, sessionParams);
-    const sessionsByIdentity = new Map<string, any>();
-    for (const row of sessionRows) sessionsByIdentity.set(identityKey(row.company_id, row.employee_id), row);
+    let directory: ReturnType<typeof projectLiveDirectory>;
+    try { directory = projectLiveDirectory(attendanceRows, sessionRows, resolveIdentity); }
+    catch { res.status(503).json({ code: 'IDENTITY_REVIEW_REQUIRED', message: 'Live session ownership needs administrator review.' }); return; }
     const employees: any[] = [];
     for (const attendance of checkedInRows) {
-      const session = sessionsByIdentity.get(identityKey(attendance.company_id, attendance.employee_id));
+      const session = directory.sessionFor(attendance);
       employees.push({
         session_id: session?.session_id || `attendance:${attendance.attendance_id}`,
         company_id: attendance.company_id,
@@ -1161,37 +1235,63 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
-    const [rows] = await pool.execute<any[]>(
+    let identity;
+    try { identity = await recoverAccountIdentity(pool, employeeId); }
+    catch (error) { res.status(503).json({ message: error instanceof Error ? error.message : "Unable to verify historical account identity." }); return; }
+    const { aliases } = identity;
+    const identitySlots = aliases.map(() => "?").join(",");
+    if (req.query.summary === 'availability') {
+      // Date availability uses bounded aggregate results rather than monthly raw geometry.
+      const dateExpression = (column: string) => "DATE_FORMAT(DATE_ADD(" + column + ", INTERVAL " + offsetMinutes + " MINUTE), '%Y-%m-%d')";
+      const [pointDays] = await pool.execute<any[]>(
+        'SELECT ' + dateExpression('captured_at') + ' AS date, COUNT(*) AS pointCount FROM lff_tracking_points WHERE company_id=? AND employee_id IN (' + identitySlots + ') AND captured_at>=? AND captured_at<? GROUP BY date',
+        [companyId, ...aliases, bounds.start, bounds.end]);
+      const [attendanceDays] = await pool.execute<any[]>(
+        'SELECT DISTINCT ' + dateExpression('`timestamp`') + ' AS date FROM lff_attendance WHERE company_id=? AND user_id IN (' + identitySlots + ') AND `timestamp`>=? AND `timestamp`<? AND type IN (\'checkin\',\'checkout\')',
+        [companyId, ...aliases, bounds.start, bounds.end]);
+      const [visitDays] = await pool.execute<any[]>(
+        'SELECT DISTINCT COALESCE(execution_date, scheduled_date) AS date FROM lff_place_assignments WHERE company_id=? AND employee_id IN (' + identitySlots + ') AND COALESCE(execution_date, scheduled_date)>=? AND COALESCE(execution_date, scheduled_date)<? AND status<>\'cancelled\'',
+        [companyId, ...aliases, bounds.firstDate, bounds.nextDate]);
+      const available = new Map<string, number>();
+      for (const row of [...attendanceDays, ...visitDays]) available.set(toSqlDateKey(row.date), 0);
+      for (const row of pointDays) available.set(String(row.date), Number(row.pointCount));
+      res.json({ employeeId, month, timezoneOffsetMinutes: offsetMinutes, days: [],
+        availability: [...available].filter(([date]) => Boolean(date)).sort(([a], [b]) => a.localeCompare(b)).map(([date, pointCount]) => ({ date, pointCount })),
+        coverage: { complete: true, pointLimit: 0, returnedRawPoints: 0, reason: null } }); return;
+    }
+    const [fetchedRows] = await pool.execute<any[]>(
       `SELECT session_id, sequence_no, latitude, longitude, accuracy, speed, captured_at, route_eligible, rejection_reason
        FROM lff_tracking_points
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND employee_id IN (${identitySlots})
          AND captured_at>=? AND captured_at<?
        ORDER BY captured_at ASC, session_id ASC, sequence_no ASC
-       LIMIT 120000`,
-      [companyId, employeeId, bounds.start, bounds.end],
+       LIMIT 120001`,
+      [companyId, ...aliases, bounds.start, bounds.end],
     );
+    const { rows, coverage } = limitHistoryRows(fetchedRows, 120000);
     const [attendanceRows] = await pool.execute<any[]>(
       `SELECT type, \`timestamp\` AS captured_at
        FROM lff_attendance
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(user_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND user_id IN (${identitySlots})
          AND \`timestamp\`>=? AND \`timestamp\`<?
          AND type IN ('checkin','checkout')
        ORDER BY \`timestamp\` ASC, id ASC`,
-      [companyId, employeeId, bounds.start, bounds.end],
+      [companyId, ...aliases, bounds.start, bounds.end],
     );
     const points = rows.map(mapKpiPoint).filter(isValidKpiPoint);
-    const routeDates = points.map((point) => localDateKey(point.capturedAt, offsetMinutes));
+    const pointsByDate = groupHistoryByDate(points, (point) => localDateKey(point.capturedAt, offsetMinutes));
+    const routeDates = [...pointsByDate.keys()];
     const attendanceDates = attendanceRows.map((row) => localDateKey(asDateMillis(row.captured_at), offsetMinutes));
     const [visitRows] = await pool.execute<any[]>(
       `SELECT status, scheduled_date, execution_date FROM lff_place_assignments
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND employee_id IN (${identitySlots})
          AND status<>'cancelled'
          AND COALESCE(execution_date, scheduled_date)>=?
          AND COALESCE(execution_date, scheduled_date)<DATE_ADD(?, INTERVAL 1 MONTH)`,
-      [companyId, employeeId, `${month}-01`, `${month}-01`],
+      [companyId, ...aliases, `${month}-01`, `${month}-01`],
     );
     const visitCounts = new Map<string, { total: number; completed: number }>();
     for (const visit of visitRows) {
@@ -1204,7 +1304,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     }
     const dates = [...new Set([...routeDates, ...attendanceDates, ...visitCounts.keys()])];
     const days = dates.map((date) => {
-      const summary = summarizeTrackingDay(points, date, offsetMinutes);
+      const summary = summarizeTrackingDay(pointsByDate.get(date) || [], date, offsetMinutes);
       const visits = visitCounts.get(date) ?? { total: 0, completed: 0 };
       return {
         date,
@@ -1220,7 +1320,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         lastCapturedAt: summary.lastCapturedAt,
       };
     }).sort((left, right) => left.date.localeCompare(right.date));
-    res.json({ employeeId, month, timezoneOffsetMinutes: offsetMinutes, days });
+    res.json({ employeeId, month, timezoneOffsetMinutes: offsetMinutes, days, coverage });
   });
 
   app.get('/api/field-tracking/employees/:employeeId/daily', deps.requireAuth, requireStore, async (req, res) => {
@@ -1247,25 +1347,58 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
-    const [rows] = await pool.execute<any[]>(
+    let identity;
+    try { identity = await recoverAccountIdentity(pool, employeeId); }
+    catch (error) { res.status(503).json({ message: error instanceof Error ? error.message : "Unable to verify historical account identity." }); return; }
+    const { aliases } = identity;
+    const identitySlots = aliases.map(() => "?").join(",");
+    const incremental = req.query.incremental === '1';
+    const explicitPage = req.query.pageSize != null || req.query.cursor != null;
+    const delta = req.query.delta === '1';
+    const paged = explicitPage || incremental || delta;
+    const requestedSize = Number(req.query.pageSize ?? (incremental && !delta ? 30000 : 2000));
+    if (paged && (!Number.isInteger(requestedSize) || requestedSize < 1 || requestedSize > (explicitPage || delta ? 5000 : 30000))) {
+      res.status(400).json({ message: 'Page size must be between 1 and 5000.' }); return;
+    }
+    let rows: any[], coverage: { complete: boolean; pointLimit: number; returnedRawPoints: number; reason: 'point_limit' | null };
+    let pagination: Awaited<ReturnType<typeof readHistoryPage>>['pagination'] | undefined;
+    let routeUnchanged = false;
+    if (paged) {
+      try {
+        const page = await readHistoryPage(pool, { companyId, aliases, ...bounds, pageSize: requestedSize,
+          cursor: req.query.cursor == null ? undefined : String(req.query.cursor),
+          revision: req.query.revision == null ? undefined : String(req.query.revision), delta });
+        rows = page.rows; pagination = page.pagination;
+        routeUnchanged = page.unchanged && !explicitPage && !delta;
+        coverage = { complete: pagination.total === rows.length, pointLimit: requestedSize, returnedRawPoints: rows.length, reason: pagination.total > rows.length ? 'point_limit' : null };
+      } catch (error) {
+        res.status(error instanceof HistoryPageError ? error.status : 503).json({ code: error instanceof HistoryPageError ? error.code : 'HISTORY_UNAVAILABLE', message: error instanceof HistoryPageError ? error.message : 'Route page could not be loaded. Retry.' }); return;
+      }
+    } else {
+    const [fetchedRows] = await pool.execute<any[]>(
       `SELECT session_id, sequence_no, latitude, longitude, accuracy, speed, captured_at, route_eligible, rejection_reason
        FROM lff_tracking_points
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND employee_id IN (${identitySlots})
          AND captured_at>=? AND captured_at<?
        ORDER BY captured_at ASC, session_id ASC, sequence_no ASC
-       LIMIT 30000`,
-      [companyId, employeeId, bounds.start, bounds.end],
+       LIMIT 30001`,
+      [companyId, ...aliases, bounds.start, bounds.end],
     );
+    ({ rows, coverage } = limitHistoryRows(fetchedRows, 30000));
+    }
+    if (pagination && req.query.cursor) {
+      res.json({ date, coverage, pagination, rawPoints: rows.map(mapKpiPoint).filter(isValidKpiPoint) }); return;
+    }
     const [attendanceRows] = await pool.execute<any[]>(
       `SELECT type, \`timestamp\` AS captured_at
        FROM lff_attendance
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(user_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND user_id IN (${identitySlots})
          AND \`timestamp\`>=? AND \`timestamp\`<?
          AND type IN ('checkin','checkout')
        ORDER BY \`timestamp\` ASC, id ASC`,
-      [companyId, employeeId, bounds.start, bounds.end],
+      [companyId, ...aliases, bounds.start, bounds.end],
     );
     const points = rows.map(mapKpiPoint).filter(isValidKpiPoint);
     const summary = summarizeTrackingDay(points, date, offsetMinutes);
@@ -1274,10 +1407,10 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
               place_name, place_address, latitude, longitude
        FROM lff_place_assignments
        WHERE company_id=?
-         AND REPLACE(LOWER(TRIM(employee_id)), 'dolibarr_', '')=REPLACE(LOWER(TRIM(?)), 'dolibarr_', '')
+         AND employee_id IN (${identitySlots})
          AND COALESCE(execution_date, scheduled_date)=? AND status<>'cancelled'
        ORDER BY scheduled_time ASC, queue_order ASC, created_at ASC`,
-      [companyId, employeeId, date],
+      [companyId, ...aliases, date],
     );
     const today = localDateKey(Date.now(), offsetMinutes);
     const dayVisits = visitRows;
@@ -1290,11 +1423,15 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const distanceToNext = latest && Number.isFinite(nextLatitude) && Number.isFinite(nextLongitude)
       ? haversineMetres(latest, { latitude: nextLatitude, longitude: nextLongitude })
       : null;
-    const routePoints = thinTrackingPoints(points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80)));
+    const routePoints = routeUnchanged ? [] : simplifyDisplayRoute(points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80)));
     res.json({
       date,
+      coverage,
+      ...(pagination && (explicitPage || delta) ? { pagination, rawPoints: points, nextVisitCoordinate: nextVisit && Number.isFinite(nextLatitude) && Number.isFinite(nextLongitude) ? { latitude: nextLatitude, longitude: nextLongitude } : null } : {}),
+      ...(pagination ? { revision: pagination.revision } : {}),
+      ...(routeUnchanged ? { routeUnchanged: true } : {}),
       attendance: attendanceRows.map((row) => ({ type: String(row.type), capturedAt: asIsoDate(row.captured_at) })),
-      points: routePoints.map((point) => ({
+      points: (routeUnchanged ? [] : routePoints).map((point) => ({
         pointId: `${point.sessionId}:${point.sequence}`,
         sessionId: point.sessionId,
         sequence: point.sequence,
@@ -1311,6 +1448,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         rejectionReason: null,
       })),
       kpis: {
+        sessionCount: summary.sessionCount,
         sessionId: `${employeeId}:${date}`,
         employeeId,
         sessionStartedAt: points[0] ? new Date(points[0].capturedAt).toISOString() : bounds.start.toISOString(),
@@ -1347,7 +1485,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       [sessionId],
     );
     const session = sessions[0];
-    const ownsSession = String(session?.employee_id || '') === (req.auth?.sub || '');
+    const identity = await requireIdentity(pool, req.auth?.sub || '', res);
+    if (!identity) return;
+    const ownsSession = identity.aliases.includes(String(session?.employee_id || ''));
     const supervisor = ['admin', 'hr', 'manager'].includes(req.auth?.role || '')
       && getAuthorizedCompanyIds(req, deps).has(String(session?.company_id || ''));
     if (!session || (!ownsSession && !supervisor)) {
@@ -1394,7 +1534,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       [sessionId],
     );
     const session = sessions[0];
-    const ownsSession = String(session?.employee_id || '') === (req.auth?.sub || '');
+    const identity = await requireIdentity(pool, req.auth?.sub || '', res);
+    if (!identity) return;
+    const ownsSession = identity.aliases.includes(String(session?.employee_id || ''));
     const supervisor = ['admin', 'hr', 'manager'].includes(req.auth?.role || '')
       && getAuthorizedCompanyIds(req, deps).has(String(session?.company_id || ''));
     if (!session || (!ownsSession && !supervisor)) {
@@ -1417,19 +1559,21 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
       ? requestedDate
       : localDateKey(latestPoint?.capturedAt ?? Date.now(), offsetMinutes);
+    const owner = ownsSession ? identity : await requireIdentity(pool, String(session.employee_id), res);
+    if (!owner) return;
     const [visitRows] = await pool.execute<any[]>(
       `SELECT COUNT(*) AS total_count, SUM(status='completed') AS completed_count
        FROM lff_place_assignments
-       WHERE company_id=? AND employee_id=? AND COALESCE(execution_date, scheduled_date)=? AND status<>'cancelled'`,
-      [session.company_id, session.employee_id, selectedDate],
+       WHERE company_id=? AND employee_id IN (${owner.aliases.map(() => '?').join(',')}) AND COALESCE(execution_date, scheduled_date)=? AND status<>'cancelled'`,
+      [session.company_id, ...owner.aliases, selectedDate],
     );
     const [nextVisitRows] = await pool.execute<any[]>(
       `SELECT place_name, place_address, latitude, longitude, status
        FROM lff_place_assignments
-       WHERE company_id=? AND employee_id=? AND COALESCE(execution_date, scheduled_date)=? AND status IN ('pending','in_progress')
+       WHERE company_id=? AND employee_id IN (${owner.aliases.map(() => '?').join(',')}) AND COALESCE(execution_date, scheduled_date)=? AND status IN ('pending','in_progress')
        ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, scheduled_time ASC, queue_order ASC, created_at ASC
        LIMIT 1`,
-      [session.company_id, session.employee_id, selectedDate],
+      [session.company_id, ...owner.aliases, selectedDate],
     );
     const points = allPoints.filter((point) => localDateKey(point.capturedAt, offsetMinutes) === selectedDate);
     const accepted = points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80));
@@ -1526,25 +1670,14 @@ function getAuthorizedCompanyIds(req: Request, deps: Deps): Set<string> {
 }
 
 export async function resolveCanonicalEmployeeId(pool: Pool, value: string): Promise<string> {
-  const original = String(value || '').trim();
-  const normalized = original.replace(/^dolibarr_/i, '');
-  if (!normalized) return original;
-  try {
-    const [rows] = await pool.execute<any[]>(
-      `SELECT CAST(u.rowid AS CHAR) AS employee_id
-       FROM nmy5_user u
-       LEFT JOIN lff_users app_user ON LOWER(TRIM(app_user.email))=LOWER(TRIM(u.email))
-       WHERE CAST(u.rowid AS CHAR)=? OR app_user.id=?
-       ORDER BY (CAST(u.rowid AS CHAR)=?) DESC
-       LIMIT 1`,
-      [normalized, original, normalized],
-    );
-    const canonical = String(rows[0]?.employee_id || '').trim();
-    return canonical || normalized;
-  } catch {
-    // lff_users is optional on older installations; numeric Dolibarr IDs are
-    // already canonical and non-numeric legacy IDs remain backward compatible.
-    return normalized;
+  return (await recoverAccountIdentity(pool, value)).canonicalId;
+}
+
+async function requireIdentity(pool: Pool, employeeId: string, res: any) {
+  try { return await recoverAccountIdentity(pool, employeeId); }
+  catch {
+    res.status(503).json({ code: 'IDENTITY_UNAVAILABLE', message: 'Account identity could not be verified. Retry or ask your administrator to review this account.' });
+    return null;
   }
 }
 
@@ -1715,19 +1848,8 @@ async function ensureTables(pool: Pool): Promise<void> {
         'idx_lff_place_assignments_employee_schedule',
         '(company_id, employee_id, scheduled_date, status)',
       );
-      try {
-        await pool.execute(
-          `UPDATE lff_place_assignments assignment
-           INNER JOIN lff_users legacy_user ON legacy_user.id=assignment.employee_id
-           INNER JOIN nmy5_user dolibarr_user ON LOWER(TRIM(dolibarr_user.email))=LOWER(TRIM(legacy_user.email))
-           SET assignment.employee_id=CAST(dolibarr_user.rowid AS CHAR)
-           WHERE assignment.employee_id<>CAST(dolibarr_user.rowid AS CHAR)`,
-        );
-      } catch (error) {
-        // lff_users is optional on older installations. New assignments are
-        // canonicalized independently, so a missing legacy table is harmless.
-        console.warn('[field-tracking] legacy assignment identity migration skipped', messageOf(error));
-      }
+      // Historical ownership is preserved. Reads and employee actions use
+      // verified aliases; an email join must never rewrite ownership at startup.
     })().catch((error) => {
       tablePromise = null;
       throw error;
@@ -1777,12 +1899,13 @@ export async function getFieldVisitRemoteCheckInEligibility(
     return { remoteCheckInAllowed: false, visitCount: 0, reason: 'no_active_visit', remoteCheckInOpensAt: null, remoteCheckInExpiresAt: null };
   }
   await ensureTables(pool);
+  const { aliases } = await recoverAccountIdentity(pool, employeeId);
   const [rows] = await pool.execute<any[]>(
     `SELECT scheduled_date, scheduled_time
      FROM lff_place_assignments
-     WHERE employee_id=? AND company_id=? AND scheduled_date=? AND status IN ('pending','in_progress')
+     WHERE employee_id IN (${aliases.map(() => '?').join(',')}) AND company_id=? AND scheduled_date=? AND status IN ('pending','in_progress')
      ORDER BY scheduled_time ASC, queue_order ASC, created_at ASC`,
-    [employeeId, companyId, scheduledDate],
+    [...aliases, companyId, scheduledDate],
   );
   const visitCount = rows.length;
   if (!visitCount) {
@@ -1933,387 +2056,6 @@ function toSqlDate(value: string): Date {
   const parsed = new Date(value);
   if (!Number.isFinite(parsed.getTime())) throw new Error('invalid_date');
   return parsed;
-}
-
-type KpiPoint = {
-  sessionId: string;
-  sequence: number;
-  latitude: number;
-  longitude: number;
-  accuracy: number | null;
-  speed: number | null;
-  capturedAt: number;
-  routeEligible: boolean;
-  rejectionReason: string | null;
-};
-
-type DailyTrackingSummary = {
-  date: string;
-  sessionCount: number;
-  shiftSeconds: number;
-  movingSeconds: number;
-  haltSeconds: number;
-  haltCount: number;
-  activeHalt: boolean;
-  distanceMetres: number;
-  averageMovingSpeedKmh: number | null;
-  totalPoints: number;
-  acceptedPoints: number;
-  gpsAccuracyMetres: number | null;
-  lastCapturedAt: string | null;
-  lastPointAgeSeconds: number | null;
-  activity: FieldActivityEvent[];
-};
-
-function normalizeTimezoneOffset(value: unknown): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.max(-720, Math.min(840, Math.round(parsed))) : 330;
-}
-
-function localDateKey(milliseconds: number, offsetMinutes: number): string {
-  return new Date(milliseconds + offsetMinutes * 60_000).toISOString().slice(0, 10);
-}
-
-function localDateBounds(date: string, offsetMinutes: number): { start: Date; end: Date } {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('invalid_tracking_date');
-  const localMidnightUtc = Date.parse(`${date}T00:00:00.000Z`);
-  if (!Number.isFinite(localMidnightUtc)) throw new Error('invalid_tracking_date');
-  const startMs = localMidnightUtc - offsetMinutes * 60_000;
-  return { start: new Date(startMs), end: new Date(startMs + 24 * 60 * 60 * 1000) };
-}
-
-function monthDateBounds(month: string, offsetMinutes: number): { start: Date; end: Date; firstDate: string; nextDate: string } {
-  if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('invalid_tracking_month');
-  const [year, monthNumber] = month.split('-').map(Number);
-  if (!year || !monthNumber || monthNumber < 1 || monthNumber > 12) throw new Error('invalid_tracking_month');
-  const firstDate = `${year.toString().padStart(4, '0')}-${monthNumber.toString().padStart(2, '0')}-01`;
-  const nextMonthUtc = Date.UTC(year, monthNumber, 1);
-  const nextDate = new Date(nextMonthUtc).toISOString().slice(0, 10);
-  const start = localDateBounds(firstDate, offsetMinutes).start;
-  const end = localDateBounds(nextDate, offsetMinutes).start;
-  return { start, end, firstDate, nextDate };
-}
-
-export function summarizeTrackingDay(points: KpiPoint[], date: string, offsetMinutes: number, now = Date.now()): DailyTrackingSummary {
-  const dayPoints = points
-    .filter((point) => Number.isFinite(point.capturedAt) && localDateKey(point.capturedAt, offsetMinutes) === date)
-    .sort((left, right) => left.capturedAt - right.capturedAt || left.sequence - right.sequence);
-  // Route points describe travelled geometry. Stationary-noise points are not
-  // drawn on the map, but are valuable evidence that the device stayed at the
-  // same place. Keeping both sets separate prevents GPS jitter from inflating
-  // distance while still allowing accurate halt durations.
-  const accepted = dayPoints.filter(isTrackingEvidence);
-  const bySession = new Map<string, KpiPoint[]>();
-  for (const point of accepted) {
-    const list = bySession.get(point.sessionId) ?? [];
-    list.push(point);
-    bySession.set(point.sessionId, list);
-  }
-
-  let shiftSeconds = 0;
-  let movingSeconds = 0;
-  let haltSeconds = 0;
-  let haltCount = 0;
-  let activeHalt = false;
-  let distanceMetres = 0;
-  const activity: FieldActivityEvent[] = [];
-  const today = localDateKey(now, offsetMinutes);
-  for (const sessionPoints of bySession.values()) {
-    const first = sessionPoints[0];
-    const last = sessionPoints.at(-1);
-    if (!first || !last) continue;
-    const recentlyActive = date === today && now - last.capturedAt >= 0 && now - last.capturedAt <= LIVE_POINT_FRESHNESS_MS;
-    const derived = deriveFieldActivity(sessionPoints, recentlyActive ? now : last.capturedAt);
-    shiftSeconds += observedTrackingSeconds(sessionPoints, recentlyActive ? now : null);
-    movingSeconds += derived.movingSeconds;
-    distanceMetres += gpsDistanceMetres(sessionPoints);
-    haltSeconds += derived.totalHaltSeconds;
-    haltCount += derived.haltCount;
-    activeHalt = activeHalt || derived.activeHalt;
-    activity.push(...derived.events);
-  }
-  const boundedHaltSeconds = Math.min(shiftSeconds, Math.max(0, Math.round(haltSeconds)));
-  const boundedMovingSeconds = Math.min(
-    Math.max(0, shiftSeconds - boundedHaltSeconds),
-    Math.max(0, Math.round(movingSeconds)),
-  );
-  const latest = accepted.at(-1) ?? null;
-  return {
-    date,
-    sessionCount: bySession.size,
-    shiftSeconds,
-    movingSeconds: boundedMovingSeconds,
-    haltSeconds: boundedHaltSeconds,
-    haltCount,
-    activeHalt,
-    distanceMetres: Math.round(distanceMetres),
-    averageMovingSpeedKmh: boundedMovingSeconds >= 60 && distanceMetres > 0
-      ? Number(((distanceMetres / boundedMovingSeconds) * 3.6).toFixed(1))
-      : null,
-    totalPoints: dayPoints.length,
-    acceptedPoints: accepted.length,
-    gpsAccuracyMetres: latest?.accuracy ?? null,
-    lastCapturedAt: latest ? new Date(latest.capturedAt).toISOString() : null,
-    lastPointAgeSeconds: latest ? Math.max(0, Math.floor((now - latest.capturedAt) / 1000)) : null,
-    activity: activity.sort((left, right) => left.startedAt - right.startedAt),
-  };
-}
-
-function mapDailyActivity(events: FieldActivityEvent[]) {
-  return events.slice(-12).reverse().map((event) => ({
-    id: event.id,
-    type: event.type,
-    startedAt: new Date(event.startedAt).toISOString(),
-    endedAt: event.endedAt == null ? null : new Date(event.endedAt).toISOString(),
-    distanceMetres: Math.round(event.distanceMetres),
-    start: { latitude: event.start.latitude, longitude: event.start.longitude },
-    end: { latitude: event.end.latitude, longitude: event.end.longitude },
-    active: event.active,
-  }));
-}
-
-function thinTrackingPoints(points: KpiPoint[], maximum = 3000): KpiPoint[] {
-  if (points.length <= maximum) return points;
-  const step = (points.length - 1) / (maximum - 1);
-  const thinned: KpiPoint[] = [];
-  for (let index = 0; index < maximum; index += 1) thinned.push(points[Math.round(index * step)]!);
-  return thinned;
-}
-
-function asDateMillis(value: unknown): number {
-  const parsed = value instanceof Date ? value.getTime() : new Date(String(value || '')).getTime();
-  return Number.isFinite(parsed) ? parsed : Number.NaN;
-}
-
-function asIsoDate(value: unknown): string {
-  const milliseconds = asDateMillis(value);
-  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : new Date(0).toISOString();
-}
-
-function mapKpiPoint(row: Record<string, unknown>): KpiPoint {
-  return {
-    sessionId: String(row.session_id || ''),
-    sequence: Number(row.sequence_no || 0),
-    latitude: Number(row.latitude),
-    longitude: Number(row.longitude),
-    accuracy: row.accuracy == null ? null : Number(row.accuracy),
-    speed: row.speed == null ? null : Number(row.speed),
-    capturedAt: asDateMillis(row.captured_at),
-    routeEligible: Boolean(row.route_eligible),
-    rejectionReason: row.rejection_reason == null ? null : String(row.rejection_reason),
-  };
-}
-
-function isValidKpiPoint(point: KpiPoint): boolean {
-  return Number.isFinite(point.latitude)
-    && Number.isFinite(point.longitude)
-    && Number.isFinite(point.capturedAt);
-}
-
-function haversineMetres(
-  from: { latitude: number; longitude: number },
-  to: { latitude: number; longitude: number },
-): number {
-  const radians = (value: number) => value * Math.PI / 180;
-  const latitudeDelta = radians(to.latitude - from.latitude);
-  const longitudeDelta = radians(to.longitude - from.longitude);
-  const formula = Math.sin(latitudeDelta / 2) ** 2
-    + Math.cos(radians(from.latitude)) * Math.cos(radians(to.latitude)) * Math.sin(longitudeDelta / 2) ** 2;
-  return 6_371_000 * 2 * Math.asin(Math.min(1, Math.sqrt(formula)));
-}
-
-const SIGNIFICANT_MOVEMENT_METRES = 1_000;
-const MOVEMENT_ALERT_COOLDOWN_MS = 30 * 60_000;
-
-export function evaluateSignificantMovement(input: {
-  accumulatedMetres: number;
-  lastAlertAt: Date | string | null;
-  previousPoint: { latitude: number; longitude: number; capturedAt: Date | string } | null;
-  points: Array<{ latitude: number; longitude: number; capturedAt: Date | string }>;
-  now?: number;
-}): { accumulatedMetres: number; shouldAlert: boolean; alertDistanceMetres: number } {
-  let accumulated = Math.max(0, Number(input.accumulatedMetres) || 0);
-  let previous = input.previousPoint;
-  for (const point of input.points) {
-    if (previous) {
-      const elapsedSeconds = (new Date(point.capturedAt).getTime() - new Date(previous.capturedAt).getTime()) / 1000;
-      const distance = haversineMetres(previous, point);
-      if (elapsedSeconds > 0 && elapsedSeconds <= 3 * 60 && distance >= 5 && distance <= 5_000 && distance / elapsedSeconds <= 70) {
-        accumulated += distance;
-      }
-    }
-    previous = point;
-  }
-  const lastAlertMs = input.lastAlertAt ? new Date(input.lastAlertAt).getTime() : Number.NaN;
-  const cooldownReady = !Number.isFinite(lastAlertMs) || (input.now ?? Date.now()) - lastAlertMs >= MOVEMENT_ALERT_COOLDOWN_MS;
-  const shouldAlert = accumulated >= SIGNIFICANT_MOVEMENT_METRES && cooldownReady;
-  return {
-    accumulatedMetres: shouldAlert ? 0 : accumulated,
-    shouldAlert,
-    alertDistanceMetres: shouldAlert ? Math.round(accumulated) : 0,
-  };
-}
-
-const MAX_OBSERVED_GAP_SECONDS = 3 * 60;
-const LIVE_POINT_FRESHNESS_MS = 2 * 60_000;
-const MINIMUM_HALT_SECONDS = 3 * 60;
-
-function isTrackingEvidence(point: KpiPoint): boolean {
-  const usableAccuracy = point.accuracy == null || point.accuracy <= 80;
-  return usableAccuracy && (point.routeEligible || point.rejectionReason === 'stationary_noise');
-}
-
-function gpsNoiseGateMetres(left: KpiPoint, right: KpiPoint): number {
-  const leftAccuracy = Math.max(0, left.accuracy ?? 10);
-  const rightAccuracy = Math.max(0, right.accuracy ?? 10);
-  return Math.max(5, Math.min(25, Math.hypot(leftAccuracy, rightAccuracy) * 0.35));
-}
-
-function gpsDistanceMetres(points: KpiPoint[]): number {
-  return points.reduce((total, point, index) => {
-    if (index === 0) return total;
-    const previous = points[index - 1]!;
-    const elapsedSeconds = (point.capturedAt - previous.capturedAt) / 1000;
-    // A long data gap cannot be represented by a straight line reliably.
-    if (elapsedSeconds <= 0 || elapsedSeconds > MAX_OBSERVED_GAP_SECONDS) return total;
-    // Two stationary evidence samples describe dwell time, not travel.
-    if (!previous.routeEligible && !point.routeEligible) return total;
-    const distance = haversineMetres(previous, point);
-    if (distance <= gpsNoiseGateMetres(previous, point)) return total;
-    if (distance / elapsedSeconds > 70) return total;
-    return total + distance;
-  }, 0);
-}
-
-function observedTrackingSeconds(points: KpiPoint[], liveNow: number | null): number {
-  let seconds = 0;
-  for (let index = 1; index < points.length; index += 1) {
-    const elapsed = (points[index]!.capturedAt - points[index - 1]!.capturedAt) / 1000;
-    if (elapsed > 0 && elapsed <= MAX_OBSERVED_GAP_SECONDS) seconds += elapsed;
-  }
-  const last = points.at(-1);
-  if (last && liveNow != null) {
-    seconds += Math.max(0, Math.min(MAX_OBSERVED_GAP_SECONDS, (liveNow - last.capturedAt) / 1000));
-  }
-  return Math.round(seconds);
-}
-
-function splitContinuousPointRanges(points: KpiPoint[]): Array<{ start: number; end: number }> {
-  if (!points.length) return [];
-  const ranges: Array<{ start: number; end: number }> = [];
-  let start = 0;
-  for (let index = 1; index < points.length; index += 1) {
-    const elapsed = (points[index]!.capturedAt - points[index - 1]!.capturedAt) / 1000;
-    if (elapsed <= 0 || elapsed > MAX_OBSERVED_GAP_SECONDS) {
-      ranges.push({ start, end: index - 1 });
-      start = index;
-    }
-  }
-  ranges.push({ start, end: points.length - 1 });
-  return ranges;
-}
-
-type FieldActivityEvent = {
-  id: string;
-  type: 'movement' | 'halt';
-  startedAt: number;
-  endedAt: number | null;
-  distanceMetres: number;
-  start: KpiPoint;
-  end: KpiPoint;
-  active: boolean;
-};
-
-function deriveFieldActivity(points: KpiPoint[], now: number): {
-  totalHaltSeconds: number;
-  movingSeconds: number;
-  haltCount: number;
-  activeHalt: boolean;
-  events: FieldActivityEvent[];
-} {
-  const haltRanges: { start: number; end: number; active: boolean; durationSeconds: number }[] = [];
-
-  for (const range of splitContinuousPointRanges(points)) {
-    for (let start = range.start; start < range.end;) {
-      let end = start;
-      const anchor = points[start]!;
-      while (end + 1 <= range.end) {
-        const next = points[end + 1]!;
-        const radius = Math.max(25, Math.min(50, Math.max(anchor.accuracy ?? 10, next.accuracy ?? 10) * 1.25));
-        if (haversineMetres(anchor, next) > radius) break;
-        end += 1;
-      }
-
-      const startedAt = anchor.capturedAt;
-      const endedAt = points[end]!.capturedAt;
-      const durationSeconds = Math.max(0, (endedAt - startedAt) / 1000);
-      const isLatestCluster = end === points.length - 1 && now - endedAt >= 0 && now - endedAt <= LIVE_POINT_FRESHNESS_MS;
-      if (end > start && durationSeconds >= MINIMUM_HALT_SECONDS) {
-        haltRanges.push({
-          start,
-          end,
-          active: isLatestCluster,
-          durationSeconds: isLatestCluster ? Math.max(durationSeconds, (now - startedAt) / 1000) : durationSeconds,
-        });
-        start = end + 1;
-      } else {
-        start += 1;
-      }
-    }
-  }
-
-  const events: FieldActivityEvent[] = [];
-  const addMovement = (fromIndex: number, toIndex: number) => {
-    if (toIndex <= fromIndex) return;
-    const from = points[fromIndex]!;
-    const to = points[toIndex]!;
-    const distanceMetres = gpsDistanceMetres(points.slice(fromIndex, toIndex + 1));
-    if (distanceMetres < 5) return;
-    events.push({
-      id: `move-${from.capturedAt}-${to.capturedAt}`,
-      type: 'movement',
-      startedAt: from.capturedAt,
-      endedAt: to.capturedAt,
-      distanceMetres,
-      start: from,
-      end: to,
-      active: false,
-    });
-  };
-
-  for (const range of splitContinuousPointRanges(points)) {
-    let cursor = range.start;
-    const rangeHalts = haltRanges.filter((halt) => halt.start >= range.start && halt.end <= range.end);
-    rangeHalts.forEach((halt) => {
-      addMovement(cursor, halt.start);
-      const from = points[halt.start]!;
-      const to = points[halt.end]!;
-      events.push({
-        id: `halt-${from.capturedAt}-${to.capturedAt}`,
-        type: 'halt',
-        startedAt: from.capturedAt,
-        endedAt: halt.active ? null : to.capturedAt,
-        distanceMetres: haversineMetres(from, to),
-        start: from,
-        end: to,
-        active: halt.active,
-      });
-      cursor = halt.end;
-    });
-    addMovement(cursor, range.end);
-  }
-
-  const movingSeconds = events
-    .filter((event) => event.type === 'movement')
-    .reduce((total, event) => total + Math.max(0, ((event.endedAt ?? event.startedAt) - event.startedAt) / 1000), 0);
-
-  return {
-    totalHaltSeconds: Math.round(haltRanges.reduce((total, halt) => total + halt.durationSeconds, 0)),
-    movingSeconds: Math.round(movingSeconds),
-    haltCount: haltRanges.length,
-    activeHalt: haltRanges.some((halt) => halt.active),
-    events,
-  };
 }
 
 function messageOf(error: unknown): string {

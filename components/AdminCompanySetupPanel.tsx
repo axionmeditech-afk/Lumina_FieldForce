@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -91,34 +91,44 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
   const [searching, setSearching] = useState(false);
   const [locating, setLocating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [loadingEdit, setLoadingEdit] = useState(false);
+  const [editReady, setEditReady] = useState(true);
+  const [formError, setFormError] = useState('');
+  const editSequence = useRef(0), savingRef = useRef(false);
+  const listSequence = useRef(0), searchSequence = useRef(0);
   const isAdmin = user?.role === "admin";
   const isEditing = Boolean(editingCompanyId);
 
   const loadCompanies = useCallback(async () => {
     if (!isAdmin) return;
+    const sequence = ++listSequence.current;
     setLoadingCompanies(true);
     try {
-      setCompanies(await getCompanyProfilesRemote());
+      const latest = await getCompanyProfilesRemote();
+      if (sequence === listSequence.current) setCompanies(latest);
     } catch (error) {
-      Alert.alert("Companies", error instanceof Error ? error.message : "Unable to load companies.");
+      if (sequence === listSequence.current) Alert.alert("Companies", error instanceof Error ? error.message : "Unable to load companies.");
     } finally {
-      setLoadingCompanies(false);
+      if (sequence === listSequence.current) setLoadingCompanies(false);
     }
   }, [isAdmin]);
 
   useEffect(() => {
+    const edits = editSequence, lists = listSequence;
     const timer = setTimeout(() => {
       void loadCompanies();
     }, 0);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); edits.current++; lists.current++; };
   }, [loadCompanies]);
 
   const canSave = useMemo(
-    () => Boolean(name.trim() && selectedLocation && !saving),
-    [name, saving, selectedLocation],
+    () => Boolean(name.trim() && selectedLocation && !saving && !loadingEdit && editReady),
+    [name, saving, selectedLocation, loadingEdit, editReady],
   );
 
   const resetForm = useCallback(() => {
+    editSequence.current++; setLoadingEdit(false); setEditReady(true); setSearching(false); setLocating(false); setFormError('');
     setEditingCompanyId(null);
     setEditingGeofence(null);
     setName("");
@@ -144,6 +154,8 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
       Alert.alert("Search required", "Enter at least 2 characters of office name, area, or address.");
       return;
     }
+    const sequence = editSequence.current, search = ++searchSequence.current;
+    const current = () => sequence === editSequence.current && search === searchSequence.current;
     setSearching(true);
     try {
       let merged: OfficeLocation[] = [];
@@ -153,6 +165,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         searchMapplsTextSearch(text, { region: "ind", limit: SEARCH_LIMIT }).catch(() => null),
       ]);
 
+      if (!current()) return;
       for (const payload of [autosuggest, textSearch]) {
         const mapped = (payload?.suggestions || [])
           .map((suggestion, index): OfficeLocation | null => {
@@ -215,21 +228,24 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         }
       }
 
+      if (!current()) return;
       setResults(merged);
       if (!merged.length) {
         Alert.alert("No results", "Try a more specific office, landmark, or full address.");
       }
     } catch (error) {
-      Alert.alert("Search failed", error instanceof Error ? error.message : "Unable to search office location.");
+      if (current()) Alert.alert("Search failed", error instanceof Error ? error.message : "Unable to search office location.");
     } finally {
-      setSearching(false);
+      if (current()) setSearching(false);
     }
   }, [query]);
 
   const applyCurrentLocation = useCallback(async () => {
+    const sequence = editSequence.current;
     setLocating(true);
     try {
       const permission = await requestLocationPermissionBundle();
+      if (sequence !== editSequence.current) return;
       if (!permission.foreground) {
         Alert.alert("Location required", "Allow location permission to set office from current GPS.");
         return;
@@ -238,10 +254,12 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         Alert.alert("Turn on GPS", "Please enable device location services and try again.");
         return;
       }
+      if (sequence !== editSequence.current) return;
       const position = await ExpoLocation.getCurrentPositionAsync({
         accuracy: ExpoLocation.Accuracy.High,
         mayShowUserSettingsDialog: true,
       });
+      if (sequence !== editSequence.current) return;
       const accuracy =
         typeof position.coords.accuracy === "number" && Number.isFinite(position.coords.accuracy)
           ? Math.round(position.coords.accuracy)
@@ -254,25 +272,23 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         longitude: position.coords.longitude,
       });
     } catch (error) {
-      Alert.alert("Current location failed", error instanceof Error ? error.message : "Unable to fetch current location.");
+      if (sequence === editSequence.current) Alert.alert("Current location failed", error instanceof Error ? error.message : "Unable to fetch current location.");
     } finally {
-      setLocating(false);
+      if (sequence === editSequence.current) setLocating(false);
     }
   }, [name, officeName, selectLocation]);
 
   const editCompany = useCallback(async (company: CompanyProfile) => {
-    let current: CompanyProfile;
+    if (savingRef.current) return;
+    const sequence = ++editSequence.current;
+    setFormOpen(true); setLoadingEdit(true); setSearching(false); setLocating(false); setEditReady(false); setFormError(''); setSelectedLocation(null);
     try {
-      const latest = await getCompanyProfilesRemote();
-      const saved = latest.find((item) => item.id === company.id);
-      if (!saved) throw new Error("Workspace could not be found on the server.");
-      current = saved;
-      setCompanies(latest);
-    } catch (error) {
-      Alert.alert("Workspace edit", error instanceof Error ? error.message : "Unable to load saved workspace settings.");
-      return;
-    }
-    company = current;
+      const [latest, zones] = await Promise.all([getCompanyProfilesRemote(), getCompanyGeofences(company.id)]);
+      if (sequence !== editSequence.current) return;
+      const saved = latest.find(item => item.id === company.id);
+      if (!saved) throw new Error('Workspace could not be found on the server.');
+      company = saved; setCompanies(latest);
+      setEditReady(true);
     setEditingCompanyId(company.id);
     setEditingGeofence(null);
     setName(company.name || "");
@@ -283,8 +299,6 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
     setQuery(company.attendanceZoneLabel || company.name || "");
     setResults([]);
     setSelectedLocation(null);
-    try {
-      const zones = await getCompanyGeofences(company.id).catch(() => [] as Geofence[]);
       const officeZone =
         zones.find((zone) => zone.id === `office_${company.id}`) ||
         zones.find((zone) => zone.isActive !== false) ||
@@ -312,18 +326,20 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         });
       }
     } catch (error) {
-      Alert.alert("Workspace edit", error instanceof Error ? error.message : "Unable to load saved office geofence.");
-    }
+      if (sequence === editSequence.current) setFormError(error instanceof Error ? error.message : 'Unable to load workspace settings. Retry Edit.');
+    } finally { if (sequence === editSequence.current) setLoadingEdit(false); }
   }, []);
 
   const saveCompany = useCallback(async () => {
-    if (!canSave || !selectedLocation || !user) return;
+    if (!canSave || !selectedLocation || !user || savingRef.current) return;
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(attendanceShift.startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(attendanceShift.endTime) || !attendanceShift.workingDays.length || !Number.isInteger(attendanceShift.checkInReminderMinutes) || attendanceShift.checkInReminderMinutes < 10 || attendanceShift.checkInReminderMinutes > 60 || !Number.isInteger(attendanceShift.checkoutReminderMinutes) || attendanceShift.checkoutReminderMinutes < 1 || attendanceShift.checkoutReminderMinutes > 60 || !Number.isInteger(attendanceShift.autoCloseMinutes) || attendanceShift.autoCloseMinutes < 30 || attendanceShift.autoCloseMinutes > 720) {
       Alert.alert("Invalid shift", "Use HH:MM times, select working days, and enter reminder/cutoff minutes within the shown limits."); return;
     }
     const cleanName = name.trim();
     const cleanOfficeName = officeName.trim() || selectedLocation.label || `${cleanName} Main Office`;
-    setSaving(true);
+    savingRef.current = true; setSaving(true); setFormError('');
+    const sequence = editSequence.current;
+    let workspaceSaved = false, officeSaved = false;
     try {
       const companyPayload = {
         name: cleanName,
@@ -337,10 +353,13 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
       const company = editingCompanyId
         ? await updateCompanyProfileRemote(editingCompanyId, companyPayload)
         : await createCompanyProfileRemote(companyPayload);
+      if (sequence !== editSequence.current) return;
+      workspaceSaved = true; setEditingCompanyId(company.id);
       if (!sameShift(company.attendanceShift, attendanceShift)) {
         throw new Error("Server did not save the workspace shift. Update the server and try again.");
       }
       const savedProfiles = await getCompanyProfilesRemote();
+      if (sequence !== editSequence.current) return;
       const savedProfile = savedProfiles.find((item) => item.id === company.id);
       if (!savedProfile || !sameShift(savedProfile.attendanceShift, attendanceShift)) {
         throw new Error("Workspace shift was not retained in the database. Please retry after updating the server.");
@@ -369,21 +388,25 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         try {
           await createGeofence(geofence);
         } catch {
+          if (sequence !== editSequence.current) return;
           await updateGeofence(geofence.id, geofence);
         }
       }
-      setCompanies(savedProfiles);
-      resetForm();
+      if (sequence !== editSequence.current) return;
+      officeSaved = true; setCompanies(savedProfiles);
       await refreshSession();
+      if (sequence !== editSequence.current) return;
+      resetForm(); setFormOpen(false);
       onSaved?.();
       Alert.alert(
         isEditing ? "Workspace updated" : "Company ready",
         `${company.name} ${isEditing ? "was updated" : "was created"} with a ${Math.round(geofence.radiusMeters)}m office geofence.`,
       );
     } catch (error) {
-      Alert.alert(isEditing ? "Update failed" : "Create failed", error instanceof Error ? error.message : "Unable to save company and office geofence.");
+      if (sequence !== editSequence.current) return;
+      setFormError((officeSaved ? "Workspace and office saved. Refresh your account to load the changes. " : workspaceSaved ? "Workspace saved, but office setup or verification is incomplete. Retry Save. " : "") + (error instanceof Error ? error.message : "Unable to save workspace."));
     } finally {
-      setSaving(false);
+      savingRef.current = false; setSaving(false);
     }
   }, [
     attendanceShift,
@@ -411,16 +434,21 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           <Ionicons name="business-outline" size={20} color={colors.primary} />
         </View>
         <View style={styles.headerCopy}>
-          <Text style={[styles.title, { color: colors.text }]}>Company & Office Geofence</Text>
+          <Text style={[styles.title, { color: colors.text }]}>Workspaces</Text>
         </View>
       </View>
 
+      <Pressable accessibilityRole="button" disabled={saving} onPress={() => { if (formOpen) { editSequence.current++; setLoadingEdit(false); setSearching(false); setLocating(false); setFormOpen(false); } else { setFormOpen(true); } }} style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.primary}}>{formOpen ? 'Close form' : name || editingCompanyId ? 'Resume workspace draft' : 'Add workspace'}</Text></Pressable>
+      {formError ? <Text accessibilityRole="alert" style={{color:colors.danger}}>{formError}</Text> : null}
+      {formOpen ? <>
+      {loadingEdit ? <ActivityIndicator color={colors.primary}/> : null}
+      {!loadingEdit && editReady ? <>
       {isEditing ? (
         <View style={[styles.editNotice, { borderColor: `${colors.primary}44`, backgroundColor: `${colors.primary}10` }]}>
           <View style={styles.editNoticeCopy}>
             <Text style={[styles.editNoticeTitle, { color: colors.text }]}>Editing workspace</Text>
           </View>
-          <Pressable onPress={resetForm}>
+          <Pressable disabled={saving} onPress={() => { resetForm(); setFormOpen(false); }} style={{minHeight:44,justifyContent:"center"}}>
             <Text style={[styles.linkText, { color: colors.primary }]}>Cancel</Text>
           </Pressable>
         </View>
@@ -428,6 +456,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
       <View style={styles.formGrid}>
         <TextInput
+          editable={!saving}
           value={name}
           onChangeText={setName}
           placeholder="Company / workspace name"
@@ -435,6 +464,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]}
         />
         <TextInput
+          editable={!saving}
           value={branch}
           onChangeText={setBranch}
           placeholder="Primary branch"
@@ -442,6 +472,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]}
         />
         <TextInput
+          editable={!saving}
           value={headquarters}
           onChangeText={setHeadquarters}
           placeholder="Headquarters"
@@ -449,6 +480,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.surface }]}
         />
         <TextInput
+          editable={!saving}
           value={officeName}
           onChangeText={setOfficeName}
           placeholder="Office geofence name"
@@ -476,6 +508,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
       <View style={styles.searchRow}>
         <TextInput
+          editable={!saving}
           value={query}
           onChangeText={(value) => {
             setQuery(value);
@@ -556,9 +589,12 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
         ]}
       >
         <Text style={styles.primaryButtonText}>
-          {saving ? (isEditing ? "Saving..." : "Creating...") : isEditing ? "Save workspace changes" : "Create company with office geofence"}
+          {saving ? (isEditing ? "Saving..." : "Creating...") : isEditing ? "Save workspace changes" : "Create workspace"}
         </Text>
       </Pressable>
+
+      </> : null}
+      </> : null}
 
       <View style={styles.companyListHeader}>
         <Text style={[styles.listTitle, { color: colors.text }]}>Existing Workspaces</Text>
@@ -566,6 +602,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           <Text style={[styles.linkText, { color: colors.primary }]}>{loadingCompanies ? "Loading" : "Refresh"}</Text>
         </Pressable>
       </View>
+      {!loadingCompanies && !companies.length ? <Text style={{color:colors.textSecondary}}>No workspaces yet. Add your first workspace.</Text> : null}
       {companies.map((company) => (
         <View key={company.id} style={[styles.companyRow, { borderColor: colors.borderLight }]}>
           <View style={styles.companyCopy}>
@@ -575,6 +612,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
             </Text>
           </View>
           <Pressable
+            accessibilityRole="button" accessibilityLabel={`Edit ${company.name}`} disabled={saving}
             onPress={() => void editCompany(company)}
             style={({ pressed }) => [
               styles.editButton,
@@ -596,7 +634,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
 const styles = StyleSheet.create({
   panel: {
-    borderRadius: 24,
+    borderRadius: 14,
     borderWidth: 1,
     padding: 18,
     gap: 14,
@@ -644,11 +682,11 @@ const styles = StyleSheet.create({
   shiftBox: { borderWidth: 1, borderRadius: 14, padding: 12, gap: 10 },
   shiftHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
   shiftTitle: { fontFamily: "Inter_700Bold", fontSize: 13 },
-  shiftToggle: { minWidth: 42, minHeight: 28, borderRadius: 999, alignItems: "center", justifyContent: "center" },
+  shiftToggle: { minWidth: 48, minHeight: 44, borderRadius: 999, alignItems: "center", justifyContent: "center" },
   shiftInputRow: { flexDirection: "row", gap: 8 },
   shiftField: { flex: 1, gap: 4 },
   shiftLabel: { fontFamily: "Inter_600SemiBold", fontSize: 10 },
-  shiftInput: { minHeight: 35, borderWidth: 1, borderRadius: 9, paddingHorizontal: 8, fontFamily: "Inter_600SemiBold", fontSize: 12 },
+  shiftInput: { minHeight: 44, borderWidth: 1, borderRadius: 9, paddingHorizontal: 8, fontFamily: "Inter_600SemiBold", fontSize: 12 },
   shiftDays: { flexDirection: "row", flexWrap: "wrap", gap: 5 },
   shiftDay: { minHeight: 28, minWidth: 39, borderRadius: 7, borderWidth: 1, paddingHorizontal: 5, alignItems: "center", justifyContent: "center" },
   input: {
@@ -774,7 +812,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   editButton: {
-    minHeight: 34,
+    minHeight: 44,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 10,

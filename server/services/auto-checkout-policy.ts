@@ -1,11 +1,9 @@
+import { recoverAccountIdentity } from "./identity-recovery";
+import { readRecoveredPolicy, projectRecoveredPolicies } from "./recovered-policy";
 import type { Pool } from "mysql2/promise";
 
 let tableReady: Promise<void> | null = null;
 
-function policyKey(userId: string): string {
-  const match = /^dolibarr_(\d+)$/i.exec(userId.trim());
-  return match ? match[1] : userId.trim();
-}
 
 export async function ensureAutoCheckoutPolicyTable(pool: Pool): Promise<void> {
   if (!tableReady) {
@@ -25,29 +23,22 @@ export async function ensureAutoCheckoutPolicyTable(pool: Pool): Promise<void> {
 /** Existing users stay enabled until an admin explicitly switches them off. */
 export async function isAutoCheckoutEnabled(pool: Pool, userId: string): Promise<boolean> {
   await ensureAutoCheckoutPolicyTable(pool);
-  const [rows] = await pool.query<any[]>("SELECT enabled FROM lff_auto_checkout_policy WHERE user_id=? LIMIT 1", [policyKey(userId)]);
-  return rows.length ? Number(rows[0].enabled) === 1 : true;
+  return readRecoveredPolicy(pool, "lff_auto_checkout_policy", userId, false);
 }
 
 export async function listAutoCheckoutPolicies(pool: Pool): Promise<Record<string, boolean>> {
   await ensureAutoCheckoutPolicyTable(pool);
-  const [rows] = await pool.query<any[]>("SELECT user_id, enabled FROM lff_auto_checkout_policy");
-  const policies: Record<string, boolean> = {};
-  for (const row of rows) {
-    const userId = String(row.user_id);
-    const enabled = Number(row.enabled) === 1;
-    policies[userId] = enabled;
-    if (/^\d+$/.test(userId)) policies[`dolibarr_${userId}`] = enabled;
-  }
-  return policies;
+  const [rows] = await pool.query<any[]>("SELECT user_id, enabled, updated_at FROM lff_auto_checkout_policy");
+  return projectRecoveredPolicies(pool, rows);
 }
 
 export async function saveAutoCheckoutPolicy(pool: Pool, userId: string, enabled: boolean, actorId: string): Promise<boolean> {
   await ensureAutoCheckoutPolicyTable(pool);
+  const { canonicalId } = await recoverAccountIdentity(pool, userId);
   await pool.execute(
     `INSERT INTO lff_auto_checkout_policy (user_id, enabled, updated_by) VALUES (?,?,?)
      ON DUPLICATE KEY UPDATE enabled=VALUES(enabled), updated_by=VALUES(updated_by), updated_at=NOW(3)`,
-    [policyKey(userId), enabled ? 1 : 0, actorId],
+    [canonicalId, enabled ? 1 : 0, actorId],
   );
   const saved = await isAutoCheckoutEnabled(pool, userId);
   if (saved !== enabled) throw new Error("Auto-checkout setting was not retained in the database.");

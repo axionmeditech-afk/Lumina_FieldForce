@@ -89,6 +89,16 @@ export function remainingRoute(route: Coordinate[], projection: RouteProjection 
   return [projection.coordinate, ...route.slice(projection.segmentIndex + 1)];
 }
 
+/** Capture monotonic progress when a location/session update is accepted, not during render. */
+export function advanceRouteDistance(route: Coordinate[], position: Coordinate | null, previousDistance = 0): number {
+  const metrics = buildRouteMetrics(route);
+  const previous = Number.isFinite(previousDistance) ? Math.max(0, Math.min(metrics.totalMetres, previousDistance)) : 0;
+  const projection = position ? projectOnRoute(position, route, metrics, previous) : null;
+  return projection && projection.distanceFromRouteMetres < 150
+    ? Math.max(previous, projection.distanceAlongRouteMetres)
+    : previous;
+}
+
 export function headingDifference(left: number, right: number): number {
   return Math.abs(((left - right + 540) % 360) - 180);
 }

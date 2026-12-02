@@ -58,6 +58,7 @@ test("admin auto-checkout switch persists and employee endpoint reads the saved 
       return [{ affectedRows: 1 }];
     },
     query: async (sql: string, params: any[] = []) => {
+      if (sql.includes("lff_identity_resolutions")) return [[]];
       if (sql.includes("WHERE user_id=?")) return [values.has(String(params[0])) ? [{ enabled: values.get(String(params[0])) ? 1 : 0 }] : []];
       return [[...values].map(([user_id, enabled]) => ({ user_id, enabled: enabled ? 1 : 0 }))];
     },

@@ -1,3 +1,4 @@
+import { recoverAccountIdentity } from "../services/identity-recovery";
 import type { Express } from "express";
 import { isAutoCheckoutEnabled, listAutoCheckoutPolicies, saveAutoCheckoutPolicy } from "../services/auto-checkout-policy";
 
@@ -29,7 +30,7 @@ export function registerAutoCheckoutPolicyRoutes(app: Express, deps: Record<stri
     }
     try {
       const pool = await deps.getMySqlPool();
-      const canonicalId = /^dolibarr_(\d+)$/i.exec(userId)?.[1] || userId;
+      const canonicalId = (await recoverAccountIdentity(pool, userId)).canonicalId;
       const [dolibarrRows] = /^\d+$/.test(canonicalId)
         ? await pool.query("SELECT rowid FROM nmy5_user WHERE rowid = ? AND statut = 1 LIMIT 1", [canonicalId])
         : [[]];

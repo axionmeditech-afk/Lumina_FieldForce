@@ -4,8 +4,8 @@ import { getFieldHealth } from './api';
 import { routeDistance } from './geo';
 import type { RoutePoint, TrackerSnapshot, TrackerState } from './types';
 import { subscribeToCapturedPoints } from './tracking/capture';
-import { countPending, getActiveSession, getLatestSession, getRoute, getRouteAfter, getState, setSessionCompanyIfMissing } from './tracking/database';
-import { readFieldPermissions, restoreFieldTracker, startFieldTracking, stopFieldTracking } from './tracking/tracker';
+import { countPending, getActiveSession, getLatestSession, getRoute, getRouteAfter, getState } from './tracking/database';
+import { readFieldPermissions, reconcileFieldTracking, stopFieldTracking } from './tracking/tracker';
 import { syncFieldOutbox } from './tracking/sync';
 
 const initialSnapshot: TrackerSnapshot = {
@@ -96,9 +96,7 @@ export function useFieldTracker(employeeId: string | null | undefined, companyId
   useEffect(() => {
     pointsRef.current = [];
     sessionIdRef.current = null;
-    void getActiveSession(employeeId || undefined)
-      .then((session) => session && companyId ? setSessionCompanyIfMissing(session.id, companyId) : undefined)
-      .then(() => restoreFieldTracker(employeeId || undefined))
+    void (employeeId ? reconcileFieldTracking(employeeId) : Promise.resolve(false))
       .catch((error: unknown) => console.warn('Unable to restore field tracking', error))
       .finally(() => {
         void syncFieldOutbox(employeeId || undefined, true).finally(() => refresh(true, true));
@@ -128,7 +126,7 @@ export function useFieldTracker(employeeId: string | null | undefined, companyId
     if (!companyId) throw new Error('Select a workspace before starting field tracking.');
     setBusy(true);
     try {
-      await startFieldTracking(employeeId, companyId);
+      await reconcileFieldTracking(employeeId);
     } finally {
       diagnosticsAtRef.current = 0;
       await refresh(true, true);

@@ -133,6 +133,7 @@ export type LiveEmployee = {
 };
 
 export type FieldSessionKpis = {
+  sessionCount?: number;
   sessionId: string;
   employeeId: string;
   sessionStartedAt: string;
@@ -183,6 +184,8 @@ export type FieldTrackingDaySummary = {
 };
 
 export type FieldTrackingCalendar = {
+  availability?: { date: string; pointCount: number }[];
+  coverage?: HistoryCoverage;
   employeeId: string;
   month: string;
   timezoneOffsetMinutes: number;
@@ -190,9 +193,14 @@ export type FieldTrackingCalendar = {
 };
 
 export type FieldTrackingDaily = {
+  revision?: string;
+  routeUnchanged?: boolean;
+  coverage?: HistoryCoverage;
   date: string;
   attendance: Array<{ type: string; capturedAt: string }>;
   points: RoutePoint[];
   kpis: FieldSessionKpis;
 };
 
+
+export type HistoryCoverage = { complete: boolean; pointLimit: number; returnedRawPoints: number; reason: "point_limit" | "server_version" | null };

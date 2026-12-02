@@ -1,8 +1,8 @@
 import type { AppUser, AttendanceRecord } from "@/lib/types";
 import type * as Location from "expo-location";
-import { restoreFieldTracker, startFieldTracking, stopFieldTracking } from "./tracking/tracker";
+import { reconcileFieldTracking, stopFieldTracking } from "./tracking/tracker";
 import { prepareFieldTrackingForCheckIn as prepareTracker } from "./tracking/tracker";
-import { getActiveSession, getState, setState } from "./tracking/database";
+import { getState, setState } from "./tracking/database";
 import { getMyTrackingPolicy } from "./api";
 import { notifyVisitNavigationCheckout } from "./visit-navigation-lifecycle";
 
@@ -35,12 +35,8 @@ export async function startFieldTrackingForCheckIn(
   record: AttendanceRecord,
   initialLocation?: Location.LocationObject,
 ): Promise<boolean> {
-  if (!canAutoTrackAttendance(user) || record.type !== "checkin" || record.userId !== user.id) return false;
-  if (!(await trackingEnabledFor(user.id))) return false;
-  const companyId = record.companyId || user.companyId;
-  if (!companyId) throw new Error("A workspace is required to start live field tracking.");
-  await startFieldTracking(user.id, companyId, initialLocation);
-  return true;
+  if (!canAutoTrackAttendance(user) || record.type !== "checkin") return false;
+  return reconcileFieldTracking(user.id, record, initialLocation);
 }
 
 export async function stopFieldTrackingForCheckOut(userId: string | null | undefined): Promise<void> {
@@ -54,23 +50,5 @@ export async function restoreFieldTrackingForActiveAttendance(
   active: AttendanceRecord | null,
 ): Promise<void> {
   if (!user?.id || !canAutoTrackAttendance(user)) return;
-  if (!(await trackingEnabledFor(user.id))) {
-    await stopFieldTracking(user.id, false);
-    return;
-  }
-  if (active?.userId !== user.id) {
-    notifyVisitNavigationCheckout();
-    await stopFieldTracking(user.id);
-    return;
-  }
-
-  const existing = await getActiveSession(user.id);
-  if (existing) {
-    await restoreFieldTracker(user.id);
-    return;
-  }
-
-  // Recover an already checked-in employee if the initial tracker start was interrupted.
-  const companyId = active.companyId || user.companyId;
-  if (companyId) await startFieldTracking(user.id, companyId);
+  if (!await reconcileFieldTracking(user.id, active)) notifyVisitNavigationCheckout();
 }

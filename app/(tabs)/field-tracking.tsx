@@ -370,7 +370,7 @@ function humanizeError(error: unknown): string {
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#E9EEF5' },
+  screen: { flex: 1, backgroundColor: '#F6F6F7' },
   searchShell: { position: 'absolute', left: 14, right: 14, flexDirection: 'row', gap: 10, alignItems: 'center' },
   roundButton: { width: 50, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.98)', borderWidth: 1, borderColor: '#D8E0EA', elevation: 5, shadowColor: '#0F172A', shadowOpacity: 0.15, shadowRadius: 12, shadowOffset: { width: 0, height: 5 } },
   searchBox: { flex: 1, height: 54, borderRadius: 27, paddingHorizontal: 16, gap: 10, flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.98)', borderWidth: 1, borderColor: '#D8E0EA', elevation: 5, shadowColor: '#0F172A', shadowOpacity: 0.14, shadowRadius: 12, shadowOffset: { width: 0, height: 5 } },

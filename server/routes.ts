@@ -1,4 +1,16 @@
-import { attendanceConnection, withAttendanceLock } from "./services/attendance-lock";
+import { ensureAccountControlTables, isStoredSessionActive } from './services/account-controls';
+import { ensureAttendanceDeliveryTable, enqueueAttendanceDelivery, resolveAttendanceDeliveryConfig, startAttendanceDeliveryWorker } from "./services/attendance-delivery";
+import { registerIdentityResolutionRoutes } from './routes/identity-resolution.routes';
+import { ensurePushReceiptTable,startPushReceiptWorker } from './services/push-receipts';
+import { closeAttendanceAtShiftCutoff, withCurrentWorkspaceSchedule } from "./services/shift-cutoff";
+import { ensureAttendanceAuditColumns } from "./services/attendance-schema";
+import { persistAttendanceTransition } from "./services/attendance-transition";
+import { reconcileWorkspaceRoster } from "./services/workspace-roster";
+import { migrateAccountPolicies } from "./services/account-policy-migration";
+import { ensureCompanyColumns } from "./services/company-schema";
+import { selectAccountIdentity } from "./services/account-identity";
+import { resolveWorkspaceShiftRoster } from "./services/workspace-shift-roster";
+import { attendanceConnection, attendanceIdentity, getAttendanceIdentity, withAttendanceLock } from "./services/attendance-lock";
 import express, { type Express, type Request, type Response } from "express";
 import type { Pool, PoolConnection } from "mysql2/promise";
 import { createServer, type Server } from "node:http";
@@ -46,8 +58,8 @@ import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts
 import { registerAutoCheckoutPolicyRoutes } from "@/server/routes/auto-checkout-policy.routes";
 import { registerTrackingPolicyRoutes } from "@/server/routes/tracking-policy.routes";
 import { isAutoCheckoutEnabled } from "@/server/services/auto-checkout-policy";
-import { getUserWorkspaceAccess } from "@/server/services/user-workspace-access";
-import { ensureAttendanceShiftTables, normalizeWorkspaceShift, startAttendanceShiftScheduler, workspaceShiftForUser } from "@/server/services/attendance-shifts";
+import { getUserWorkspaceAccess, listUserWorkspaceAccess } from "@/server/services/user-workspace-access";
+import { ensureAttendanceShiftTables, normalizeWorkspaceShift, queueShiftAutoCloseEvent, startAttendanceShiftScheduler } from "@/server/services/attendance-shifts";
 
 
 type AdminWsClientMeta = {
@@ -444,11 +456,12 @@ async function upsertAuthUserInMySql(
   const statutFlag = approvalStatus === "approved" ? 1 : 0;
 
   const [rows] = await conn.query<any[]>(
-    `SELECT rowid, login FROM nmy5_user WHERE email = ? OR login = ? LIMIT 1`,
+    `SELECT rowid, login, email FROM nmy5_user WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ? LIMIT 3`,
     [safeEmail, login]
   );
-  if (rows && rows.length > 0) {
-    const rowid = rows[0].rowid;
+  const existingIdentity = selectAccountIdentity(rows || [], { email: safeEmail });
+  if (existingIdentity) {
+    const rowid = existingIdentity.rowid;
     await conn.execute(
       `UPDATE nmy5_user
        SET login = ?, email = ?, firstname = ?, lastname = ?, admin = ?, employee = ?,
@@ -456,7 +469,7 @@ async function upsertAuthUserInMySql(
            statut = ?, tms = NOW()
        WHERE rowid = ?`,
       [
-        login,
+        String(existingIdentity.login || login),
         safeEmail,
         firstName,
         lastName,
@@ -469,11 +482,13 @@ async function upsertAuthUserInMySql(
         rowid,
       ]
     );
+    await migrateAccountPolicies(conn, String(rowid), normalizedEmail, user.id);
     return;
   }
 
+  let identityCreated = false;
   const insertUser = async (nextLogin: string): Promise<void> => {
-    await conn.execute(
+    const [inserted] = await conn.execute<any>(
       `INSERT INTO nmy5_user (
         login, email, firstname, lastname, pass_crypted, admin, employee, statut, entity,
         office_phone, user_mobile, datec, tms
@@ -491,13 +506,15 @@ async function upsertAuthUserInMySql(
         phone || null,
       ]
     );
+    identityCreated = true;
+    await migrateAccountPolicies(conn, String(inserted.insertId), normalizedEmail, user.id);
   };
 
   try {
     await insertUser(login);
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
-    if (/duplicate|already exists|unique/i.test(message)) {
+    if (!identityCreated && /duplicate|already exists|unique/i.test(message)) {
       const suffix = Date.now().toString(36).slice(-4);
       await insertUser(`${login}_${suffix}`);
       return;
@@ -1457,10 +1474,7 @@ async function ensureAttendanceTable(): Promise<void> {
     "company_id",
     "timestamp",
   ]);
-  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS event_status VARCHAR(48) NOT NULL DEFAULT 'normal' AFTER approval_comment");
-  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS action_source VARCHAR(48) NULL AFTER event_status");
-  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS requires_review TINYINT(1) NOT NULL DEFAULT 0 AFTER action_source");
-  await conn.execute("ALTER TABLE lff_attendance ADD COLUMN IF NOT EXISTS close_reason VARCHAR(255) NULL AFTER requires_review");
+  await ensureAttendanceAuditColumns(conn);
   attendanceTableEnsured = true;
 }
 
@@ -1519,6 +1533,9 @@ async function insertAttendanceInMySql(record: AttendanceRecord): Promise<void> 
   if (!isMySqlStateEnabled()) return;
   await ensureAttendanceTable();
   const conn = attendanceConnection.getStore() || await getMySqlPool();
+  // Attendance IDs identify immutable evidence. Legacy hydration and delayed
+  // retries may add missing records, but must not overwrite a reviewed event.
+  // The dedicated review endpoint updates only approval/audit fields.
   await conn.execute(
     `INSERT INTO lff_attendance (
       id, user_id, user_name, company_id, type, timestamp, timestamp_server, lat, lng,
@@ -1526,32 +1543,7 @@ async function insertAttendanceInMySql(record: AttendanceRecord): Promise<void> 
       photo, approval_status, approval_reviewed_by_id, approval_reviewed_by_name, approval_reviewed_at,
       approval_comment, event_status, action_source, requires_review, close_reason
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON DUPLICATE KEY UPDATE
-      user_id = VALUES(user_id),
-      user_name = VALUES(user_name),
-      company_id = VALUES(company_id),
-      type = VALUES(type),
-      timestamp = VALUES(timestamp),
-      timestamp_server = VALUES(timestamp_server),
-      lat = VALUES(lat),
-      lng = VALUES(lng),
-      geofence_id = VALUES(geofence_id),
-      geofence_name = VALUES(geofence_name),
-      photo_url = VALUES(photo_url),
-      device_id = VALUES(device_id),
-      is_inside_geofence = VALUES(is_inside_geofence),
-      source = VALUES(source),
-      notes = VALUES(notes),
-      photo = VALUES(photo),
-      approval_status = VALUES(approval_status),
-      approval_reviewed_by_id = VALUES(approval_reviewed_by_id),
-      approval_reviewed_by_name = VALUES(approval_reviewed_by_name),
-      approval_reviewed_at = VALUES(approval_reviewed_at),
-      approval_comment = VALUES(approval_comment),
-      event_status = VALUES(event_status),
-      action_source = VALUES(action_source),
-      requires_review = VALUES(requires_review),
-      close_reason = VALUES(close_reason)`,
+    ON DUPLICATE KEY UPDATE id = lff_attendance.id`,
     [
       record.id,
       record.userId,
@@ -1602,15 +1594,17 @@ async function listAttendanceHistoryFromMySql(userId: string, limit = 200): Prom
   if (!isMySqlStateEnabled()) return [];
   await ensureAttendanceTable();
   const conn = attendanceConnection.getStore() || await getMySqlPool();
+  const { aliases } = await getAttendanceIdentity(userId);
+  const identitySlots = aliases.map(() => "?").join(",");
   let [rows] = await conn.query<any[]>(
-    `SELECT * FROM lff_attendance WHERE user_id = ? ORDER BY \`timestamp\` DESC LIMIT ${Math.max(1, Math.min(2000, Math.trunc(limit)))}`,
-    [userId]
+    `SELECT * FROM lff_attendance WHERE user_id IN (${identitySlots}) ORDER BY \`timestamp\` DESC LIMIT ${Math.max(1, Math.min(2000, Math.trunc(limit)))}`,
+    [...aliases]
   );
   if ((!rows || rows.length === 0) && !attendanceLegacyStateHydrated) {
     await hydrateAttendanceFromLegacyStateIfNeeded();
     [rows] = await conn.query<any[]>(
-      `SELECT * FROM lff_attendance WHERE user_id = ? ORDER BY \`timestamp\` DESC LIMIT ${Math.max(1, Math.min(2000, Math.trunc(limit)))}`,
-      [userId]
+      `SELECT * FROM lff_attendance WHERE user_id IN (${identitySlots}) ORDER BY \`timestamp\` DESC LIMIT ${Math.max(1, Math.min(2000, Math.trunc(limit)))}`,
+      [...aliases]
     );
   }
   return rows.map(mapAttendanceRow);
@@ -1625,19 +1619,21 @@ async function listAttendanceForUserDateFromMySql(
   const range = parseDateKeyToUtcRange(dateKey);
   if (!range) return [];
   const conn = attendanceConnection.getStore() || await getMySqlPool();
+  const { aliases } = await getAttendanceIdentity(userId);
+  const identitySlots = aliases.map(() => "?").join(",");
   let [rows] = await conn.query<any[]>(
     `SELECT * FROM lff_attendance
-     WHERE user_id = ? AND \`timestamp\` BETWEEN ? AND ?
+     WHERE user_id IN (${identitySlots}) AND \`timestamp\` BETWEEN ? AND ?
      ORDER BY \`timestamp\` ASC`,
-    [userId, range.start, range.end]
+    [...aliases, range.start, range.end]
   );
   if ((!rows || rows.length === 0) && !attendanceLegacyStateHydrated) {
     await hydrateAttendanceFromLegacyStateIfNeeded();
     [rows] = await conn.query<any[]>(
       `SELECT * FROM lff_attendance
-       WHERE user_id = ? AND \`timestamp\` BETWEEN ? AND ?
+       WHERE user_id IN (${identitySlots}) AND \`timestamp\` BETWEEN ? AND ?
        ORDER BY \`timestamp\` ASC`,
-      [userId, range.start, range.end]
+      [...aliases, range.start, range.end]
     );
   }
   return rows.map(mapAttendanceRow);
@@ -1649,19 +1645,21 @@ async function listAttendanceTodayFromMySql(userId: string): Promise<AttendanceR
   const range = parseDateKeyToUtcRange(toMumbaiDateKey(new Date()));
   if (!range) return [];
   const conn = attendanceConnection.getStore() || await getMySqlPool();
+  const { aliases } = await getAttendanceIdentity(userId);
+  const identitySlots = aliases.map(() => "?").join(",");
   let [rows] = await conn.query<any[]>(
     `SELECT * FROM lff_attendance
-     WHERE user_id = ? AND \`timestamp\` BETWEEN ? AND ?
+     WHERE user_id IN (${identitySlots}) AND \`timestamp\` BETWEEN ? AND ?
      ORDER BY \`timestamp\` DESC`,
-    [userId, range.start, range.end]
+    [...aliases, range.start, range.end]
   );
   if ((!rows || rows.length === 0) && !attendanceLegacyStateHydrated) {
     await hydrateAttendanceFromLegacyStateIfNeeded();
     [rows] = await conn.query<any[]>(
       `SELECT * FROM lff_attendance
-       WHERE user_id = ? AND \`timestamp\` BETWEEN ? AND ?
+       WHERE user_id IN (${identitySlots}) AND \`timestamp\` BETWEEN ? AND ?
        ORDER BY \`timestamp\` DESC`,
-      [userId, range.start, range.end]
+      [...aliases, range.start, range.end]
     );
   }
   return rows.map(mapAttendanceRow);
@@ -1715,31 +1713,33 @@ async function findActiveAttendanceInMySql(userId: string): Promise<AttendanceRe
   if (!isMySqlStateEnabled()) return null;
   await ensureAttendanceTable();
   const conn = attendanceConnection.getStore() || await getMySqlPool();
+  const { aliases } = await getAttendanceIdentity(userId);
+  const identitySlots = aliases.map(() => "?").join(",");
   let [checkInRows] = await conn.query<any[]>(
     `SELECT * FROM lff_attendance
-     WHERE user_id = ? AND type = 'checkin'
+     WHERE user_id IN (${identitySlots}) AND type = 'checkin'
      ORDER BY \`timestamp\` DESC
      LIMIT 1`,
-    [userId]
+    [...aliases]
   );
   if ((!checkInRows || checkInRows.length === 0) && !attendanceLegacyStateHydrated) {
     await hydrateAttendanceFromLegacyStateIfNeeded();
     [checkInRows] = await conn.query<any[]>(
       `SELECT * FROM lff_attendance
-       WHERE user_id = ? AND type = 'checkin'
+       WHERE user_id IN (${identitySlots}) AND type = 'checkin'
        ORDER BY \`timestamp\` DESC
        LIMIT 1`,
-      [userId]
+      [...aliases]
     );
   }
   if (!checkInRows || checkInRows.length === 0) return null;
   const latestCheckIn = mapAttendanceRow(checkInRows[0]);
   const [checkoutRows] = await conn.query<any[]>(
     `SELECT id FROM lff_attendance
-     WHERE user_id = ? AND type = 'checkout' AND \`timestamp\` >= ?
+     WHERE user_id IN (${identitySlots}) AND (? IS NULL OR company_id = ? OR company_id IS NULL) AND type = 'checkout' AND \`timestamp\` >= ?
      ORDER BY \`timestamp\` DESC
      LIMIT 1`,
-    [userId, toSqlTimestamp(latestCheckIn.timestamp)]
+    [...aliases, latestCheckIn.companyId || null, latestCheckIn.companyId || null, toSqlTimestamp(latestCheckIn.timestamp)]
   );
   return checkoutRows && checkoutRows.length > 0 ? null : latestCheckIn;
 }
@@ -2148,15 +2148,14 @@ async function ensureCompaniesTableInMySql(): Promise<void> {
       UNIQUE KEY uq_lff_companies_name (name)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
   );
-  try { await conn.execute("ALTER TABLE lff_companies ADD COLUMN weekend_days VARCHAR(255) DEFAULT '[0]'"); } catch(e) {}
-  await conn.execute("ALTER TABLE lff_companies ADD COLUMN IF NOT EXISTS attendance_shift_json TEXT NULL");
+  await ensureCompanyColumns(conn);
   companiesTableEnsured = true;
 }
 
-async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<CompanyProfile> {
+async function upsertCompanyProfileInMySql(profile: CompanyProfile, connection?: PoolConnection): Promise<CompanyProfile> {
   if (!isMySqlStateEnabled()) return profile;
   await ensureCompaniesTableInMySql();
-  const conn = await getMySqlPool();
+  const conn = connection || await getMySqlPool();
   const normalized = normalizeCompanyProfilePayload(profile);
   await conn.execute(
     `INSERT INTO lff_companies (
@@ -2201,6 +2200,22 @@ async function upsertCompanyProfileInMySql(profile: CompanyProfile): Promise<Com
     throw new Error("Workspace shift settings did not persist. Please retry after updating the server.");
   }
   return saved;
+}
+
+async function updateCompanyProfileInMySql(id: string, patch: Partial<CompanyProfile>): Promise<CompanyProfile | null> {
+  await ensureCompaniesTableInMySql();
+  const conn = await (await getMySqlPool()).getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query<any[]>("SELECT * FROM lff_companies WHERE id=? FOR UPDATE",[id]);
+    if (!rows.length) { await conn.rollback(); return null; }
+    const current = companyProfileFromRow(rows[0]);
+    const updated = await upsertCompanyProfileInMySql(normalizeCompanyProfilePayload({
+      ...current,...patch,id:current.id,createdAt:current.createdAt,updatedAt:new Date().toISOString(),
+    }),conn);
+    await conn.commit(); return updated;
+  } catch (error) { await conn.rollback(); throw error; }
+  finally { conn.release(); }
 }
 
 async function migrateLegacyCompaniesStateToMySql(): Promise<void> {
@@ -2290,13 +2305,10 @@ async function listEmployeesFromMySql(): Promise<unknown[]> {
             office_phone, user_mobile, datec
      FROM nmy5_user`
   );
-  const dolibarrUserByEmail = new Map<string, any>();
-  const dolibarrUserByLogin = new Map<string, any>();
+  const dolibarrUserByEmail = new Map<string, any[]>();
   for (const row of userRows || []) {
     const email = normalizeEmail(String(row.email || ""));
-    const login = normalizeLoginKey(String(row.login || ""));
-    if (email) dolibarrUserByEmail.set(email, row);
-    if (login) dolibarrUserByLogin.set(login, row);
+    if (email) dolibarrUserByEmail.set(email, [...dolibarrUserByEmail.get(email) || [], row]);
   }
 
   const requests = await listAccessRequestsFromMySql("approved");
@@ -2304,8 +2316,7 @@ async function listEmployeesFromMySql(): Promise<unknown[]> {
     const assignedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
     if (!assignedCompanyIds.length) continue;
     const email = normalizeEmail(request.email || "");
-    const login = normalizeLoginKey(email.split("@")[0] || "");
-    const dolibarrUser = (email && dolibarrUserByEmail.get(email)) || (login && dolibarrUserByLogin.get(login)) || null;
+    const dolibarrUser = selectAccountIdentity(dolibarrUserByEmail.get(email) || [], { email });
     const firstName = normalizeWhitespace(String(dolibarrUser?.firstname || ""));
     const lastName = normalizeWhitespace(String(dolibarrUser?.lastname || ""));
     const displayName =
@@ -2360,7 +2371,38 @@ async function listEmployeesFromMySql(): Promise<unknown[]> {
     }
   }
 
-  return Array.from(byScope.values());
+  const [appRows] = await conn.query<any[]>(
+    "SELECT id, email, name, role, company_id, company_ids_json FROM lff_users WHERE approval_status='approved'",
+  ).catch((error: unknown): [any[]] => {
+    if ((error as { code?: string }).code === "ER_NO_SUCH_TABLE") return [[]];
+    throw error;
+  });
+  const accounts = new Map<string, { id: string; email: string; name: string; role: string; companyId?: string; active?: boolean }>();
+  for (const row of appRows) {
+    const match = selectAccountIdentity(userRows, { email: normalizeEmail(row.email || "") });
+    const id = String(match?.rowid || row.id);
+    accounts.set(id, { id, email: normalizeEmail(row.email || ""), name: String(row.name || ""),
+      role: normalizeRole(row.role), companyId: String(row.company_id || ""), active: !match || Number(match.statut) === 1 });
+  }
+  for (const row of userRows) {
+    const id = String(row.rowid);
+    const previous = accounts.get(id);
+    const job = String(row.job || "").toLowerCase();
+    const role = Number(row.admin) === 1 ? "admin" : job.includes("manager") ? "manager"
+      : job.includes("hr") ? "hr" : job.includes("sales") || job.includes("on field") ? "salesperson" : "employee";
+    accounts.set(id, { ...previous, id, email: normalizeEmail(row.email || ""),
+      name: normalizeWhitespace(`${row.firstname || ""} ${row.lastname || ""}`) || previous?.name || String(row.login || ""),
+      role, active: Number(row.statut) === 1 });
+  }
+  const appRoster = appRows.flatMap((row) => {
+    const ids = normalizeCompanyIds([...(Array.isArray(parseJsonText(row.company_ids_json || "[]")) ? parseJsonText(row.company_ids_json || "[]") as string[] : []), row.company_id]);
+    return (ids.length ? ids : [""]).map((companyId: string) => ({ id: String(row.id), email: String(row.email || ""), name: String(row.name || ""), role: normalizeRole(row.role), companyId }));
+  });
+  const savedAccess = await listUserWorkspaceAccess(conn);
+  return reconcileWorkspaceRoster(
+    [...Array.from(byScope.values()) as { id: string; email?: string; companyId?: string }[], ...appRoster],
+    Array.from(accounts.values()), savedAccess, companies,
+  );
 }
 
 function isLegacyCompanyIdForRehome(value: unknown, validCompanyIds: Set<string>): boolean {
@@ -3175,10 +3217,16 @@ function createAuthToken(user: AppUser, deviceId: string): string {
 }
 
 async function issueDeviceScopedAuthToken(user: AppUser, deviceId: string): Promise<string> {
-  await ensureSingleDeviceSessionAllowed(user, deviceId);
-  const token = createAuthToken(user, deviceId);
-  await upsertActiveAuthSession(user, deviceId, token);
-  return token;
+  if (isMySqlStateEnabled()) {
+    await ensureAuthSessionsTableInMySql();
+    await ensureAccountControlTables(await getMySqlPool());
+  }
+  return withAttendanceLock(user.id, async () => {
+    await ensureSingleDeviceSessionAllowed(user, deviceId);
+    const token = createAuthToken(user, deviceId);
+    await upsertActiveAuthSession(user, deviceId, token);
+    return token;
+  });
 }
 
 function buildLoginFromEmailAndName(email: string, name: string): string {
@@ -3294,7 +3342,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     ensureCompaniesTableInMySql,
     getMySqlPool,
     companyProfileFromRow,
-    upsertCompanyProfileInMySql,
+    upsertCompanyProfileInMySql, updateCompanyProfileInMySql,
     normalizeCompanyProfilePayload,
     getCompanyIdFromName,
     randomUUID,
@@ -3436,9 +3484,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerTrackingPolicyRoutes(app, { requireAuth, requireRoles, getMySqlPool, listEmployeesFromMySql });
 
   registerAttendanceActionRoutes(app, {
+    getLockedWorkspaceAccess: async (userId: string) => {
+      const { canonicalId } = await getAttendanceIdentity(userId);
+      return getUserWorkspaceAccess((attendanceConnection.getStore() || await getMySqlPool()) as Pool, canonicalId);
+    },
     getMySqlPool,
     getGeofenceById,
-    withAttendanceLock, getAttendanceByIdFromMySql, getRequestUser, normalizeCompanyIds, prepareAttendance: ensureAttendanceTable,
+    withAttendanceLock, getAttendanceIdentity, getAttendanceByIdFromMySql, getRequestUser, normalizeCompanyIds,
+    durableAttendanceDelivery: isMySqlStateEnabled(),
+    prepareAttendance: async () => { await ensureAttendanceTable(); await ensureAttendanceDeliveryTable(await getMySqlPool()); },
+    persistAttendanceTransition: (records: AttendanceRecord[]) => {
+      const connection = attendanceConnection.getStore();
+      if (!connection) throw new Error("Attendance lock is required.");
+      return persistAttendanceTransition(records, connection, async record => {
+        await insertAttendanceInMySql(record);
+        await enqueueAttendanceDelivery(connection,record);
+      });
+    },
     requireAuth,
     parseCheckPayload,
     ensureUserMatch,
@@ -3473,10 +3535,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
   registerAttendanceRoutes(app, {
     getMySqlPool,
     getAttendanceByIdFromMySql,
-    syncApprovedAttendance: async (record: AttendanceRecord) => {
-      const config = await resolveDolibarrConfigForUser(record.userId);
-      await syncAttendanceWithDolibarr(record, config);
-    },
     broadcastAttendanceUpdate,
     findActiveAttendanceInMySql,
     requireAuth,
@@ -3495,7 +3553,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     defaultCompanyId: DEFAULT_COMPANY_ID,
   });
 
+  registerIdentityResolutionRoutes(app,{ requireAuth,getMySqlPool });
   registerUserRoutes(app, {
+    withAttendanceLock, getAttendanceIdentity, prepareAttendance: ensureAttendanceTable,
     getMySqlPool,
     requireAuth,
     requireRoles,
@@ -3525,42 +3585,77 @@ export async function registerRoutes(app: Express): Promise<Server> {
   if (isMySqlStateEnabled()) {
     await ensureAttendanceTable();
     await ensureAttendanceShiftTables(await getMySqlPool());
+    await ensureAuthSessionsTableInMySql();
+    await ensureAccountControlTables(await getMySqlPool());
   }
 
   const httpServer = createServer(app);
+  if (isMySqlStateEnabled()) {
+    const deliveryPool = await getMySqlPool();
+    await ensurePushReceiptTable(deliveryPool);
+    httpServer.once('close',startPushReceiptWorker(deliveryPool));
+    await ensureAttendanceDeliveryTable(deliveryPool);
+    const stopDelivery = startAttendanceDeliveryWorker(deliveryPool, {
+      read: getAttendanceByIdFromMySql,
+      config: (record,expectedOwner) => resolveAttendanceDeliveryConfig(record, {
+        expectedOwner,
+        identity: getAttendanceIdentity,
+        configForUser: id => storage.getDolibarrConfigForUser(id),
+        fallback: { enabled: true, endpoint: DOLIBARR_ENV_ENDPOINT, apiKey: DOLIBARR_ENV_API_KEY },
+      }),
+    });
+    httpServer.once("close",stopDelivery);
+  }
   const stopShiftScheduler = isMySqlStateEnabled()
     ? startAttendanceShiftScheduler(await getMySqlPool(), async () => {
         const [companies, employeeRows] = await Promise.all([listCompanyProfilesFromMySqlRaw(), listEmployeesFromMySql()]);
-        const settingsByCompany = new Map(companies.map((profile) => [profile.id, normalizeWorkspaceShift(profile.attendanceShift)]));
-        return employeeRows.flatMap((value) => {
-          const employee = value as Record<string, unknown>;
-          const companyId = String(employee.companyId || "").trim();
-          const userId = String(employee.id || "").trim();
-          const settings = settingsByCompany.get(companyId);
-          if (!companyId || !userId || !settings?.active || employee.role === "admin") return [];
-          return [workspaceShiftForUser(companyId, userId, String(employee.name || "Employee"), settings)];
-        });
-      }, async (shift, date, cutoff, activeId) => {
-        return withAttendanceLock(shift.userId, async () => {
-          if (!await isAutoCheckoutEnabled(await getMySqlPool(), shift.userId)) return null;
-          const active = await findActiveAttendanceInMySql(shift.userId);
-          if (!active || active.id !== activeId || active.companyId !== shift.companyId || Date.parse(active.timestamp) > cutoff.getTime()) return null;
-          const timestamp = cutoff.toISOString();
-          const id = createHash("sha256").update(`shift-auto-close:${active.id}:${date}`).digest("hex");
-          const reason = `Missing employee checkout. Shift cutoff ${timestamp}; closed by server at ${new Date().toISOString()}.`;
-          const record: AttendanceRecord = {
-            id, userId: active.userId, userName: active.userName, companyId: active.companyId,
-            type: "checkout", timestamp, timestampServer: new Date().toISOString(),
-            location: active.location, geofenceId: active.geofenceId, geofenceName: active.geofenceName,
-            deviceId: active.deviceId, isInsideGeofence: false, source: "manual", notes: reason,
-            approvalStatus: "pending", eventStatus: "auto_closed_needs_review", actionSource: "shift_cutoff",
-            requiresReview: true, closeReason: reason,
-          };
+        const [activeRows] = await (await getMySqlPool()).query<any[]>(
+          `SELECT a.user_id, a.company_id, a.user_name FROM lff_attendance a
+           WHERE a.type='checkin' AND NOT EXISTS (
+             SELECT 1 FROM lff_attendance newer
+             WHERE newer.user_id=a.user_id AND
+               (newer.timestamp>a.timestamp OR (newer.timestamp=a.timestamp AND newer.type='checkout'))
+           )`,
+        );
+        const identities = new Map<string, Awaited<ReturnType<typeof getAttendanceIdentity>>>();
+        const identityFor = async (id: string) => {
+          if (identities.has(id)) return identities.get(id)!;
+          const identity = await getAttendanceIdentity(id);
+          for (const alias of identity.aliases) identities.set(alias, identity);
+          return identity;
+        };
+        const activeByOwner = new Map<string, { user_id: string; company_id: string; user_name: string }>();
+        const checkedOwners = new Set<string>();
+        for (const row of activeRows) {
+          const identity = await identityFor(String(row.user_id));
+          if (checkedOwners.has(identity.canonicalId)) continue;
+          checkedOwners.add(identity.canonicalId);
+          const active = await attendanceIdentity.run(identity, () => findActiveAttendanceInMySql(identity.canonicalId));
+          if (active?.companyId) activeByOwner.set(identity.canonicalId, { user_id: identity.canonicalId, company_id: active.companyId, user_name: active.userName });
+        }
+        const members = [];
+        for (const member of employeeRows as Record<string, unknown>[]) {
+          const identity = await identityFor(String(member.id));
+          members.push({ ...member, id: identity.canonicalId });
+        }
+        const shifts = resolveWorkspaceShiftRoster(companies, members, [...activeByOwner.values()]);
+        return shifts.map((shift) => ({ ...shift, identityAliases: identities.get(shift.userId)?.aliases }));
+      }, (shift, date, cutoff, activeId) => closeAttendanceAtShiftCutoff({
+        withLock: withAttendanceLock,
+        withCurrentSchedule: work => {
+          const conn = attendanceConnection.getStore();
+          if (!conn) throw new Error("Attendance lock is required.");
+          return withCurrentWorkspaceSchedule(conn,shift,date,cutoff,work);
+        },
+        enabled: async (id) => isAutoCheckoutEnabled(await getMySqlPool(), id),
+        findActive: findActiveAttendanceInMySql, insert: async record => {
+          const conn = attendanceConnection.getStore();
+          if (!conn) throw new Error('Attendance lock is required.');
           await insertAttendanceInMySql(record);
-          try { broadcastAttendanceUpdate(record); } catch { /* saved already */ }
-          return record;
-        });
-      })
+          await queueShiftAutoCloseEvent(conn,shift,date,cutoff,activeId);
+        },
+        broadcast: broadcastAttendanceUpdate,
+      }, shift, date, cutoff, activeId))
     : () => undefined;
   httpServer.once("close", stopShiftScheduler);
   const wss = new WebSocketServer({ noServer: true });
@@ -3580,7 +3675,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // JWT token verify karein
         const payload = await verifyJwt(token);
         // Sirf admin, HR aur manager ko WebSocket connect karne ki permission.
-        if (!payload || (payload.role !== "admin" && payload.role !== "manager" && payload.role !== "hr")) {
+        if (!payload || (isMySqlStateEnabled() && !await isStoredSessionActive(await getMySqlPool(), payload, token)) || (payload.role !== "admin" && payload.role !== "manager" && payload.role !== "hr")) {
           socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
           socket.destroy();
           return;
@@ -3588,7 +3683,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
         const companyId = await resolveAuthPayloadCompanyId(payload);
         wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit("connection", ws, request, payload, companyId);
+          wss.emit("connection", ws, request, payload, companyId, token);
         });
       } else {
         socket.destroy();
@@ -3599,13 +3694,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  wss.on("connection", (ws: WebSocket, _request: import("node:http").IncomingMessage, payload: any, companyId?: string | null) => {
+  wss.on("connection", (ws: WebSocket, _request: import("node:http").IncomingMessage, payload: any, companyId?: string | null, sessionToken?: string) => {
     adminWsClients.set(ws, {
       userId: normalizeWhitespace(payload?.sub || ""),
       role: normalizeWhitespace(payload?.role || ""),
       companyId: normalizeWhitespace(companyId || "") || null,
     });
 
+    let checkingSession = false;
+    const sessionInterval = setInterval(async () => {
+      if (checkingSession || !isMySqlStateEnabled()) return;
+      checkingSession = true;
+      try {
+        if (!sessionToken || !verifyJwt(sessionToken) || !await isStoredSessionActive(await getMySqlPool(), payload, sessionToken)) ws.close(1008, 'Session ended');
+      } catch { ws.close(1013, 'Session verification unavailable'); }
+      finally { checkingSession = false; }
+    }, 15000);
     let isAlive = true;
     ws.on("pong", () => { isAlive = true; });
     
@@ -3617,6 +3721,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     ws.on("close", () => {
       clearInterval(pingInterval);
+      clearInterval(sessionInterval);
       adminWsClients.delete(ws);
     });
 

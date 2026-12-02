@@ -1060,13 +1060,14 @@ export async function getUsersRemote(options?: { companyId?: string | null; allC
   if (options?.companyId) params.set("companyId", options.companyId);
   if (options?.allCompanies) params.set("allCompanies", "1");
   const query = params.toString();
-  const data = await fetchJson<{ items?: DolibarrUser[] }>(`/users${query ? `?${query}` : ""}`, { method: "GET" });
+  const data = await fetchJson<{ items?: DolibarrUser[] }>(`/users${query ? `?${query}` : ""}`, { method: "GET", cache: "no-store" });
   return Array.isArray(data.items) ? data.items : [];
 }
 
 export async function deleteUserRemote(
   userId: string,
   payload?: {
+    requestId?: string;
     email?: string | null;
     login?: string | null;
     companyId?: string | null;
@@ -1076,6 +1077,7 @@ export async function deleteUserRemote(
   return fetchJson(`/users/${encodeURIComponent(userId)}`, {
     method: "DELETE",
     body: JSON.stringify({
+      requestId: payload?.requestId,
       email: payload?.email || undefined,
       login: payload?.login || undefined,
       companyId: payload?.companyId || undefined,
@@ -1087,6 +1089,7 @@ export async function deleteUserRemote(
 export async function resetUserSessionRemote(
   userId: string,
   payload?: {
+    requestId?: string;
     email?: string | null;
     login?: string | null;
     name?: string | null;
@@ -1095,6 +1098,7 @@ export async function resetUserSessionRemote(
   return fetchJson(`/users/${encodeURIComponent(userId)}/reset-session`, {
     method: "POST",
     body: JSON.stringify({
+      requestId: payload?.requestId,
       email: payload?.email || undefined,
       login: payload?.login || undefined,
       name: payload?.name || undefined,
@@ -1110,8 +1114,10 @@ export async function updateUserAccessRemote(
     name?: string | null;
     role: UserRole;
     companyIds: string[];
+    autoCheckoutEnabled: boolean;
+    trackingEnabled: boolean;
   }
-): Promise<{ ok: boolean; user?: DolibarrUser }> {
+): Promise<{ ok: boolean; warning?: string; user?: DolibarrUser & { autoCheckoutEnabled?: boolean; trackingEnabled?: boolean } }> {
   return fetchJson(`/users/${encodeURIComponent(userId)}/access`, {
     method: "PATCH",
     body: JSON.stringify(payload),
@@ -1168,4 +1174,33 @@ export async function getMyAttendanceShiftRemote(): Promise<AttendanceShift | nu
 
 export async function getCompanyAttendanceMonth(companyId: string | undefined, month: string, allCompanies = false): Promise<AttendanceRecord[]> {
   return fetchJsonWithTimeout(`/attendance/company/today?month=${encodeURIComponent(month)}${companyId ? `&company_id=${encodeURIComponent(companyId)}` : ""}${allCompanies ? "&allCompanies=1" : ""}`, { method: "GET", skipGlobalLoading: true }, 30000);
+}
+
+export type AttendanceDeliveryStatus = {
+  counts: Record<string, number>;
+  items: { attendanceId: string; companyId: string | null; userId: string; status: string; attempts: number; reason: string | null }[];
+};
+export function getAttendanceDeliveryStatus(attendanceId?:string): Promise<AttendanceDeliveryStatus> {
+  return fetchJsonWithTimeout('/attendance/delivery'+(attendanceId ? '?attendanceId='+encodeURIComponent(attendanceId) : ''), { method: 'GET', skipGlobalLoading: true, cache: 'no-store' }, 12000);
+}
+
+export type AttendanceDeliveryDecision = { requestId:string; expectedAttempts:number; action:'confirm_received' | 'retry_not_received'; evidenceReference:string; reason:string; confirmed:true };
+export function reconcileAttendanceDeliveryRemote(id:string,decision:AttendanceDeliveryDecision): Promise<{ status:string;replayed:boolean;requestId:string }> {
+  return fetchJsonWithTimeout(`/attendance/delivery/${encodeURIComponent(id)}/reconcile`,{ method:'POST',skipGlobalLoading:true,body:JSON.stringify(decision) },15000);
+}
+export type AttendanceDeliveryAudit = { requestId:string;actorId:string;action:string;evidenceReference:string;reason:string;createdAt:string };
+export function getAttendanceDeliveryHistory(id:string): Promise<{ items:AttendanceDeliveryAudit[] }> {
+  return fetchJsonWithTimeout(`/attendance/delivery/${encodeURIComponent(id)}/history`,{ method:'GET',skipGlobalLoading:true,cache:'no-store' },12000);
+}
+
+export type IdentityResolutionPreview={ sourceId:string;email:string;evidenceHash:string;current:{ canonicalId:string;decisionId:string;evidenceHash:string }|null;
+  candidates:{ id:string;email:string }[];history:{ requestId:string;canonicalId:string;actorId:string;evidenceReference:string;reason:string;createdAt:string }[] };
+export function previewIdentityResolutionRemote(sourceId:string):Promise<IdentityResolutionPreview> {
+  return fetchJsonWithTimeout('/admin/identity-resolution/'+encodeURIComponent(sourceId),{ method:'GET',skipGlobalLoading:true,cache:'no-store' },15000);
+}
+export function saveIdentityResolutionRemote(input:{ requestId:string;sourceId:string;canonicalId:string;evidenceHash:string;expectedDecisionId:string|null;evidenceReference:string;reason:string;confirmed:true }):Promise<{ canonicalId:string;replayed:boolean }> {
+  return fetchJsonWithTimeout('/admin/identity-resolution',{ method:'POST',body:JSON.stringify(input),skipGlobalLoading:true },20000);
+}
+export function getPushReceiptStatusRemote():Promise<{ counts:Record<string,number>;windowDays:number }> {
+  return fetchJsonWithTimeout('/notifications/receipts/status',{ method:'GET',skipGlobalLoading:true,cache:'no-store' },12000);
 }

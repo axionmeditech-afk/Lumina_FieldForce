@@ -1,9 +1,10 @@
 import { getApiBaseUrlCandidates } from '@/lib/attendance-api';
-import { getApiToken } from '@/lib/storage';
+import { getApiToken, getApiTokenForUser } from '@/lib/storage';
 import type { Coordinate, FieldSessionKpis, PlaceSearchResult, RoutePlan, RoutePoint, TrackingRuntimeState, TrackingSamplingProfile, TrackingSession } from './types';
 import type { VisitLocationEvidence } from './visit-policy';
 
 type RequestOptions = RequestInit & {
+  employeeId?: string;
   timeoutMs?: number;
   retryAcrossBases?: boolean;
   retryNotFoundAcrossBases?: boolean;
@@ -39,11 +40,11 @@ export type VisitEvidenceLocation = VisitLocationEvidence;
 export type VisitEvidencePayload = { samples: VisitEvidenceLocation[] };
 
 async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const token = await getApiToken();
+  const token = options.employeeId ? await getApiTokenForUser(options.employeeId) : await getApiToken();
   if (!token) throw new Error('Please sign in again to use field tracking.');
   const bases = await getApiBaseUrlCandidates();
   if (!bases.length) throw new Error('Backend is not configured.');
-  const { timeoutMs = 12_000, retryAcrossBases = false, retryNotFoundAcrossBases = false, ...requestInit } = options;
+  const { employeeId: _employeeId, timeoutMs = 12_000, retryAcrossBases = false, retryNotFoundAcrossBases = false, ...requestInit } = options;
   const method = (requestInit.method || 'GET').toUpperCase();
   const candidates = ['GET', 'HEAD'].includes(method) || retryAcrossBases ? bases : bases.slice(0, 1);
   const deadline = Date.now() + timeoutMs;
@@ -151,15 +152,22 @@ export async function fetchFieldSessionKpis(sessionId: string): Promise<FieldSes
   return requestJson(`/field-tracking/sessions/${encodeURIComponent(sessionId)}/kpis`, { timeoutMs: 10_000 });
 }
 
-export async function uploadFieldPoints(session: TrackingSession, points: RoutePoint[]): Promise<{
+export async function getMyTrackingIdentity(employeeId: string): Promise<{ aliases: string[] }> {
+  return requestJson('/field-tracking/outbox/identity', { employeeId, timeoutMs: 8_000 });
+}
+
+export async function uploadFieldPoints(session: TrackingSession, points: RoutePoint[], authenticatedEmployeeId?: string): Promise<{
   accepted: { pointId: string }[];
   rejected: { pointId?: string; reason?: string }[];
   committedAt: string;
 }> {
   return requestJson('/field-tracking/locations/batch', {
     method: 'POST',
+    employeeId: authenticatedEmployeeId ?? session.employeeId,
     body: JSON.stringify({
+      recoverHistoricalIdentity: authenticatedEmployeeId != null,
       sessionId: session.id,
+      employeeId: session.employeeId,
       companyId: session.companyId,
       sessionStartedAt: session.startedAt,
       points,
@@ -167,10 +175,21 @@ export async function uploadFieldPoints(session: TrackingSession, points: RouteP
   });
 }
 
-export function completeFieldSession(sessionId: string, endedAt: string): Promise<{ ok: boolean }> {
+export type TrackingRestorationContext = {
+  aliases: string[];
+  enabled: boolean;
+  active: { id: string; userId: string; companyId?: string | null; timestamp: string } | null;
+};
+
+export function getTrackingRestorationContext(employeeId: string): Promise<TrackingRestorationContext> {
+  return requestJson('/field-tracking/restoration', { employeeId, timeoutMs: 8_000 });
+}
+
+export function completeFieldSession(sessionId: string, endedAt: string, employeeId: string): Promise<{ ok: boolean }> {
   return requestJson(`/field-tracking/sessions/${encodeURIComponent(sessionId)}/complete`, {
     method: 'POST',
-    body: JSON.stringify({ endedAt }),
+    employeeId,
+    body: JSON.stringify({ endedAt, recoverHistoricalIdentity: true }),
   });
 }
 
@@ -185,6 +204,7 @@ export async function getFieldVisitAssignments(options?: { companyId?: string | 
 
 export function sendFieldTrackingHeartbeat(input: {
   sessionId: string;
+  employeeId: string;
   companyId: string;
   runtimeState: TrackingRuntimeState;
   pendingPoints: number;
@@ -192,9 +212,10 @@ export function sendFieldTrackingHeartbeat(input: {
   accuracy: number | null;
   lastError: string | null;
   samplingProfile: TrackingSamplingProfile;
-}): Promise<{ ok: boolean; trackingEnabled?: boolean; receivedAt: string }> {
+}, authenticatedEmployeeId = input.employeeId): Promise<{ ok: boolean; trackingEnabled?: boolean; receivedAt: string }> {
   return requestJson('/field-tracking/heartbeat', {
     method: 'POST',
+    employeeId: authenticatedEmployeeId,
     timeoutMs: 8_000,
     retryAcrossBases: true,
     retryNotFoundAcrossBases: true,

@@ -1,3 +1,4 @@
+import { reminderOwner, shiftReminderKey } from "./shift-reminder-key";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
 import { Platform } from "react-native";
@@ -8,7 +9,7 @@ import {
   ensureAttendanceNotificationPermission,
   getNotificationsModule,
 } from "@/lib/attendance-notifications";
-import { getApiToken, getOrCreateDeviceId } from "@/lib/storage";
+import { getApiToken, getCurrentUser, getOrCreateDeviceId } from "@/lib/storage";
 
 const EMPLOYEE_ALERTS_CHANNEL = "employee_alerts";
 const PUSH_REGISTRATION_KEY = "@lumina_employee_push_registration_v1";
@@ -23,6 +24,33 @@ type StoredRegistration = {
 };
 
 let registrationInFlight: Promise<boolean> | null = null;
+let shiftReminderRevision = 0;
+let shiftReminderChanges: Promise<void> = Promise.resolve();
+
+function changeShiftReminders(action: () => Promise<void>): Promise<void> {
+  const result = shiftReminderChanges.then(action);
+  // A native notification failure must not prevent a later cancellation/retry.
+  shiftReminderChanges = result.catch(() => undefined);
+  return result;
+}
+
+async function cancelShiftReminders(notifications: NonNullable<Awaited<ReturnType<typeof getNotificationsModule>>>): Promise<void> {
+  const results = await Promise.allSettled([
+    notifications.cancelScheduledNotificationAsync(LOCAL_SHIFT_CHECKIN_ID),
+    notifications.cancelScheduledNotificationAsync(LOCAL_SHIFT_CHECKOUT_ID),
+  ]);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+}
+
+/** Invalidate in-flight refreshes before retiring notifications for a signed-out account. */
+export function clearLocalShiftReminders(): Promise<void> {
+  shiftReminderRevision++;
+  return changeShiftReminders(async () => {
+    const notifications = await getNotificationsModule();
+    if (notifications) await cancelShiftReminders(notifications);
+  });
+}
 
 async function authenticatedRequest(path: string, init: RequestInit): Promise<Response> {
   const token = await getApiToken();
@@ -71,44 +99,63 @@ export async function ensureEmployeeNotificationChannel(): Promise<void> {
 }
 
 export async function refreshLocalShiftReminders(): Promise<void> {
+  const revision = ++shiftReminderRevision;
+  const [owner, token] = await Promise.all([getCurrentUser(), getApiToken()]);
+  if (revision !== shiftReminderRevision) return;
+  if (!owner?.id || !token) { await clearLocalShiftReminders(); return; }
   const notifications = await getNotificationsModule();
   if (!notifications || !(await ensureAttendanceNotificationPermission(false))) return;
   await ensureEmployeeNotificationChannel();
   const [shift, status] = await Promise.all([getMyAttendanceShiftRemote(), getAttendanceStatus()]);
-  await Promise.all([
-    notifications.cancelScheduledNotificationAsync(LOCAL_SHIFT_CHECKIN_ID).catch(() => undefined),
-    notifications.cancelScheduledNotificationAsync(LOCAL_SHIFT_CHECKOUT_ID).catch(() => undefined),
-  ]);
-  if (!shift?.active) return;
-  const now = new Date();
-  const ist = new Date(now.getTime() + 330 * 60_000);
-  const todayIsWorkingDay = shift.workingDays.includes(ist.getUTCDay());
-  const makeTarget = (time: string, extraMinutes: number) => {
-    const [hour, minute] = time.split(":").map(Number);
-    return new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), hour, minute + extraMinutes) - 330 * 60_000);
-  };
-  const hasCheckIn = status.records.some((record) => record.type === "checkin");
-  const checkInTarget = makeTarget(shift.startTime, shift.checkInReminderMinutes);
-  if (todayIsWorkingDay && !status.active && !hasCheckIn && checkInTarget.getTime() > now.getTime()) {
-    await notifications.scheduleNotificationAsync({
-      identifier: LOCAL_SHIFT_CHECKIN_ID,
-      content: { title: "Check-in reminder", body: `Your shift started at ${shift.startTime}. Please check in now.`, sound: "default", data: { screen: "attendance", kind: "local_checkin_reminder" } },
-      trigger: { type: notifications.SchedulableTriggerInputTypes.DATE, date: checkInTarget, ...(Platform.OS === "android" ? { channelId: EMPLOYEE_ALERTS_CHANNEL } : {}) },
-    });
-  }
-  const [startHour, startMinute] = shift.startTime.split(":").map(Number);
-  const [endHour, endMinute] = shift.endTime.split(":").map(Number);
-  const overnight = endHour * 60 + endMinute <= startHour * 60 + startMinute;
-  const activeDate = status.active?.timestamp ? new Date(Date.parse(status.active.timestamp) + 330 * 60_000) : ist;
-  const activeDay = activeDate.toISOString().slice(0, 10);
-  const checkoutTarget = new Date(Date.parse(`${activeDay}T00:00:00+05:30`) + (endHour * 60 + endMinute + shift.checkoutReminderMinutes + (overnight ? 1440 : 0)) * 60_000);
-  if (status.active && checkoutTarget.getTime() > now.getTime()) {
-    await notifications.scheduleNotificationAsync({
-      identifier: LOCAL_SHIFT_CHECKOUT_ID,
-      content: { title: "Checkout pending", body: "Tap Check out to close your attendance.", sound: "default", categoryIdentifier: ATTENDANCE_CHECKOUT_CATEGORY, data: { screen: "attendance", kind: "local_checkout_reminder", intent: "checkout" } },
-      trigger: { type: notifications.SchedulableTriggerInputTypes.DATE, date: checkoutTarget, ...(Platform.OS === "android" ? { channelId: EMPLOYEE_ALERTS_CHANNEL } : {}) },
-    });
-  }
+  await changeShiftReminders(async () => {
+    const [currentUser, currentToken] = await Promise.all([getCurrentUser(), getApiToken()]);
+    if (revision !== shiftReminderRevision) return;
+    if (currentUser?.id !== owner.id || currentToken !== token || !currentToken) return;
+    await cancelShiftReminders(notifications);
+    // Cancellation can yield to logout or a newer response.
+    if (revision !== shiftReminderRevision) return;
+    if (shift && reminderOwner(shift.userId) !== reminderOwner(owner.id)) return;
+    if (!shift?.active) return;
+    const now = new Date();
+    const ist = new Date(now.getTime() + 330 * 60_000);
+    const todayIsWorkingDay = shift.workingDays.includes(ist.getUTCDay());
+    const makeTarget = (time: string, extraMinutes: number) => {
+      const [hour, minute] = time.split(":").map(Number);
+      return new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), hour, minute + extraMinutes) - 330 * 60_000);
+    };
+    const hasCheckIn = status.records.some((record) => record.type === "checkin");
+    const checkInTarget = makeTarget(shift.startTime, shift.checkInReminderMinutes);
+    const checkInExpiry = makeTarget(shift.endTime,shift.endTime <= shift.startTime ? 1440 : 0);
+    if (todayIsWorkingDay && !status.active && !hasCheckIn && checkInTarget.getTime() > now.getTime() && checkInTarget < checkInExpiry) {
+      await notifications.scheduleNotificationAsync({
+        identifier: LOCAL_SHIFT_CHECKIN_ID,
+        content: { title: "Check-in reminder", body: `Your shift started at ${shift.startTime}. Please check in now.`, sound: "default", data: { screen: "attendance", kind: "local_checkin_reminder", userId: owner.id, companyId: shift.companyId, expiresAt:checkInExpiry.toISOString(), reminderKey: shiftReminderKey(owner.id, shift.companyId, ist.toISOString().slice(0, 10), "checkin_reminder") } },
+        trigger: { type: notifications.SchedulableTriggerInputTypes.DATE, date: checkInTarget, ...(Platform.OS === "android" ? { channelId: EMPLOYEE_ALERTS_CHANNEL } : {}) },
+      });
+    }
+    const [startHour, startMinute] = shift.startTime.split(":").map(Number);
+    const [endHour, endMinute] = shift.endTime.split(":").map(Number);
+    const overnight = endHour * 60 + endMinute <= startHour * 60 + startMinute;
+    const activeDate = status.active?.timestamp ? new Date(Date.parse(status.active.timestamp) + 330 * 60_000) : ist;
+    const activeDay = activeDate.toISOString().slice(0, 10);
+    let shiftMidnight = Date.parse(`${activeDay}T00:00:00+05:30`);
+    // Match the server's three-hour early-check-in window. An after-midnight
+    // check-in belongs to the previous evening's overnight shift, while a
+    // check-in shortly before tonight's start belongs to tonight's shift.
+    const sameDayStart = shiftMidnight + (startHour * 60 + startMinute) * 60_000;
+    if (overnight && status.active && Date.parse(status.active.timestamp) < sameDayStart - 3 * 60 * 60_000) {
+      shiftMidnight -= 24 * 60 * 60_000;
+    }
+    const checkoutTarget = new Date(shiftMidnight + (endHour * 60 + endMinute + shift.checkoutReminderMinutes + (overnight ? 1440 : 0)) * 60_000);
+    const checkoutExpiry = new Date(checkoutTarget.getTime()+((shift.autoCloseMinutes ?? 120)-shift.checkoutReminderMinutes)*60_000);
+    if (revision === shiftReminderRevision && status.active && checkoutTarget.getTime() > now.getTime() && checkoutTarget < checkoutExpiry) {
+      await notifications.scheduleNotificationAsync({
+        identifier: LOCAL_SHIFT_CHECKOUT_ID,
+        content: { title: "Checkout pending", body: "Tap Check out to close your attendance.", sound: "default", categoryIdentifier: ATTENDANCE_CHECKOUT_CATEGORY, data: { screen: "attendance", kind: "local_checkout_reminder", intent: "checkout", userId: owner.id, companyId: shift.companyId, expiresAt:checkoutExpiry.toISOString(), reminderKey: shiftReminderKey(owner.id, shift.companyId, new Date(shiftMidnight + 330 * 60_000).toISOString().slice(0, 10), "checkout_reminder") } },
+        trigger: { type: notifications.SchedulableTriggerInputTypes.DATE, date: checkoutTarget, ...(Platform.OS === "android" ? { channelId: EMPLOYEE_ALERTS_CHANNEL } : {}) },
+      });
+    }
+  });
 }
 
 type LocalEmployeeEvent = {
@@ -245,19 +292,23 @@ export async function installEmployeeNotificationTapHandler(
 ): Promise<() => void> {
   const notifications = await getNotificationsModule();
   if (!notifications) return () => undefined;
-  const open = (data: Record<string, unknown>, actionIdentifier?: string) => {
+  let disposed = false;
+  const open = async (data: Record<string, unknown>, actionIdentifier?: string) => {
+    const [user, token] = await Promise.all([getCurrentUser(), getApiToken()]);
+    const ownerKey = (id: unknown) => String(id || "").trim().replace(/^dolibarr_(\d+)$/i, "$1");
+    if (disposed || !user?.id || !token || (data.userId && ownerKey(data.userId) !== ownerKey(user.id))) return;
     const screen = String(data.screen || "notifications");
     if (screen === "field-visits" || screen === "field-tracking" || screen === "attendance" || screen === "notifications") {
       navigate(screen, actionIdentifier === ATTENDANCE_CHECKOUT_ACTION || data.intent === "checkout" ? "checkout" : undefined);
     }
   };
   const subscription = notifications.addNotificationResponseReceivedListener((response) => {
-    open((response.notification.request.content.data || {}) as Record<string, unknown>, response.actionIdentifier);
+    void open((response.notification.request.content.data || {}) as Record<string, unknown>, response.actionIdentifier).catch(console.warn);
   });
   const initial = await notifications.getLastNotificationResponseAsync();
   if (initial) {
-    open((initial.notification.request.content.data || {}) as Record<string, unknown>, initial.actionIdentifier);
+    await open((initial.notification.request.content.data || {}) as Record<string, unknown>, initial.actionIdentifier);
     notifications.clearLastNotificationResponse();
   }
-  return () => subscription.remove();
+  return () => { disposed = true; subscription.remove(); };
 }

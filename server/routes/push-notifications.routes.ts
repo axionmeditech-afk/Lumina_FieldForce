@@ -3,6 +3,8 @@ import type { Pool } from "mysql2/promise";
 import { randomUUID } from "crypto";
 import { z } from "zod";
 import type { AppNotification } from "@/lib/types";
+import { ensurePushReceiptTable } from '../services/push-receipts';
+import { authorizeIdentityAdministrator,IdentityResolutionError } from '../services/identity-resolution';
 import {
   isExpoPushToken,
   registerPushDevice,
@@ -38,6 +40,15 @@ const alertSchema = z.object({
 });
 
 export function registerPushNotificationRoutes(app: Express, deps: Deps) {
+  app.get('/api/notifications/receipts/status',deps.requireAuth,async(req,res)=>{
+    if(req.auth?.role!=='admin') { res.status(403).json({ message:'Administrator access is required.' }); return; }
+    if(!deps.isMySqlStateEnabled()) { res.status(503).json({ message:'Notification storage is not configured.' }); return; }
+    try {
+      const pool=await deps.getMySqlPool(); await authorizeIdentityAdministrator(pool,String(req.auth.sub)); await ensurePushReceiptTable(pool);
+      const [rows]=await pool.query<any[]>('SELECT status,COUNT(*) AS count FROM lff_push_receipts WHERE created_at>=DATE_SUB(NOW(3),INTERVAL 7 DAY) GROUP BY status');
+      res.set('Cache-Control','no-store').json({ counts:Object.fromEntries(rows.map(row=>[row.status,Number(row.count)])),windowDays:7 });
+    } catch(error) { res.status(error instanceof IdentityResolutionError ? error.status : 503).json({ message:error instanceof IdentityResolutionError ? error.message : 'Push receipt status is unavailable.' }); }
+  });
   const requireStore = (_req: Request, res: any, next: any) => {
     if (!deps.isMySqlStateEnabled()) {
       res.status(503).json({ message: "Notification storage is not configured." });

@@ -14,6 +14,12 @@ export async function syncAttendanceWithDolibarr(
     apiKey?: string | null;
   }
 ): Promise<void> {
+  // Keep this guard at the external-write boundary as well as the review route.
+  // Legacy imports/retries must never turn a provisional close into paid time.
+  if ((attendance.actionSource === 'shift_cutoff' || attendance.actionSource === 'workspace_change' || attendance.actionSource === 'account_deactivation')
+    && (attendance.approvalStatus !== 'approved' || attendance.requiresReview)) {
+    throw new Error('System-closed attendance requires completed HR approval before external sync.');
+  }
 
   const endpoint = config?.endpoint || process.env.DOLIBARR_ENDPOINT;
   const apiKey = config?.apiKey || process.env.DOLIBARR_API_KEY;

@@ -76,23 +76,23 @@ export function RouteMap({
 }) {
   const webRef = useRef<WebViewHandle>(null);
   const [rendererStatus, setRendererStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [selectedHalt, setSelectedHalt] = useState<HaltRecord | null>(null);
-  useEffect(() => {
-    setSelectedHalt((current) => current ? (halts.find((halt) => halt.id === current.id) ?? null) : null);
-  }, [halts]);
+  const [selectedHaltId, setSelectedHaltId] = useState<string | null>(null);
+  const selectedHalt = halts.find((halt) => halt.id === selectedHaltId) ?? null;
   const eligible = useMemo(() => points.filter((point) => point.routeEligible), [points]);
   const trusted = useMemo(
     () => points.filter((point) => point.routeEligible || point.rejectionReason === 'stationary_noise'),
     [points]
   );
   const latest = trusted.at(-1);
+  const rawSegments = useMemo(() => splitTrackedRoute(eligible), [eligible]);
+  const preserveGaps = showTrackingGaps || rawSegments.length > 1;
   const displayTravelRoute = useMemo(
-    () => showTrackingGaps ? [] : mergeTravelTrail(compactRawTrace(eligible), matchedRouteSource !== 'raw' ? matchedRoute : []),
-    [eligible, matchedRoute, matchedRouteSource, showTrackingGaps]
+    () => preserveGaps ? [] : mergeTravelTrail(compactRawTrace(eligible), matchedRouteSource !== 'raw' ? matchedRoute : []),
+    [eligible, matchedRoute, matchedRouteSource, preserveGaps]
   );
-  const travelledSegments = useMemo(() => showTrackingGaps
-    ? splitTrackedRoute(eligible).map((segment) => compactRawTrace(segment, false))
-    : [displayTravelRoute], [showTrackingGaps, eligible, displayTravelRoute]);
+  const travelledSegments = useMemo(() => preserveGaps
+    ? rawSegments.map((segment) => compactRawTrace(segment, false))
+    : [displayTravelRoute], [preserveGaps, rawSegments, displayTravelRoute]);
   const start = useMemo(
     () => eligible[0] ? { latitude: eligible[0].latitude, longitude: eligible[0].longitude } : null,
     [eligible],
@@ -168,7 +168,7 @@ export function RouteMap({
             if (selectionEnabled && message.type === 'map_press' && Number.isFinite(message.latitude) && Number.isFinite(message.longitude)) {
               onMapPress?.({ latitude: Number(message.latitude), longitude: Number(message.longitude) });
             } else if (interactiveHalts && message.type === 'halt_select' && message.id) {
-              setSelectedHalt(halts.find((halt) => halt.id === message.id) ?? null);
+              setSelectedHaltId(message.id);
             }
           } catch { /* Ignore non-JSON renderer messages. */ }
         }}
@@ -187,7 +187,7 @@ export function RouteMap({
               <Text style={styles.haltTitle}>{selectedHalt.status === 'ongoing' ? 'Current halt' : 'Route halt'}</Text>
               <Text style={styles.haltDuration}>{formatDuration(selectedHalt.durationSeconds ?? haltDuration(selectedHalt))}</Text>
             </View>
-            <Pressable accessibilityLabel="Close halt details" onPress={() => setSelectedHalt(null)} style={styles.haltClose}>
+            <Pressable accessibilityLabel="Close halt details" onPress={() => setSelectedHaltId(null)} style={styles.haltClose}>
               <Text style={styles.haltCloseText}>×</Text>
             </Pressable>
           </View>

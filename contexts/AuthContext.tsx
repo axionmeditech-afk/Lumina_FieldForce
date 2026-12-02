@@ -1,4 +1,5 @@
 import { stopAttendanceGeofence } from "@/lib/attendance-background";
+import { stopFieldTrackingForSignOut } from "@/lib/field-tracking/tracking/tracker";
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, ReactNode } from "react";
 import { AppState } from "react-native";
 import Constants from "expo-constants";
@@ -22,7 +23,7 @@ import {
   logoutApiSession,
   submitAccessRequestToBackend,
 } from "@/lib/attendance-api";
-import { unregisterEmployeePushNotifications } from "@/lib/employee-notifications";
+import { clearLocalShiftReminders, unregisterEmployeePushNotifications } from "@/lib/employee-notifications";
 
 
 interface SignupInput {
@@ -64,8 +65,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const backendAuthRequired = Boolean((process.env.EXPO_PUBLIC_API_URL || "").trim());
 
   const clearLocalSession = useCallback(async () => {
+    await clearLocalShiftReminders().catch(console.warn);
+    await stopFieldTrackingForSignOut().catch(console.warn);
     await stopAttendanceGeofence().catch(console.warn);
     await logoutUser();
+    // A foreground reconciliation may have started while native shutdown yielded.
+    await clearLocalShiftReminders().catch(console.warn);
     setUser(null);
     setCompany(null);
   }, []);

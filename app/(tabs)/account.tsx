@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from "react";
 import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { LinearGradient } from "expo-linear-gradient";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppCanvas } from "../../components/AppCanvas";
@@ -26,13 +25,6 @@ function getInitials(name?: string | null): string {
     .filter(Boolean)
     .slice(0, 2);
   return parts.map((part) => part.charAt(0).toUpperCase()).join("") || "LF";
-}
-
-function getGreeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 12) return "Good morning";
-  if (hour < 17) return "Good afternoon";
-  return "Good evening";
 }
 
 export default function Account() {
@@ -72,23 +64,7 @@ export default function Account() {
           },
         ]}
       >
-        <LinearGradient
-          colors={isDark ? ["#14233A", "#0D1628", "#0B1220"] : ["#FFFFFF", "#F7FBFF", "#EEF5FF"]}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={[styles.hero, { borderColor: colors.border, shadowColor: colors.cardShadow }]}
-        >
-          <LinearGradient
-            pointerEvents="none"
-            colors={
-              isDark
-                ? ["rgba(99,166,255,0.46)", "rgba(32,200,143,0.18)"]
-                : ["rgba(14,95,216,0.18)", "rgba(25,139,244,0.08)"]
-            }
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={styles.heroGlow}
-          />
+        <View style={[styles.hero, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <View style={styles.heroTop}>
             <DrawerToggleButton />
             <View style={[styles.rolePill, { backgroundColor: `${colors.primary}14`, borderColor: `${colors.primary}22` }]}>
@@ -99,11 +75,6 @@ export default function Account() {
 
           <View style={styles.titleBlock}>
             <Text style={[styles.title, { color: colors.text }]}>Account & Access</Text>
-          </View>
-
-          <View style={styles.greetingRow}>
-            <Text style={[styles.greetingText, { color: colors.textSecondary }]}>{getGreeting()},</Text>
-            <Text style={[styles.readyText, { color: colors.success }]}>Signed in</Text>
           </View>
 
           <View style={styles.profileRow}>
@@ -135,50 +106,14 @@ export default function Account() {
             </View>
           </View>
 
-          <View style={styles.statusGrid}>
-            <View
-              style={[
-                styles.statusChip,
-                {
-                  borderColor: colors.borderLight,
-                  backgroundColor: isDark ? "rgba(255,255,255,0.05)" : "rgba(255,255,255,0.72)",
-                },
-              ]}
-            >
-              <Ionicons name="business-outline" size={16} color={colors.primary} />
-              <View style={styles.statusCopy}>
-                <Text style={[styles.statusLabel, { color: colors.textTertiary }]}>Company</Text>
-                <Text style={[styles.statusValue, { color: colors.text }]} numberOfLines={1}>
-                  {companyName}
-                </Text>
-              </View>
-            </View>
-            <View
-              style={[
-                styles.statusChip,
-                {
-                  borderColor: colors.borderLight,
-                  backgroundColor: isDark ? "rgba(255,255,255,0.05)" : "rgba(255,255,255,0.72)",
-                },
-              ]}
-            >
-              <Ionicons name="location-outline" size={16} color={colors.success} />
-              <View style={styles.statusCopy}>
-                <Text style={[styles.statusLabel, { color: colors.textTertiary }]}>Office zone</Text>
-                <Text style={[styles.statusValue, { color: colors.text }]} numberOfLines={1}>
-                  {branchName}
-                </Text>
-              </View>
-            </View>
-          </View>
-        </LinearGradient>
+        </View>
 
         {!isAdmin ? <TrackingHealthSetup /> : null}
 
         {isAdmin ? (
           <>
-            <AdminCompanySetupPanel onSaved={() => setAccessPanelVersion((current) => current + 1)} />
-            <EmployeeAccessPanel key={accessPanelVersion} />
+            <AdminCompanySetupPanel key={`${user?.id}:${company?.id || ''}`} onSaved={() => setAccessPanelVersion((current) => current + 1)} />
+            <EmployeeAccessPanel key={`${user?.id}:${company?.id || ''}`} refreshToken={accessPanelVersion} />
           </>
         ) : null}
 
@@ -217,23 +152,12 @@ const styles = StyleSheet.create({
     gap: 11,
   },
   hero: {
-    borderRadius: 20,
+    borderRadius: 14,
     borderWidth: 1,
     padding: 13,
     gap: 10,
     overflow: "hidden",
-    shadowOpacity: 0.12,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 10 },
-    elevation: 4,
-  },
-  heroGlow: {
-    position: "absolute",
-    top: -90,
-    right: -100,
-    width: 260,
-    height: 260,
-    borderRadius: 130,
+
   },
   heroTop: {
     flexDirection: "row",
@@ -256,31 +180,16 @@ const styles = StyleSheet.create({
   titleBlock: {
     gap: 4,
   },
-  greetingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 10,
-  },
-  greetingText: {
-    flex: 1,
-    fontFamily: "Inter_600SemiBold",
-    fontSize: 13,
-  },
-  readyText: {
-    fontFamily: "Inter_700Bold",
-    fontSize: 12,
-  },
   profileRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 14,
   },
   avatar: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    borderWidth: 4,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
@@ -300,7 +209,7 @@ const styles = StyleSheet.create({
   },
   title: {
     fontFamily: "Inter_700Bold",
-    fontSize: 23,
+    fontSize: 22,
     letterSpacing: -0.5,
   },
   name: {
@@ -312,37 +221,6 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_400Regular",
     fontSize: 13,
     lineHeight: 18,
-  },
-  statusGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 10,
-  },
-  statusChip: {
-    flexGrow: 1,
-    flexBasis: 180,
-    minHeight: 48,
-    borderRadius: 13,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  statusCopy: {
-    flex: 1,
-    minWidth: 0,
-  },
-  statusLabel: {
-    fontFamily: "Inter_600SemiBold",
-    fontSize: 11,
-    textTransform: "uppercase",
-  },
-  statusValue: {
-    marginTop: 2,
-    fontFamily: "Inter_700Bold",
-    fontSize: 13,
   },
   signOutButton: {
     minHeight: 50,

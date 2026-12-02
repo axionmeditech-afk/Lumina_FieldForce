@@ -1,3 +1,6 @@
+import { AppState } from "react-native";
+import { useIsFocused } from "expo-router";
+import { startVisiblePolling } from "./visible-polling";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   FieldTrackingCalendar,
@@ -11,6 +14,8 @@ import { getApiToken } from '@/lib/storage';
 import { getApiBaseUrlCandidates } from '@/lib/attendance-api';
 import { toMumbaiDateKey } from '@/lib/ist-time';
 import { deriveLiveTrackingStatus } from '../live-health';
+import { createRequestGate } from './request-gate';
+import { loadDailyHistory } from './history-loader';
 
 const timezoneOffsetMinutes = 5 * 60 + 30;
 
@@ -27,7 +32,7 @@ async function fetchJsonFast<T>(url: string, token: string, timeoutMs = 8_000): 
       signal: controller.signal,
     });
     const body = await response.json().catch(() => null) as T | { message?: string } | null;
-    if (!response.ok) throw new Error((body as { message?: string } | null)?.message || `tracking_${response.status}`);
+    if (!response.ok) throw Object.assign(new Error((body as { message?: string } | null)?.message || `tracking_${response.status}`), { code: (body as { code?: string } | null)?.code });
     return body as T;
   })();
   const timeout = new Promise<never>((_resolve, reject) => {
@@ -65,6 +70,8 @@ function mapEmployee(row: any): LiveEmployee {
     trackingActive,
     heartbeatAt,
     capturedAt,
+    runtimeState: row.runtime_state || null,
+    runtimeError: row.runtime_error || null,
   });
   return {
     employeeId: String(row.employee_id),
@@ -106,6 +113,9 @@ function mapEmployee(row: any): LiveEmployee {
 }
 
 export function useLiveRoute(companyId?: string | null, allCompanies = false) {
+  const isFocused = useIsFocused();
+  const visibleRef = useRef(isFocused);
+  useEffect(() => { visibleRef.current = isFocused; }, [isFocused]);
   const today = localDateKey();
   const [employee, setEmployee] = useState<LiveEmployee | null>(null);
   const [employees, setEmployees] = useState<LiveEmployee[]>([]);
@@ -113,12 +123,17 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   const [attendanceEvents, setAttendanceEvents] = useState<FieldTrackingDaily['attendance']>([]);
   const [connectionState, setConnectionState] = useState<LiveConnectionState>('connecting');
   const [error, setError] = useState<string | null>(null);
+  const [historyWarning, setHistoryWarning] = useState<string | null>(null);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
+  const [calendarWarning, setCalendarWarning] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState({ apiReachable: false, routerReachable: false, geocoderReachable: false });
   const [kpis, setKpis] = useState<FieldTrackingDaily['kpis'] | null>(null);
   const [kpiState, setKpiState] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [selectedDate, setSelectedDateState] = useState(today);
   const [calendarMonth, setCalendarMonthState] = useState(today.slice(0, 7));
   const [calendarDays, setCalendarDays] = useState<FieldTrackingCalendar['days']>([]);
+  const [calendarAvailability, setCalendarAvailability] = useState<FieldTrackingCalendar['availability']>();
   const [calendarState, setCalendarState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
   const mountedRef = useRef(true);
   const employeeRef = useRef<LiveEmployee | null>(null);
@@ -126,24 +141,22 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   const selectedEmployeeKeyRef = useRef<string | null>(null);
   const selectedDateRef = useRef(today);
   const calendarMonthRef = useRef(today.slice(0, 7));
-  const refreshingRef = useRef(false);
-  const refreshQueuedRef = useRef(false);
+  const [requestGate] = useState(createRequestGate);
   const rosterCacheRef = useRef<{ key: string; fetchedAt: number; rows: any[] } | null>(null);
   const calendarCacheRef = useRef<{ key: string; fetchedAt: number; value: FieldTrackingCalendar } | null>(null);
   const dailyCacheRef = useRef<{ key: string; fetchedAt: number; value: FieldTrackingDaily } | null>(null);
   const healthFetchedAtRef = useRef(0);
 
-  const refresh = useCallback(async (force = false) => {
-    if (refreshingRef.current) {
-      if (force) refreshQueuedRef.current = true;
-      return;
-    }
-    refreshingRef.current = true;
+  const refresh = useCallback(async function refreshCurrent(force = false) {
+    if (!visibleRef.current || AppState.currentState !== "active") return;
+    const ticket = requestGate.begin(force);
+    if (!ticket) return;
+    const isCurrent = () => mountedRef.current && requestGate.isCurrent(ticket);
     if (force || Date.now() - healthFetchedAtRef.current > 60_000) {
       healthFetchedAtRef.current = Date.now();
       void getFieldHealth().then((nextHealth) => {
-        if (mountedRef.current) setServerHealth(nextHealth);
-      });
+        if (isCurrent()) setServerHealth(nextHealth);
+      }).catch(() => undefined);
     }
     try {
       const token = await getApiToken();
@@ -157,18 +170,29 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
         : encodedCompanyId ? `?companyId=${encodedCompanyId}` : '';
       const rosterKey = allCompanies ? 'all' : (companyId || 'current');
       const cachedRoster = rosterCacheRef.current;
-      const rosterPromise = cachedRoster?.key === rosterKey && Date.now() - cachedRoster.fetchedAt < 5 * 60_000
+      const rosterPromise = !force && cachedRoster?.key === rosterKey && Date.now() - cachedRoster.fetchedAt < 5 * 60_000
         ? Promise.resolve(cachedRoster.rows)
         : fetchJsonFast<{ items: any[] }>(`${base}/users${companyQuery}`, token, 12_000)
           .then((response) => {
-            const rows = Array.isArray(response.items) ? response.items : [];
-            rosterCacheRef.current = { key: rosterKey, fetchedAt: Date.now(), rows };
+            if (!Array.isArray(response?.items)) throw new Error('Assigned users response is invalid.');
+            const rows = response.items;
+            if (isCurrent()) {
+              rosterCacheRef.current = { key: rosterKey, fetchedAt: Date.now(), rows };
+              setRosterError(null);
+            }
             return rows;
-          }).catch(() => cachedRoster?.key === rosterKey ? cachedRoster.rows : []);
+          }).catch((failure) => {
+            const message = failure instanceof Error ? failure.message : 'Assigned users could not be loaded.';
+            if (cachedRoster?.key !== rosterKey) throw new Error('Roster unavailable: ' + message);
+            if (isCurrent()) setRosterError('Roster refresh failed. Showing previously loaded users. ' + message);
+            return cachedRoster.rows;
+          });
       const [directory, rosterRows] = await Promise.all([
         fetchJsonFast<{ employees: any[] }>(`${base}/field-tracking/employees${companyQuery}`, token),
         rosterPromise,
       ]);
+      if (!isCurrent()) return;
+      if (!Array.isArray(directory?.employees)) throw new Error('Tracking directory response is invalid.');
       const identityKey = (workspace: unknown, id: unknown) =>
         `${String(workspace || '').trim()}:${String(id || '').trim().toLowerCase().replace(/^dolibarr_/, '')}`;
       const combined = new Map<string, any>();
@@ -191,16 +215,20 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const incomingEmployees = [...combined.values()].map(mapEmployee).sort((a, b) =>
         Number(b.attendanceActive) - Number(a.attendanceActive) || a.name.localeCompare(b.name));
       employeesRef.current = incomingEmployees;
-      if (mountedRef.current) setEmployees(incomingEmployees);
+      if (isCurrent()) setEmployees(incomingEmployees);
       if (!incomingEmployees.length) {
         employeeRef.current = null;
         selectedEmployeeKeyRef.current = null;
-        if (mountedRef.current) {
+        if (isCurrent()) {
           setEmployee(null);
           setPoints([]);
+          setHistoryWarning(null);
           setAttendanceEvents([]);
           setKpis(null);
           setCalendarDays([]);
+          setCalendarAvailability(undefined);
+          setCalendarError(null);
+          setCalendarWarning(null);
           setKpiState('idle');
           setCalendarState('ready');
           setConnectionState('waiting');
@@ -217,11 +245,16 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const employeeChanged = employeeRef.current?.employeeId !== selected.employeeId
         || employeeRef.current?.companyId !== selected.companyId;
       employeeRef.current = selected;
-      if (mountedRef.current) {
+      if (isCurrent()) {
         setEmployee(selected);
         if (employeeChanged) {
+          setCalendarDays([]);
+          setCalendarAvailability(undefined);
+          setCalendarError(null);
+          setCalendarWarning(null);
           setKpis(null);
           setPoints([]);
+          setHistoryWarning(null);
           setAttendanceEvents([]);
           setKpiState('loading');
           setCalendarState('loading');
@@ -231,7 +264,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const offset = encodeURIComponent(String(timezoneOffsetMinutes));
       const selectedCompanyId = encodeURIComponent(selected.companyId || companyId || '');
       const companyParam = selectedCompanyId ? `&companyId=${selectedCompanyId}` : '';
-      const calendarUrl = `${base}/field-tracking/employees/${encodedEmployee}/calendar?month=${encodeURIComponent(calendarMonthRef.current)}&tzOffsetMinutes=${offset}${companyParam}`;
+      const calendarUrl = `${base}/field-tracking/employees/${encodedEmployee}/calendar?month=${encodeURIComponent(calendarMonthRef.current)}&tzOffsetMinutes=${offset}${companyParam}&summary=availability`;
       const dailyUrl = `${base}/field-tracking/employees/${encodedEmployee}/daily?date=${encodeURIComponent(selectedDateRef.current)}&tzOffsetMinutes=${offset}${companyParam}`;
       const requestedMonth = calendarMonthRef.current;
       const requestedDate = selectedDateRef.current;
@@ -239,66 +272,121 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       const dailyKey = `${selected.companyId}:${selected.employeeId}:${requestedDate}`;
       const cachedCalendar = calendarCacheRef.current;
       const cachedDaily = dailyCacheRef.current;
-      const [calendar, daily] = await Promise.all([
-        !force && cachedCalendar?.key === calendarKey && Date.now() - cachedCalendar.fetchedAt < 60_000
-          ? Promise.resolve(cachedCalendar.value)
-          : fetchJsonFast<FieldTrackingCalendar>(calendarUrl, token, 10_000).then((value) => {
-            calendarCacheRef.current = { key: calendarKey, fetchedAt: Date.now(), value };
-            return value;
-          }),
-        !force && selectedDateRef.current !== localDateKey() && cachedDaily?.key === dailyKey && Date.now() - cachedDaily.fetchedAt < 60_000
-          ? Promise.resolve(cachedDaily.value)
-          : fetchJsonFast<FieldTrackingDaily>(dailyUrl, token, 12_000).then((value) => {
-            dailyCacheRef.current = { key: dailyKey, fetchedAt: Date.now(), value };
-            return value;
-          }),
+      const selectionIsCurrent = () => isCurrent()
+        && selectedEmployeeKeyRef.current === selected.companyId + ':' + selected.employeeId
+        && calendarMonthRef.current === requestedMonth && selectedDateRef.current === requestedDate;
+      const calendarRequest = !force && cachedCalendar?.key === calendarKey && Date.now() - cachedCalendar.fetchedAt < 60_000
+        ? Promise.resolve(cachedCalendar.value)
+        : fetchJsonFast<FieldTrackingCalendar>(calendarUrl, token, 10_000);
+      const dailyRequest = !force && requestedDate !== localDateKey() && cachedDaily?.key === dailyKey && Date.now() - cachedDaily.fetchedAt < 60_000
+        ? Promise.resolve(cachedDaily.value)
+        : loadDailyHistory(dailyUrl, token, fetchJsonFast, selectionIsCurrent, !force && cachedDaily?.key === dailyKey ? cachedDaily.value : undefined);
+      // Publish each result independently: monthly work must never delay a usable day.
+      // Keep the gate until both settle so polling cannot pile up duplicate requests.
+      await Promise.allSettled([
+        calendarRequest.then((calendar) => {
+          if (!selectionIsCurrent()) return;
+          // A cache hit must retain its original age, or polling could keep it fresh forever.
+          if (calendar !== cachedCalendar?.value) calendarCacheRef.current = { key: calendarKey, fetchedAt: Date.now(), value: calendar };
+          setCalendarDays(calendar.days);
+          setCalendarAvailability(calendar.availability);
+          setCalendarState('ready');
+          setCalendarError(null);
+          setCalendarWarning(calendar.coverage?.complete === false
+            ? 'Partial calendar: monthly totals cover only the loaded points.' : null);
+        }).catch((failure) => {
+          if (!selectionIsCurrent()) return;
+          setCalendarState('unavailable');
+          setCalendarError(failure instanceof Error ? failure.message : 'Calendar could not be loaded.');
+        }),
+        dailyRequest.then((daily) => {
+          if (!selectionIsCurrent()) return;
+          if (daily !== cachedDaily?.value) dailyCacheRef.current = { key: dailyKey, fetchedAt: Date.now(), value: daily };
+          setHistoryWarning(daily.coverage?.complete === false
+            ? daily.coverage.reason === 'server_version'
+              ? 'This server version cannot confirm route completeness. The backend needs updating before this day can be verified.'
+              : 'Partial route: this day exceeds the point limit. Later points are omitted; distance, time and gap totals cover only the loaded portion.' : null);
+          setPoints((current) => current.length === daily.points.length
+            && current.every((point, index) => point.pointId === daily.points[index]?.pointId
+              && point.routeEligible === daily.points[index]?.routeEligible)
+            ? current : daily.points);
+          setAttendanceEvents(daily.attendance || []);
+          setKpis(daily.kpis);
+          setKpiState('ready');
+          setConnectionState('live');
+          setError(null);
+        }).catch((failure) => {
+          if (!selectionIsCurrent()) return;
+          setConnectionState('offline');
+          setError(failure instanceof Error ? failure.message : 'Daily route could not be loaded.');
+          setKpiState('unavailable');
+        }),
       ]);
-      if (mountedRef.current && selectedEmployeeKeyRef.current === `${selected.companyId}:${selected.employeeId}`
-        && calendarMonthRef.current === requestedMonth && selectedDateRef.current === requestedDate) {
-        setCalendarDays(calendar.days);
-        setCalendarState('ready');
-        setPoints((current) => current.length === daily.points.length
-          && current.every((point, index) => point.pointId === daily.points[index]?.pointId
-            && point.routeEligible === daily.points[index]?.routeEligible)
-          ? current : daily.points);
-        setAttendanceEvents(daily.attendance || []);
-        setKpis(daily.kpis);
-        setKpiState('ready');
-        setConnectionState('live');
-        setError(null);
-      }
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : 'field_history_failed';
-      if (mountedRef.current) {
+      if (isCurrent()) {
         setConnectionState('offline');
         setError(message);
         setKpiState((current) => current === 'loading' ? 'unavailable' : current);
         setCalendarState((current) => current === 'loading' ? 'unavailable' : current);
       }
     } finally {
-      refreshingRef.current = false;
-      if (mountedRef.current && refreshQueuedRef.current) {
-        refreshQueuedRef.current = false;
-        setTimeout(() => void refresh(true), 0);
+      if (requestGate.finish(ticket) && mountedRef.current) {
+        void refreshCurrent(true);
       }
     }
-  }, [allCompanies, companyId]);
+  }, [allCompanies, companyId, requestGate]);
 
   useEffect(() => {
     mountedRef.current = true;
-    const initialRefresh = setTimeout(() => void refresh(), 0);
-    const poll = setInterval(() => void refresh(), 15_000);
+    requestGate.invalidate();
+    employeeRef.current = null;
+    employeesRef.current = [];
+    selectedEmployeeKeyRef.current = null;
+    const initialRefresh = setTimeout(() => {
+      setEmployees([]);
+      setRosterError(null);
+      setEmployee(null);
+      setPoints([]);
+      setHistoryWarning(null);
+      setAttendanceEvents([]);
+      setCalendarDays([]);
+      setCalendarAvailability(undefined);
+      setCalendarError(null);
+      setCalendarWarning(null);
+      setKpis(null);
+      setConnectionState('connecting');
+      void refresh();
+    }, 0);
+    const stopPolling = startVisiblePolling({
+      active: () => visibleRef.current && AppState.currentState === "active",
+      refresh: () => { void refresh(); },
+      interval: (callback, ms) => setInterval(callback, ms),
+      clear: (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
+      subscribe: (callback) => {
+        const subscription = AppState.addEventListener("change", callback);
+        return () => subscription.remove();
+      },
+    }, 15_000);
     return () => {
       mountedRef.current = false;
+      requestGate.invalidate();
       clearTimeout(initialRefresh);
-      clearInterval(poll);
+      stopPolling();
     };
-  }, [refresh]);
+  }, [refresh, requestGate]);
+
+  useEffect(() => {
+    if (!isFocused) { requestGate.invalidate(); return; }
+    const timer = setTimeout(() => { void refresh(); }, 0);
+    return () => clearTimeout(timer);
+  }, [isFocused, refresh, requestGate]);
 
   const selectEmployee = useCallback((employeeId: string, selectedCompanyId?: string) => {
     const selected = employeesRef.current.find((item) => item.employeeId === employeeId
       && (!selectedCompanyId || item.companyId === selectedCompanyId));
     if (!selected) return;
+    requestGate.invalidate();
     selectedEmployeeKeyRef.current = `${selected.companyId}:${selected.employeeId}`;
     employeeRef.current = selected;
     const nextToday = localDateKey();
@@ -306,50 +394,70 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     calendarMonthRef.current = nextToday.slice(0, 7);
     if (mountedRef.current) {
       setEmployee(selected);
+      setCalendarDays([]);
+      setCalendarAvailability(undefined);
+      setCalendarError(null);
+      setCalendarWarning(null);
+      setError(null);
       setSelectedDateState(nextToday);
       setCalendarMonthState(nextToday.slice(0, 7));
       setPoints([]);
+      setHistoryWarning(null);
       setAttendanceEvents([]);
       setKpis(null);
       setKpiState('loading');
       setCalendarState('loading');
       setConnectionState('recovering');
     }
-    void refresh(true);
-  }, [refresh]);
+    void refresh();
+  }, [refresh, requestGate]);
 
   const selectDate = useCallback((date: string) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date === selectedDateRef.current) return;
+    requestGate.invalidate();
     selectedDateRef.current = date;
     if (date.slice(0, 7) !== calendarMonthRef.current) {
       calendarMonthRef.current = date.slice(0, 7);
       setCalendarMonthState(date.slice(0, 7));
+      setCalendarDays([]);
+      setCalendarAvailability(undefined);
+      setCalendarError(null);
+      setCalendarWarning(null);
+      setCalendarState('loading');
     }
     setSelectedDateState(date);
+    setError(null);
     setPoints([]);
+    setHistoryWarning(null);
     setAttendanceEvents([]);
     setKpis(null);
     setKpiState('loading');
     setConnectionState('recovering');
-    void refresh(true);
-  }, [refresh]);
+    void refresh();
+  }, [refresh, requestGate]);
 
   const selectMonth = useCallback((month: string) => {
     if (!/^\d{4}-\d{2}$/.test(month) || month === calendarMonthRef.current) return;
+    requestGate.invalidate();
     calendarMonthRef.current = month;
     const nextDate = month === localDateKey().slice(0, 7) ? localDateKey() : `${month}-01`;
     selectedDateRef.current = nextDate;
     setCalendarMonthState(month);
+    setError(null);
     setSelectedDateState(nextDate);
     setCalendarDays([]);
+    setCalendarAvailability(undefined);
+    setCalendarError(null);
+    setCalendarWarning(null);
     setPoints([]);
+    setHistoryWarning(null);
     setAttendanceEvents([]);
     setKpis(null);
     setCalendarState('loading');
     setKpiState('loading');
     setConnectionState('recovering');
-    void refresh(true);
-  }, [refresh]);
+    void refresh();
+  }, [refresh, requestGate]);
 
   // Today remains the live/last-known view while attendance is open. A delayed
   // GPS feed must be shown as delayed/offline, not mislabeled as route history.
@@ -364,6 +472,10 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     connectionState,
     error,
     serverHealth,
+    historyWarning,
+    calendarError,
+    rosterError,
+    calendarWarning,
     kpis,
     kpiState,
     refresh,
@@ -373,6 +485,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     calendarMonth,
     selectMonth,
     calendarDays,
+    calendarAvailability,
     calendarState,
     viewingLive,
   };

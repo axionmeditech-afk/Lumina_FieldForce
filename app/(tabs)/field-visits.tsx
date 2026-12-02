@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   Pressable,
   ScrollView,
@@ -42,7 +43,12 @@ const EMPTY_ROUTE: RoutePlan = {
 
 const isSupervisor = (role?: string | null) => ['admin', 'hr', 'manager'].includes(role || '');
 
-export default function FieldVisitsScreen() {
+export default function ScopedFieldVisitsScreen() {
+  const { user, company } = useAuth();
+  return <FieldVisitsScreen key={`${user?.id}:${user?.role}:${company?.id || ''}`} />;
+}
+
+export function FieldVisitsScreen() {
   const { user, company } = useAuth();
   const companyId = company?.id;
   const userRole = user?.role;
@@ -51,6 +57,15 @@ export default function FieldVisitsScreen() {
   const visitNavigation = useVisitNavigation();
   const setVisitNavigationExpanded = visitNavigation.setScreenExpanded;
   const supervisor = isSupervisor(userRole);
+  const [assignmentFormOpen, setAssignmentFormOpen] = useState(false);
+  const [employeeSearch, setEmployeeSearch] = useState('');
+  const [employeeLimit, setEmployeeLimit] = useState(25);
+  const [loadError, setLoadError] = useState('');
+  const requestSequence = useRef(0);
+  const assignmentFlights = useRef(new Set<string>());
+  const scope = `${user?.id || ''}:${userRole || ''}:${companyId || ''}`;
+  const scopeRef = useRef(scope);
+  const rosterCache = useRef<{scope:string;expires:number;rows:any[]} | null>(null);
   const [assignments, setAssignments] = useState<FieldVisitAssignment[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -124,17 +139,24 @@ export default function FieldVisitsScreen() {
     return () => setVisitNavigationExpanded(false);
   }, [mapOpen, setVisitNavigationExpanded]);
 
-  const reload = useCallback(async (quiet = false) => {
+  const reload = useCallback(async (quiet = false, forceRoster = false) => {
+    const sequence = ++requestSequence.current;
+    const current = () => sequence === requestSequence.current && scopeRef.current === scope;
+    setLoadError('');
+    const cached = rosterCache.current;
+    const roster = supervisor ? (!forceRoster && cached?.scope === scope && cached.expires > Date.now()
+      ? Promise.resolve(cached.rows)
+      : getUsersRemote(userRole === 'admin' ? { allCompanies: true } : { companyId })) : Promise.resolve([]);
     if (quiet) setRefreshing(true);
     else setLoading(true);
     try {
       const [nextAssignments, nextEmployees, attendance] = await Promise.all([
         getFieldVisitAssignments(userRole === 'admin' ? { allCompanies: true } : { companyId }),
-        supervisor
-          ? getUsersRemote(userRole === 'admin' ? { allCompanies: true } : { companyId })
-          : Promise.resolve([]),
-        supervisor ? Promise.resolve({ active: null }) : getAttendanceStatus().catch(() => ({ records: [], active: null })),
+        roster,
+        supervisor ? Promise.resolve({ active: null }) : getAttendanceStatus(),
       ]);
+      if (!current()) return;
+      if (supervisor && (!cached || cached.scope !== scope || forceRoster || cached.expires <= Date.now())) rosterCache.current = {scope,expires:Date.now()+300_000,rows:nextEmployees};
       setAssignments(nextAssignments);
       // Any active non-admin workspace user can receive field work. Managers
       // and HR may also need an assigned visit; supervisor status controls the
@@ -142,12 +164,17 @@ export default function FieldVisitsScreen() {
       setEmployees(nextEmployees.filter((item: any) => item.id && item.role !== 'admin'));
       if (!supervisor) setCheckedIn(Boolean(attendance.active));
     } catch (error) {
-      if (!quiet) Alert.alert('Visit queue unavailable', humanize(error));
+      if (current()) setLoadError(humanize(error));
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (current()) { setLoading(false); setRefreshing(false); }
     }
-  }, [companyId, supervisor, userRole]);
+  }, [companyId, supervisor, userRole, scope]);
+
+  useLayoutEffect(() => {
+    scopeRef.current = scope;
+    const requests = requestSequence, owner = scopeRef;
+    return () => { requests.current++; if (owner.current === scope) owner.current = ''; };
+  }, [scope]);
 
   useEffect(() => {
     if (!isFocused) return;
@@ -156,11 +183,20 @@ export default function FieldVisitsScreen() {
   }, [isFocused, reload]);
 
   useEffect(() => {
-    const timer = setInterval(() => setClockNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!isFocused) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const update = (state: string | null | undefined) => {
+      if (timer) clearInterval(timer); timer = undefined;
+      if (state === 'active') { setClockNow(Date.now()); timer = setInterval(() => setClockNow(Date.now()), 30_000); }
+    };
+    update(AppState.currentState);
+    const listener = AppState.addEventListener('change', update);
+    return () => { if (timer) clearInterval(timer); listener.remove(); };
+  }, [isFocused]);
 
   const pending = useMemo(() => assignments.filter((item) => item.status === 'pending' || item.status === 'in_progress'), [assignments]);
+  const matchingEmployees = useMemo(() => employees.filter(employee => !employeeSearch.trim() ||
+    [employee.name,employee.login,employee.email,employee.id,employee.companyName].join(' ').toLowerCase().includes(employeeSearch.trim().toLowerCase())), [employees,employeeSearch]);
   const employeeById = useMemo(() => new Map(employees.map((item: any) => [`${String(item.companyId || '')}:${String(item.id)}`, item])), [employees]);
 
   const searchPlaces = async () => {
@@ -234,6 +270,7 @@ export default function FieldVisitsScreen() {
   };
 
   const assignVisit = async () => {
+    if (scopeRef.current !== scope || assignmentFlights.current.has(scope)) return;
     if (!selectedEmployeeId || !selectedPlace) {
       Alert.alert('Choose employee and place', 'Select the field employee and an exact search result first.');
       return;
@@ -246,7 +283,7 @@ export default function FieldVisitsScreen() {
       Alert.alert('Choose visit time', 'Enter time in 24-hour HH:MM format, for example 14:30.');
       return;
     }
-    setSaving(true);
+    assignmentFlights.current.add(scope); setSaving(true);
     try {
       await createFieldVisitAssignment({
         employeeId: selectedEmployeeId,
@@ -256,18 +293,19 @@ export default function FieldVisitsScreen() {
         scheduledTime,
         notes,
       });
+      if (scopeRef.current !== scope) return;
       setSelectedPlace(null);
       setSelectedEmployeeId(null);
       setSelectedEmployeeCompanyId(null);
       setQuery('');
       setResults([]);
-      setNotes('');
+      setNotes(''); setAssignmentFormOpen(false);
       await reload(true);
       Alert.alert('Visit assigned', `Scheduled for ${formatVisitSchedule(scheduledDate, scheduledTime)}.`);
     } catch (error) {
-      Alert.alert('Could not assign visit', humanize(error));
+      if (scopeRef.current === scope) Alert.alert('Could not assign visit', humanize(error));
     } finally {
-      setSaving(false);
+      assignmentFlights.current.delete(scope); if (scopeRef.current === scope) setSaving(false);
     }
   };
 
@@ -645,15 +683,16 @@ export default function FieldVisitsScreen() {
         <Pressable onPress={() => (navigation as any).openDrawer?.()} style={styles.menuButton}>
           <Ionicons name="menu" size={25} color="#152238" />
         </Pressable>
-        <Pressable onPress={() => void reload(true)} style={styles.refreshButton}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Refresh visits" disabled={loading || refreshing} onPress={() => void reload(true, true)} style={styles.refreshButton}>
           {refreshing ? <ActivityIndicator size="small" color="#1769D2" /> : <Ionicons name="refresh" size={21} color="#1769D2" />}
         </Pressable>
       </View>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <Text style={styles.title}>{supervisor ? 'Assign field visits' : 'My visit queue'}</Text>
-        <Text style={styles.subtitle}>{supervisor ? 'Search an exact place, choose a field employee, and send their next stop.' : 'Your assigned places appear in order. Open a visit for the live road route.'}</Text>
+        <Text style={styles.title}>{supervisor ? 'Field visits' : 'My visits'}</Text>
+        {loadError ? <Text accessibilityRole="alert" style={styles.note}>Could not refresh visits: {loadError}{assignments.length ? ' Showing previously loaded visits.' : ''}</Text> : null}
+        {supervisor ? <Pressable accessibilityRole="button" accessibilityState={{expanded:assignmentFormOpen}} onPress={() => setAssignmentFormOpen(value => !value)} style={[styles.assignButton,{marginBottom:12}]}><Text style={styles.assignButtonText}>{assignmentFormOpen ? 'Close visit form' : selectedPlace || selectedEmployeeId ? 'Resume visit draft' : 'Assign visit'}</Text></Pressable> : null}
 
-        {supervisor ? (
+        {supervisor && assignmentFormOpen ? (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>New visit</Text>
             <View style={styles.searchRow}>
@@ -678,14 +717,18 @@ export default function FieldVisitsScreen() {
             ))}
             {selectedPlace ? <Text style={styles.selectedText}>Place selected: {selectedPlace.name}</Text> : null}
             <Text style={styles.label}>Assign to</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.employeeRow}>
-              {employees.map((employee: any) => {
+            <TextInput accessibilityLabel="Search visit assignees" value={employeeSearch} onChangeText={value => {setEmployeeSearch(value);setEmployeeLimit(25);}} placeholder="Search name or workspace" style={styles.input}/>
+            {selectedEmployeeId ? <Text style={styles.selectedText}>Selected: {employeeById.get(`${selectedEmployeeCompanyId}:${selectedEmployeeId}`)?.name || selectedEmployeeId}</Text> : null}
+            <View style={[styles.employeeRow,{flexWrap:'wrap'}]}>
+              {matchingEmployees.slice(0,employeeLimit).map((employee: any) => {
                 const employeeId = String(employee.id);
                 const employeeCompanyId = String(employee.companyId || companyId || '');
                 const selected = selectedEmployeeId === employeeId && selectedEmployeeCompanyId === employeeCompanyId;
-                return <Pressable key={`${employeeCompanyId}:${employeeId}`} onPress={() => { setSelectedEmployeeId(employeeId); setSelectedEmployeeCompanyId(employeeCompanyId); }} style={[styles.employeeChip, selected && styles.employeeChipSelected]}><Text style={[styles.employeeChipText, selected && styles.employeeChipTextSelected]}>{employee.name || employee.login || 'Employee'}{userRole === 'admin' && employee.companyName ? ` · ${employee.companyName}` : ''}</Text></Pressable>;
+                return <Pressable accessibilityRole="radio" accessibilityState={{checked:selected}} key={`${employeeCompanyId}:${employeeId}`} onPress={() => { setSelectedEmployeeId(employeeId); setSelectedEmployeeCompanyId(employeeCompanyId); }} style={[styles.employeeChip, selected && styles.employeeChipSelected]}><Text style={[styles.employeeChipText, selected && styles.employeeChipTextSelected]}>{employee.name || employee.login || 'Employee'}{userRole === 'admin' && employee.companyName ? ` · ${employee.companyName}` : ''}</Text></Pressable>;
               })}
-            </ScrollView>
+            </View>
+            {matchingEmployees.length > employeeLimit ? <Pressable accessibilityRole="button" onPress={() => setEmployeeLimit(value => value + 25)} style={{minHeight:44,justifyContent:'center'}}><Text style={styles.selectedText}>Show more people ({employeeLimit} of {matchingEmployees.length})</Text></Pressable> : null}
+            {!!employees.length && !matchingEmployees.length ? <Text style={styles.note}>No matching people.</Text> : null}
             {!employees.length && !loading ? <Text style={styles.note}>No field employee is available in this workspace.</Text> : null}
             <Text style={styles.label}>Visit date and time (IST)</Text>
             <View style={styles.schedulePresetRow}>
@@ -739,7 +782,7 @@ export default function FieldVisitsScreen() {
 
         <Text style={styles.sectionTitle}>{supervisor ? 'Assigned visits' : `Active queue · ${pending.length}`}</Text>
         {loading ? <ActivityIndicator color="#1769D2" style={{ marginTop: 30 }} /> : null}
-        {!loading && !pending.length ? <View style={styles.empty}><Ionicons name="navigate-outline" size={30} color="#64748B" /><Text style={styles.emptyTitle}>No pending visits</Text><Text style={styles.emptyBody}>{supervisor ? 'Assign the first place above.' : 'Your admin will send places here when they are ready.'}</Text></View> : null}
+        {!loading && !loadError && !pending.length ? <View style={styles.empty}><Ionicons name="navigate-outline" size={30} color="#64748B" /><Text style={styles.emptyTitle}>No pending visits</Text><Text style={styles.emptyBody}>{supervisor ? 'Use Assign visit to add a stop.' : 'Your admin will send places here when they are ready.'}</Text></View> : null}
         {pending.map((visit) => (
           <Pressable key={visit.assignmentId} onPress={() => supervisor ? undefined : void openVisit(visit)} style={[styles.visitCard, visit.status === 'in_progress' && styles.visitCardActive]}>
             <View style={styles.orderBubble}><Text style={styles.orderText}>{visit.queueOrder}</Text></View>
@@ -882,24 +925,24 @@ function speak(text: string) {
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#F5F8FC' }, mapScreen: { flex: 1, backgroundColor: '#E9EEF5' },
+  safe: { flex: 1, backgroundColor: '#F6F6F7' }, mapScreen: { flex: 1, backgroundColor: '#F6F6F7' },
   header: { height: 72, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'space-between', flexDirection: 'row' },
   menuButton: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', elevation: 3 },
   refreshButton: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' },
-  content: { paddingHorizontal: 18, paddingBottom: 36 }, title: { color: '#10233F', fontSize: 27, fontWeight: '900' }, subtitle: { color: '#64748B', fontSize: 13, lineHeight: 20, marginTop: 7, marginBottom: 18 },
-  card: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', borderRadius: 20, padding: 15, marginBottom: 22 }, cardTitle: { color: '#10233F', fontSize: 15, fontWeight: '900', marginBottom: 12 },
+  content: { paddingHorizontal: 16, paddingBottom: 24 }, title: { color: '#10233F', fontSize: 22, fontWeight: '700' }, subtitle: { color: '#64748B', fontSize: 13, lineHeight: 20, marginTop: 7, marginBottom: 18 },
+  card: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', borderRadius: 20, padding: 15, marginBottom: 22 }, cardTitle: { color: '#10233F', fontSize: 15, fontWeight: '700', marginBottom: 12 },
   searchRow: { flexDirection: 'row', gap: 8 }, input: { flex: 1, minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 13, color: '#111827', backgroundColor: '#FBFCFE', fontSize: 13 }, searchButton: { width: 48, height: 48, borderRadius: 14, justifyContent: 'center', alignItems: 'center', backgroundColor: '#1769D2' },
   searchByMapButton: { minHeight: 62, borderRadius: 15, borderWidth: 1, borderColor: '#CFE0FA', backgroundColor: '#F3F7FE', flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 11, paddingVertical: 9, marginTop: 9 },
   searchByMapIcon: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#E3EDFF' },
-  searchByMapTitle: { color: '#173A70', fontSize: 12, fontWeight: '900' },
+  searchByMapTitle: { color: '#173A70', fontSize: 12, fontWeight: '700' },
   searchByMapDetail: { color: '#64748B', fontSize: 10, lineHeight: 14, marginTop: 2 },
   placeRow: { flexDirection: 'row', gap: 10, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#E6ECF4' }, placeName: { color: '#152238', fontSize: 13, fontWeight: '800' }, placeAddress: { color: '#64748B', fontSize: 11, lineHeight: 16, marginTop: 2 }, selectedText: { color: '#1769D2', fontSize: 12, fontWeight: '700', marginTop: 12 },
   label: { color: '#475569', fontSize: 11, fontWeight: '800', marginTop: 15, marginBottom: 8, textTransform: 'uppercase', letterSpacing: .5 }, employeeRow: { gap: 8, paddingRight: 8 }, employeeChip: { borderRadius: 16, borderWidth: 1, borderColor: '#D6E0ED', paddingHorizontal: 11, paddingVertical: 9, backgroundColor: '#F7F9FC' }, employeeChipSelected: { backgroundColor: '#1769D2', borderColor: '#1769D2' }, employeeChipText: { color: '#475569', fontSize: 12, fontWeight: '700' }, employeeChipTextSelected: { color: '#FFFFFF' },
   schedulePresetRow: { flexDirection: 'row', gap: 8, marginBottom: 10 }, schedulePreset: { minHeight: 34, borderRadius: 13, borderWidth: 1, borderColor: '#D6E0ED', paddingHorizontal: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: '#F7F9FC' }, schedulePresetSelected: { borderColor: '#1769D2', backgroundColor: '#EAF1FF' }, schedulePresetText: { color: '#64748B', fontSize: 11, fontWeight: '800' }, schedulePresetTextSelected: { color: '#1769D2' },
   scheduleInputRow: { flexDirection: 'row', gap: 9 }, scheduleInputBlock: { flex: 1.45 }, scheduleTimeBlock: { flex: 1 }, scheduleInputLabel: { color: '#64748B', fontSize: 10, fontWeight: '800', marginBottom: 5 }, scheduleInput: { minHeight: 46, borderRadius: 13, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 12, color: '#111827', backgroundColor: '#FBFCFE', fontSize: 13, fontWeight: '700' }, scheduleHelp: { color: '#64748B', fontSize: 10, lineHeight: 15, marginTop: 7 },
   notesInput: { marginTop: 14, minHeight: 60, paddingTop: 12, textAlignVertical: 'top' }, assignButton: { height: 48, borderRadius: 15, marginTop: 12, backgroundColor: '#1769D2', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }, assignButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' }, dimmed: { opacity: .6 }, disabledButton: { opacity: .72, backgroundColor: '#7B8798' }, note: { color: '#9A6200', fontSize: 11, marginTop: 10 },
-  sectionTitle: { color: '#10233F', fontSize: 16, fontWeight: '900', marginBottom: 10 }, empty: { borderWidth: 1, borderStyle: 'dashed', borderColor: '#D6E0ED', borderRadius: 18, alignItems: 'center', padding: 28, backgroundColor: '#FAFBFD' }, emptyTitle: { color: '#334155', fontSize: 14, fontWeight: '800', marginTop: 8 }, emptyBody: { color: '#64748B', fontSize: 12, textAlign: 'center', lineHeight: 18, marginTop: 4 },
-  visitCard: { minHeight: 82, borderRadius: 18, padding: 13, marginBottom: 9, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', flexDirection: 'row', alignItems: 'center', gap: 11 }, visitCardActive: { borderColor: '#73C8A5', backgroundColor: '#F2FCF7' }, orderBubble: { width: 29, height: 29, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' }, orderText: { color: '#1769D2', fontSize: 12, fontWeight: '900' }, visitTitle: { color: '#152238', fontSize: 13, fontWeight: '900' }, visitAddress: { color: '#64748B', fontSize: 11, lineHeight: 16, marginTop: 3 }, visitSchedule: { color: '#1769D2', fontSize: 10, lineHeight: 15, fontWeight: '800', marginTop: 5 }, visitMeta: { color: '#475569', fontSize: 10, lineHeight: 15, marginTop: 4 }, visitInProgress: { color: '#16835B', fontSize: 10, fontWeight: '900', marginTop: 5, textTransform: 'uppercase', letterSpacing: .45 },
+  sectionTitle: { color: '#10233F', fontSize: 16, fontWeight: '700', marginBottom: 10 }, empty: { borderWidth: 1, borderStyle: 'dashed', borderColor: '#D6E0ED', borderRadius: 18, alignItems: 'center', padding: 28, backgroundColor: '#FAFBFD' }, emptyTitle: { color: '#334155', fontSize: 14, fontWeight: '800', marginTop: 8 }, emptyBody: { color: '#64748B', fontSize: 12, textAlign: 'center', lineHeight: 18, marginTop: 4 },
+  visitCard: { minHeight: 82, borderRadius: 18, padding: 13, marginBottom: 9, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', flexDirection: 'row', alignItems: 'center', gap: 11 }, visitCardActive: { borderColor: '#73C8A5', backgroundColor: '#F2FCF7' }, orderBubble: { width: 29, height: 29, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' }, orderText: { color: '#1769D2', fontSize: 12, fontWeight: '700' }, visitTitle: { color: '#152238', fontSize: 13, fontWeight: '700' }, visitAddress: { color: '#64748B', fontSize: 11, lineHeight: 16, marginTop: 3 }, visitSchedule: { color: '#1769D2', fontSize: 10, lineHeight: 15, fontWeight: '800', marginTop: 5 }, visitMeta: { color: '#475569', fontSize: 10, lineHeight: 15, marginTop: 4 }, visitInProgress: { color: '#16835B', fontSize: 10, fontWeight: '700', marginTop: 5, textTransform: 'uppercase', letterSpacing: .45 },
   deleteVisitButton: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFF1F0', borderWidth: 1, borderColor: '#F3C6C3' },
   deleteVisitButtonPressed: { backgroundColor: '#FFE3E0', transform: [{ scale: .96 }] },
   placePickerTop: { position: 'absolute', top: 0, left: 0, right: 0, paddingHorizontal: 13, paddingTop: 8 },
@@ -915,8 +958,8 @@ const styles = StyleSheet.create({
   placePickerSelection: { minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: 11, marginBottom: 10 },
   placePickerPin: { width: 40, height: 40, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1769D2' },
   placePickerPinEmpty: { backgroundColor: '#E8EDF4' },
-  placePickerSelectionTitle: { color: '#152238', fontSize: 13, fontWeight: '900' },
+  placePickerSelectionTitle: { color: '#152238', fontSize: 13, fontWeight: '700' },
   placePickerSelectionAddress: { color: '#64748B', fontSize: 10, lineHeight: 14, marginTop: 2 },
   mapDoneButton: { height: 50, borderRadius: 16, backgroundColor: '#1769D2', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 },
-  mapTop: { position: 'absolute', top: 0, left: 0, right: 0, gap: 9, paddingHorizontal: 14, paddingTop: 8 }, destinationHeader: { minHeight: 58, flexDirection: 'row', alignItems: 'center', gap: 10 }, destinationCopy: { flex: 1, minHeight: 52, borderRadius: 18, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 14, justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.97)' }, destinationTitle: { color: '#152238', fontSize: 15, fontWeight: '900' }, destinationAddress: { color: '#64748B', fontSize: 11, marginTop: 3 }, routeCard: { width: '100%', minHeight: 74, borderRadius: 18, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 15, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.97)' }, routeCardNavigating: { backgroundColor: '#1769D2', borderColor: '#1769D2', alignItems: 'stretch' }, maneuverRow: { width: '100%', flexDirection: 'row', alignItems: 'center', gap: 13 }, turnArrowShell: { width: 58, height: 58, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.14)' }, maneuverCopy: { flex: 1, minWidth: 0 }, routeMetric: { color: '#0B8C66', fontSize: 13, fontWeight: '900', marginTop: 5 }, routeMetricNavigating: { color: '#DCEBFF' }, directionInstruction: { color: '#FFFFFF', fontSize: 16, lineHeight: 21, fontWeight: '900' }, previewRouteRow: { width: '100%', flexDirection: 'row', alignItems: 'center', gap: 11 }, previewIconShell: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' }, arrivedIcon: { backgroundColor: '#E7F8EF' }, visitStartedIcon: { backgroundColor: '#E7F8EF' }, lockedIcon: { backgroundColor: '#FFF5D9' }, previewRouteTitle: { color: '#152238', fontSize: 14, fontWeight: '900' }, previewRouteMeta: { color: '#64748B', fontSize: 11, marginTop: 3, lineHeight: 16 }, mapBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 14 }, completeButton: { height: 52, borderRadius: 18, backgroundColor: '#16835B', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, directionsButton: { height: 52, borderRadius: 18, backgroundColor: '#1769D2', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, stopDirectionsButton: { height: 52, borderRadius: 18, backgroundColor: '#BE3F3A', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, completeButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800' },
+  mapTop: { position: 'absolute', top: 0, left: 0, right: 0, gap: 9, paddingHorizontal: 14, paddingTop: 8 }, destinationHeader: { minHeight: 58, flexDirection: 'row', alignItems: 'center', gap: 10 }, destinationCopy: { flex: 1, minHeight: 52, borderRadius: 18, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 14, justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.97)' }, destinationTitle: { color: '#152238', fontSize: 15, fontWeight: '700' }, destinationAddress: { color: '#64748B', fontSize: 11, marginTop: 3 }, routeCard: { width: '100%', minHeight: 74, borderRadius: 18, borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 15, paddingVertical: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.97)' }, routeCardNavigating: { backgroundColor: '#1769D2', borderColor: '#1769D2', alignItems: 'stretch' }, maneuverRow: { width: '100%', flexDirection: 'row', alignItems: 'center', gap: 13 }, turnArrowShell: { width: 58, height: 58, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,.14)' }, maneuverCopy: { flex: 1, minWidth: 0 }, routeMetric: { color: '#0B8C66', fontSize: 13, fontWeight: '700', marginTop: 5 }, routeMetricNavigating: { color: '#DCEBFF' }, directionInstruction: { color: '#FFFFFF', fontSize: 16, lineHeight: 21, fontWeight: '700' }, previewRouteRow: { width: '100%', flexDirection: 'row', alignItems: 'center', gap: 11 }, previewIconShell: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' }, arrivedIcon: { backgroundColor: '#E7F8EF' }, visitStartedIcon: { backgroundColor: '#E7F8EF' }, lockedIcon: { backgroundColor: '#FFF5D9' }, previewRouteTitle: { color: '#152238', fontSize: 14, fontWeight: '700' }, previewRouteMeta: { color: '#64748B', fontSize: 11, marginTop: 3, lineHeight: 16 }, mapBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 14 }, completeButton: { height: 52, borderRadius: 18, backgroundColor: '#16835B', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, directionsButton: { height: 52, borderRadius: 18, backgroundColor: '#1769D2', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, stopDirectionsButton: { height: 52, borderRadius: 18, backgroundColor: '#BE3F3A', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 }, completeButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800' },
 });

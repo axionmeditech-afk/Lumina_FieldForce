@@ -1,6 +1,11 @@
 import { toMumbaiDateKey } from "@/lib/ist-time";
 import type { Express, RequestHandler } from "express";
 import type { AttendanceRecord } from "@/lib/types";
+import { attendanceConnection, withAttendanceLock } from '../services/attendance-lock';
+import { commitAttendanceReview, ensureAttendanceDeliveryTable } from '../services/attendance-delivery';
+import { ensureUserWorkspaceAccessTable, getUserWorkspaceAccess } from '../services/user-workspace-access';
+import { authorizeDeliveryWorkspace, ensureAttendanceReconciliationTable, parseReconciliationDecision, reconcileAttendanceDelivery, ReconciliationError } from '../services/attendance-reconciliation';
+import { IdentityRecoveryError, recoverAccountIdentity } from '../services/identity-recovery';
 
 export type AttendanceRouteDeps = {
   requireAuth: RequestHandler;
@@ -25,42 +30,106 @@ export type AttendanceRouteDeps = {
   defaultCompanyId: string;
   getMySqlPool: () => Promise<any>;
   getAttendanceByIdFromMySql: (id: string) => Promise<AttendanceRecord | null>;
-  syncApprovedAttendance: (record: AttendanceRecord) => Promise<void>;
   broadcastAttendanceUpdate: (record: AttendanceRecord) => void;
+  withAttendanceLock?: typeof withAttendanceLock;
 };
 
 export function registerAttendanceRoutes(app: Express, deps: AttendanceRouteDeps) {
+  app.post('/api/attendance/delivery/:id/reconcile',deps.requireAuth,async (req:any,res) => {
+    if (!['admin','hr'].includes(req.auth?.role || '')) { res.status(403).json({ message:'HR access is required.' }); return; }
+    try {
+      const decision = parseReconciliationDecision(req.body);
+      const id = String(req.params.id || '');
+      const target = await deps.getAttendanceByIdFromMySql(id);
+      if (!target) { res.status(404).json({ message:'Attendance record not found.' }); return; }
+      const pool = await deps.getMySqlPool();
+      await ensureAttendanceDeliveryTable(pool); await ensureAttendanceReconciliationTable(pool); await ensureUserWorkspaceAccessTable(pool);
+      await (deps.withAttendanceLock || withAttendanceLock)(target.userId,async () => {
+        const borrowed = attendanceConnection.getStore(), conn = borrowed || await pool.getConnection();
+        try { res.json(await reconcileAttendanceDelivery(conn,id,{ id:String(req.auth.sub),role:req.auth.role },decision)); }
+        finally { if (!borrowed) conn.release(); }
+      }, { allowDeactivated: true });
+    } catch (error) {
+      const known = error instanceof ReconciliationError;
+      const conflict = error instanceof IdentityRecoveryError;
+      if (!res.headersSent) res.status(known ? error.status : conflict ? 409 : 503).json({ message:known ? error.message : conflict ? 'Account identity conflicts with current records. Administrator review is required.' : 'Reconciliation could not be confirmed. Retry the same decision or refresh status.' });
+    }
+  });
+  app.get('/api/attendance/delivery/:id/history',deps.requireAuth,async (req:any,res) => {
+    if (!['admin','hr'].includes(req.auth?.role || '')) { res.status(403).json({ message:'HR access is required.' }); return; }
+    let conn:any;
+    try {
+      const pool = await deps.getMySqlPool();
+      await ensureAttendanceDeliveryTable(pool); await ensureAttendanceReconciliationTable(pool); await ensureUserWorkspaceAccessTable(pool);
+      conn = await pool.getConnection(); await conn.beginTransaction();
+      const [jobs] = await conn.query('SELECT company_id FROM lff_attendance_delivery WHERE attendance_id=?',[req.params.id]);
+      if (!jobs.length) throw new ReconciliationError(404,'Delivery record not found.');
+      await authorizeDeliveryWorkspace(conn,{ id:String(req.auth.sub),role:req.auth.role },jobs[0].company_id);
+      const [items] = await conn.query(`SELECT request_id AS requestId,actor_id AS actorId,action,evidence_reference AS evidenceReference,reason,created_at AS createdAt
+        FROM lff_attendance_delivery_audit WHERE attendance_id=? ORDER BY created_at DESC,request_id DESC LIMIT 50`,[req.params.id]);
+      await conn.commit(); res.set('Cache-Control','no-store').json({ items });
+    } catch (error) {
+      if (conn) await conn.rollback();
+      const known = error instanceof ReconciliationError;
+      res.status(known ? error.status : 503).json({ message:known ? error.message : 'Reconciliation history is unavailable.' });
+    } finally { conn?.release(); }
+  });
+  app.get('/api/attendance/delivery',deps.requireAuth,async (req:any,res) => {
+    if (!['admin','hr'].includes(req.auth?.role || '')) { res.status(403).json({ message:'HR access is required.' }); return; }
+    const attendanceId = typeof req.query.attendanceId === 'string' ? req.query.attendanceId.trim() : '';
+    if (attendanceId.length > 64) { res.status(400).json({ message:'Attendance ID is too long.' }); return; }
+    try {
+      const pool = await deps.getMySqlPool(); await ensureAttendanceDeliveryTable(pool);
+      const user = deps.getRequestUser(req);
+      const identity = await recoverAccountIdentity(pool,String(req.auth.sub));
+      const access = await getUserWorkspaceAccess(pool,identity.canonicalId);
+      const companies = access?.companyIds ?? deps.normalizeCompanyIds(user?.companyIds || [user?.companyId]);
+      if (req.auth.role !== 'admin' && !companies.length) { res.json({ items:[],counts:{} }); return; }
+      const filter = req.auth.role === 'admin' ? '' : ' WHERE company_id IN (' + companies.map(()=>'?').join(',') + ')';
+      const values = req.auth.role === 'admin' ? [] : companies;
+      const [counts] = await pool.query('SELECT status,COUNT(*) AS count FROM lff_attendance_delivery' + filter
+        + (attendanceId ? (filter ? ' AND' : ' WHERE')+' attendance_id=?' : '')+' GROUP BY status',attendanceId ? [...values,attendanceId] : values);
+      const [items] = await pool.query(`SELECT attendance_id AS attendanceId,company_id AS companyId,user_id AS userId,status,attempts,last_error AS reason,
+        created_at AS createdAt,delivered_at AS deliveredAt FROM lff_attendance_delivery${filter}${filter ? ' AND' : ' WHERE'} ${attendanceId ? 'attendance_id=?' : "status<>'delivered'"} ORDER BY (status='uncertain') DESC,created_at DESC,attendance_id DESC LIMIT 50`,attendanceId ? [...values,attendanceId] : values);
+      res.set('Cache-Control','no-store').json({ items,counts:Object.fromEntries(counts.map((row:any)=>[row.status,Number(row.count)])) });
+    } catch { res.status(503).json({ message:'Payroll delivery status is unavailable. Please retry.' }); }
+  });
   app.patch("/api/attendance/:id/approval", deps.requireAuth, async (req: any, res) => {
     try {
       if (!["admin", "hr", "manager"].includes(req.auth?.role || "")) { res.status(403).json({ message: "Attendance review access is required." }); return; }
       const status = req.body?.status === "approved" || req.body?.status === "rejected" ? req.body.status : null;
       if (!status) { res.status(400).json({ message: "Choose approved or rejected." }); return; }
-      const existing = await deps.getAttendanceByIdFromMySql(String(req.params.id || ""));
-      if (!existing) { res.status(404).json({ message: "Attendance record not found." }); return; }
-      if (existing.actionSource === "shift_cutoff" && !["admin", "hr"].includes(req.auth?.role || "")) {
+      const target = await deps.getAttendanceByIdFromMySql(String(req.params.id || ""));
+      if (!target) { res.status(404).json({ message: "Attendance record not found." }); return; }
+      await ensureAttendanceDeliveryTable(await deps.getMySqlPool());
+      await (deps.withAttendanceLock || withAttendanceLock)(target.userId, async () => {
+      const existing = await deps.getAttendanceByIdFromMySql(target.id);
+      if (!existing || existing.userId !== target.userId) { res.status(409).json({ message: "Attendance changed. Reload before reviewing." }); return; }
+      if ((existing.actionSource === "shift_cutoff" || existing.actionSource === "workspace_change" || existing.actionSource === "account_deactivation") && !["admin", "hr"].includes(req.auth?.role || "")) {
         res.status(403).json({ message: "HR approval is required for an auto-closed checkout." }); return;
       }
       const reviewer = deps.getRequestUser(req);
-      const permittedCompanies = new Set(deps.normalizeCompanyIds(reviewer?.companyIds || (reviewer?.companyId ? [reviewer.companyId] : [])));
+      const pool = await deps.getMySqlPool();
+      const reviewerIdentity = req.auth?.role !== 'admin' ? await recoverAccountIdentity(pool, String(req.auth?.sub || '')) : null;
+      const savedAccess = reviewerIdentity ? await getUserWorkspaceAccess(pool, reviewerIdentity.canonicalId) : null;
+      const permittedCompanies = new Set(savedAccess?.companyIds ?? deps.normalizeCompanyIds(reviewer?.companyIds || (reviewer?.companyId ? [reviewer.companyId] : [])));
       if (req.auth?.role !== "admin" && (!existing.companyId || !permittedCompanies.has(existing.companyId))) {
         res.status(403).json({ message: "Workspace access denied." }); return;
       }
       if (existing.approvalStatus !== "pending") { res.status(409).json({ message: "Attendance has already been reviewed." }); return; }
       const reviewerName = String(reviewer?.name || req.auth?.email || "Reviewer").slice(0, 191);
       const comment = String(req.body?.comment || "").slice(0, 2000) || null;
-      const pool = await deps.getMySqlPool();
-      const [result] = await pool.execute(
-        `UPDATE lff_attendance SET approval_status=?, approval_reviewed_by_id=?, approval_reviewed_by_name=?, approval_reviewed_at=NOW(), approval_comment=?, requires_review=CASE WHEN ?='approved' THEN 0 ELSE requires_review END WHERE id=? AND approval_status='pending'`,
-        [status, String(req.auth?.sub || ""), reviewerName, comment, status, existing.id],
-      );
-      if (!Number((result as any).affectedRows || 0)) { res.status(409).json({ message: "Attendance has already been reviewed." }); return; }
+      const borrowed = attendanceConnection.getStore();
+      const connection = borrowed || await pool.getConnection();
+      let saved: boolean;
+      try { saved = await commitAttendanceReview(connection,existing,status,String(req.auth?.sub || ''),reviewerName,comment); }
+      finally { if (!borrowed) connection.release(); }
+      if (!saved) { res.status(409).json({ message: "Attendance has already been reviewed." }); return; }
       const updated = await deps.getAttendanceByIdFromMySql(existing.id);
       if (!updated) { res.status(503).json({ message: "Attendance review was saved but cannot be reloaded." }); return; }
       res.json(updated);
       try { deps.broadcastAttendanceUpdate(updated); } catch { /* review is saved */ }
-      if (status === "approved" && updated.actionSource === "shift_cutoff") {
-        void deps.syncApprovedAttendance(updated).catch((error) => console.warn("[attendance] approved auto-close sync failed", error));
-      }
+      }, { allowDeactivated: true });
     } catch (error) {
       console.error("[attendance] review failed", error);
       if (!res.headersSent) res.status(503).json({ message: "Unable to review attendance right now." });

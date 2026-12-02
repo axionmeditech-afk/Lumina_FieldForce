@@ -2120,6 +2120,15 @@ export async function getOrCreateDeviceId(): Promise<string> {
   return generated;
 }
 
+/** A queue must never fall back to another account's token on shared devices. */
+export async function getApiTokenForUser(userId: string): Promise<string | null> {
+  const currentUser = await getCurrentUser();
+  if (!userId || currentUser?.id !== userId) return null;
+  const tokenStore = await readApiTokenStore(currentUser);
+  const token = tokenStore[userId];
+  return typeof token === "string" && token.trim() ? token : null;
+}
+
 export async function getApiToken(): Promise<string | null> {
   const currentUser = await getCurrentUser();
   const tokenStore = await readApiTokenStore(currentUser);

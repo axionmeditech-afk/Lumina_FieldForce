@@ -1,6 +1,17 @@
+import { AccountActionError, prepareAccountAction, commitAccountAction } from '../services/account-administration';
+import { IdentityRecoveryError } from '../services/identity-recovery';
+import { attendanceConnection, withAttendanceLock, getAttendanceIdentity } from "../services/attendance-lock";
+import { selectAccountIdentity } from "../services/account-identity";
 import type { Express } from "express";
-import { deleteUserWorkspaceAccess, listUserWorkspaceAccess, saveUserWorkspaceAccess } from "../services/user-workspace-access";
+import { ensureUserWorkspaceAccessTable, listUserWorkspaceAccess, saveUserWorkspaceAccess } from "../services/user-workspace-access";
+import { ensureAutoCheckoutPolicyTable, saveAutoCheckoutPolicy } from "../services/auto-checkout-policy";
+import { ensureTrackingPolicyTable, saveTrackingPolicy } from "../services/tracking-policy";
 type AccessRequestRecord = any;
+function ignoreMissingOptionalTable(error: unknown): void {
+  const databaseError = error as { code?: string; errno?: number } | null;
+  if (databaseError?.code === "ER_NO_SUCH_TABLE" || databaseError?.errno === 1146) return;
+  throw error;
+}
 export function registerUserRoutes(app: Express, deps: Record<string, any>) {
 const {
     getMySqlPool,
@@ -22,7 +33,6 @@ const {
     normalizeDepartmentForRole,
     DEFAULT_COMPANY_ID,
     removeAuthUserByEmail,
-    deactivateAuthSession,
     randomUUID,
     getCompanyProfilesByIds,
     isDolibarrSuperuserReviewer,
@@ -54,7 +64,7 @@ const {
        FROM lff_geofences
        WHERE company_id IN (${companyPlaceholders})${containsClauses ? ` OR ${containsClauses}` : ""}`,
       [...Array.from(companyIds), ...identityIds],
-    ).catch(() => [[] as any[]]);
+    ).catch((error: unknown) => { ignoreMissingOptionalTable(error); return [[] as any[]]; });
     let updated = 0;
     for (const row of rows || []) {
       const zoneId = normalizeWhitespace(String(row.id || ""));
@@ -92,14 +102,15 @@ const {
          AND NOT EXISTS (
            SELECT 1
            FROM lff_attendance later
-           WHERE later.user_id = a.user_id
+           WHERE later.user_id IN (${placeholders})
+             AND (later.company_id = a.company_id OR later.company_id IS NULL)
              AND later.type = 'checkout'
              AND later.timestamp >= a.timestamp
          )
        ORDER BY a.timestamp DESC
        LIMIT 1`,
-      identityIds,
-    ).catch(() => [[] as any[]]);
+      [...identityIds, ...identityIds],
+    );
     const active = rows?.[0];
     const activeCompanyId = normalizeWhitespace(String(active?.company_id || ""));
     const activeUserId = normalizeWhitespace(String(active?.user_id || identityIds[0]));
@@ -108,8 +119,8 @@ const {
       `INSERT INTO lff_attendance (
         id, user_id, user_name, company_id, type, timestamp, timestamp_server,
         lat, lng, geofence_id, geofence_name, device_id, is_inside_geofence,
-        source, notes, approval_status
-      ) VALUES (?, ?, ?, ?, 'checkout', NOW(), NOW(), ?, ?, ?, ?, ?, 0, 'manual', ?, 'approved')`,
+        source, notes, approval_status, action_source, event_status, requires_review, close_reason
+      ) VALUES (?, ?, ?, ?, 'checkout', NOW(), NOW(), ?, ?, ?, ?, ?, 0, 'manual', ?, 'pending', 'workspace_change', 'auto_closed_needs_review', 1, 'Workspace access removed by administrator')`,
       [
         randomUUID(),
         activeUserId,
@@ -122,7 +133,7 @@ const {
         active.device_id ?? null,
         `System checkout because workspace access changed by ${reviewerName}. Previous workspace ${activeCompanyId} is no longer assigned.`,
       ],
-    ).catch(() => undefined);
+    );
   };
 app.get("/api/users", requireAuth, async (req, res) => {
     try {
@@ -216,15 +227,10 @@ app.get("/api/users", requireAuth, async (req, res) => {
       }
       const approvedRequests = await listAccessRequestsFromMySql("approved");
       const requestByEmail = new Map<string, AccessRequestRecord>();
-      const requestByLogin = new Map<string, AccessRequestRecord>();
       for (const r of approvedRequests) {
         const emailKey = normalizeEmail(r.email || "");
-        const loginKey = normalizeLoginKey(emailKey.split("@")[0] || "");
         if (emailKey && !requestByEmail.has(emailKey)) {
           requestByEmail.set(emailKey, r);
-        }
-        if (loginKey && !requestByLogin.has(loginKey)) {
-          requestByLogin.set(loginKey, r);
         }
       }
 
@@ -245,14 +251,13 @@ app.get("/api/users", requireAuth, async (req, res) => {
         },
       ) => {
         const dolibarrId = normalizeWhitespace(String(options?.dolibarrUser?.rowid || options?.dolibarrUser?.id || ""));
-        const accessId = dolibarrId || normalizeWhitespace(String(options?.appUser?.id || `access_${request.id}`));
-        const assignedCompanyIds = normalizeCompanyIds(workspaceAccessByUserId.get(accessId) || request.assignedCompanyIds)
-          .filter((id: string) => companyById.has(id));
-        if (!assignedCompanyIds.length) return;
-        if (companyId && !assignedCompanyIds.includes(companyId)) return;
-
         const requestEmail = normalizeEmail(request.email || "");
         const appUser = options?.appUser || (requestEmail ? appUserByEmail.get(requestEmail) || null : null);
+        const accessId = dolibarrId || normalizeWhitespace(String(appUser?.id || `access_${request.id}`));
+        const assignedCompanyIds = normalizeCompanyIds(workspaceAccessByUserId.get(accessId) || request.assignedCompanyIds)
+          .filter((id: string) => companyById.has(id));
+        if (companyId && !assignedCompanyIds.includes(companyId)) return;
+
         const dolibarrUser = options?.dolibarrUser || null;
         const firstName = normalizeWhitespace(options?.firstName || String(dolibarrUser?.firstname || ""));
         const lastName = normalizeWhitespace(options?.lastName || String(dolibarrUser?.lastname || ""));
@@ -305,7 +310,9 @@ app.get("/api/users", requireAuth, async (req, res) => {
         const id = normalizeWhitespace(String(rowid || appUser?.id || `access_${request.id}`));
         const phone = normalizeWhitespace(options?.phone || String(dolibarrUser?.user_mobile || dolibarrUser?.office_phone || ""));
         const statut = options?.statut ?? dolibarrUser?.statut ?? 1;
-        const targetCompanyIds = companyId ? [companyId] : assignedCompanyIds;
+        // Approved request-only accounts still need to be selectable by an
+        // administrator before their first workspace assignment.
+        const targetCompanyIds = companyId ? [companyId] : assignedCompanyIds.length ? assignedCompanyIds : [""];
         for (const assignedCompanyId of targetCompanyIds) {
           const company = companyById.get(assignedCompanyId);
           const key = `${assignedCompanyId}:${requestEmail || String(id) || displayName.toLowerCase()}`;
@@ -325,7 +332,7 @@ app.get("/api/users", requireAuth, async (req, res) => {
             statut,
             status: statut,
             companyId: assignedCompanyId,
-            companyName:
+            companyName: !assignedCompanyId ? "Unassigned" :
               company?.name ||
               (assignedCompanyId === requestUser?.companyId ? requestUser?.companyName : "") ||
               request.requestedCompanyName ||
@@ -353,11 +360,10 @@ app.get("/api/users", requireAuth, async (req, res) => {
 
       for (const row of userRows || []) {
         const email = normalizeEmail(String(row.email || ""));
-        const loginKey = normalizeLoginKey(String(row.login || ""));
         const appUser = email ? appUserByEmail.get(email) || null : null;
 
         // Find matching access request to get company assignments
-        const request = (email && requestByEmail.get(email)) || (loginKey && requestByLogin.get(loginKey)) || null;
+        const request = (email && requestByEmail.get(email)) || null;
         if (!request) continue;
 
         addRosterEntry(request, {
@@ -522,7 +528,9 @@ app.get("/api/users", requireAuth, async (req, res) => {
         }
       }
 
-      res.json({ items: Array.from(mappedByScope.values()) });
+      const [disabledRows] = await conn.query('SELECT user_id FROM lff_account_controls').catch((error: unknown) => { ignoreMissingOptionalTable(error); return [[]]; });
+      const disabled = new Set(disabledRows.map((row: any) => String(row.user_id)));
+      res.json({ items: Array.from(mappedByScope.values()).filter((row: any) => !disabled.has(String(row.id))) });
     } catch (error) {
       console.error("Failed to list app users", error);
       res.status(500).json({
@@ -531,343 +539,29 @@ app.get("/api/users", requireAuth, async (req, res) => {
     }
   });
 
-app.delete("/api/users/:id", requireAuth, requireRoles("admin"), async (req, res) => {
-    const targetId = normalizeWhitespace(String(req.params.id || ""));
-    const body = (req.body || {}) as {
-      email?: unknown;
-      login?: unknown;
-      companyId?: unknown;
-      name?: unknown;
-    };
-    const targetEmail = normalizeEmail(typeof body.email === "string" ? body.email : "");
-    const targetLogin = normalizeLoginKey(typeof body.login === "string" ? body.login : "");
-    const requestedCompanyId = normalizeWhitespace(typeof body.companyId === "string" ? body.companyId : "");
-    const targetName = normalizeWhitespace(typeof body.name === "string" ? body.name : "");
-    const requestUser = getRequestUser(req);
-    const requesterId = normalizeWhitespace(requestUser?.id || req.auth?.sub || "").replace(/^dolibarr_/i, "");
-    const requesterEmail = normalizeEmail(requestUser?.email || req.auth?.email || "");
-    const requesterLogin = normalizeLoginKey(
-      String(requestUser?.login || (requesterEmail ? requesterEmail.split("@")[0] : "") || "")
-    );
-    const reviewerId = normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin");
-    const reviewerName = normalizeWhitespace(requestUser?.name || req.auth?.email || "Admin");
-
-    if (!targetId && !targetEmail && !targetLogin) {
-      res.status(400).json({ message: "Employee id or email is required." });
-      return;
-    }
-    if (
-      (targetId && requestUser?.id && targetId === requestUser.id) ||
-      (targetEmail && requestUser?.email && targetEmail === normalizeEmail(requestUser.email)) ||
-      (targetLogin && requestUser?.login && targetLogin === normalizeLoginKey(requestUser.login))
-    ) {
-      res.status(400).json({ message: "You cannot delete your own admin account." });
-      return;
-    }
-
+  const accountActionHandler = (action: 'deactivate' | 'reset_session') => async (req: any, res: any) => {
+    const targetId = String(req.params.id || '').trim();
+    const actorId = String(req.auth?.sub || getRequestUser(req)?.id || '').trim();
     try {
-      const conn = await getMySqlPool();
-      const lookupEmail = targetEmail || "__none__";
-      const lookupLogin = targetLogin || "__none__";
-      const lookupId = targetId || "__none__";
-      const [rows] = await conn.query(
-        `SELECT rowid, login, email, firstname, lastname, admin, statut
-         FROM nmy5_user
-         WHERE CAST(rowid AS CHAR) = ?
-            OR LOWER(TRIM(email)) = ?
-            OR LOWER(TRIM(login)) = ?
-         LIMIT 1`,
-        [lookupId, lookupEmail, lookupLogin]
-      );
-      const dolibarrUser = rows?.[0] || null;
-      const resolvedUserId = normalizeWhitespace(String(dolibarrUser?.rowid || (targetId.includes("@") ? "" : targetId) || ""));
-      const resolvedEmail = normalizeEmail(String(dolibarrUser?.email || targetEmail || ""));
-      const resolvedLogin = normalizeLoginKey(String(dolibarrUser?.login || targetLogin || ""));
-      const resolvedName =
-        targetName ||
-        normalizeWhitespace(`${dolibarrUser?.firstname || ""} ${dolibarrUser?.lastname || ""}`) ||
-        resolvedEmail ||
-        resolvedLogin ||
-        resolvedUserId;
-      const companyId = requestedCompanyId || requestUser?.companyId || DEFAULT_COMPANY_ID;
-
-      if (!resolvedUserId && !resolvedEmail && !resolvedLogin) {
-        res.status(404).json({ message: "Employee not found." });
-        return;
-      }
-      if (Number(dolibarrUser?.admin || 0) === 1) {
-        res.status(400).json({ message: "Admin accounts cannot be deleted from the employee list." });
-        return;
-      }
-
-      if (dolibarrUser?.rowid) {
-        await conn.execute(
-          `UPDATE nmy5_user
-           SET statut = 0, employee = 0, tms = NOW()
-           WHERE rowid = ?`,
-          [dolibarrUser.rowid]
-        );
-      }
-
-      if (resolvedEmail) {
-        await conn.execute(
-          `UPDATE lff_access_requests
-           SET status = 'rejected',
-               assigned_company_ids_json = '[]',
-               reviewed_at = NOW(),
-               reviewed_by_id = ?,
-               reviewed_by_name = ?,
-               review_comment = TRIM(CONCAT(COALESCE(review_comment, ''), '\nDeleted by admin on ', NOW()))
-           WHERE LOWER(TRIM(email)) = ?`,
-          [reviewerId, reviewerName, resolvedEmail]
-        ).catch(() => undefined);
-      }
-
-      const userWhereParts: string[] = [];
-      const userWhereValues: string[] = [];
-      if (resolvedUserId) {
-        userWhereParts.push("id = ?");
-        userWhereValues.push(resolvedUserId);
-      }
-      if (resolvedEmail) {
-        userWhereParts.push("LOWER(TRIM(email)) = ?");
-        userWhereValues.push(resolvedEmail);
-      }
-      if (userWhereParts.length) {
-        await conn.execute(`DELETE FROM lff_users WHERE ${userWhereParts.join(" OR ")}`, userWhereValues).catch(() => undefined);
-      }
-
-      const employeeWhereParts: string[] = [];
-      const employeeWhereValues: string[] = [];
-      if (resolvedUserId) {
-        employeeWhereParts.push("id = ?");
-        employeeWhereValues.push(resolvedUserId);
-      }
-      if (resolvedEmail) {
-        employeeWhereParts.push("LOWER(TRIM(email)) = ?");
-        employeeWhereValues.push(resolvedEmail);
-      }
-      if (companyId) {
-        employeeWhereParts.push("(company_id = ? AND LOWER(TRIM(name)) = ?)");
-        employeeWhereValues.push(companyId, resolvedName.toLowerCase());
-      }
-      if (employeeWhereParts.length) {
-        await conn.execute(`DELETE FROM lff_employees WHERE ${employeeWhereParts.join(" OR ")}`, employeeWhereValues).catch(() => undefined);
-      }
-
-      if (resolvedUserId) {
-        await deactivateAuthSession(resolvedUserId).catch(() => undefined);
-        await conn.execute(
-          `UPDATE lff_auth_sessions
-           SET is_active = 0, last_logout_at = NOW(), updated_at = NOW()
-           WHERE user_id = ? OR LOWER(TRIM(email)) = ?`,
-          [resolvedUserId, resolvedEmail || "__none__"]
-        ).catch(() => undefined);
-      }
-
-      if (resolvedUserId) await deleteUserWorkspaceAccess(conn, resolvedUserId);
-
-      if (resolvedUserId || resolvedEmail) {
-        const [latestRows] = await conn.query(
-          `SELECT id, type, company_id, geofence_id, geofence_name
-           FROM lff_attendance
-           WHERE user_id = ?
-           ORDER BY \`timestamp\` DESC
-           LIMIT 1`,
-          [resolvedUserId]
-        ).catch(() => [[] as any[]]);
-        const latest = latestRows?.[0] || null;
-        if (latest?.type === "checkin") {
-          await conn.execute(
-            `INSERT INTO lff_attendance (
-              id, user_id, user_name, company_id, type, \`timestamp\`, timestamp_server,
-              geofence_id, geofence_name, source, notes, approval_status
-            ) VALUES (?, ?, ?, ?, 'checkout', NOW(), NOW(), ?, ?, 'manual', ?, 'approved')`,
-            [
-              randomUUID(),
-              resolvedUserId,
-              resolvedName,
-              latest.company_id || companyId || null,
-              latest.geofence_id || null,
-              latest.geofence_name || null,
-              `System checkout because employee was deleted by ${reviewerName}.`,
-            ]
-          ).catch(() => undefined);
-        }
-      }
-
-      const removableIds = new Set(
-        [resolvedUserId, targetId, resolvedUserId ? `dolibarr_${resolvedUserId}` : "", resolvedEmail]
-          .map((item) => normalizeWhitespace(String(item || "")))
-          .filter(Boolean)
-      );
-      if (removableIds.size) {
-        const [geofenceRows] = await conn.query(
-          `SELECT id, assigned_employee_ids_json FROM lff_geofences`
-        ).catch(() => [[] as any[]]);
-        for (const row of geofenceRows || []) {
-          const raw = String(row.assigned_employee_ids_json || "[]");
-          let parsed: string[] = [];
-          try {
-            const value = JSON.parse(raw);
-            parsed = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-          } catch {
-            parsed = [];
-          }
-          const next = parsed.filter((id) => !removableIds.has(normalizeWhitespace(id)));
-          if (next.length !== parsed.length) {
-            await conn.execute(
-              `UPDATE lff_geofences SET assigned_employee_ids_json = ?, updated_at = NOW() WHERE id = ?`,
-              [JSON.stringify(next), row.id]
-            ).catch(() => undefined);
-          }
-        }
-      }
-
-      if (resolvedEmail) removeAuthUserByEmail(resolvedEmail);
-
-      res.json({
-        ok: true,
-        deleted: {
-          id: resolvedUserId || targetId,
-          email: resolvedEmail || null,
-          name: resolvedName,
-        },
-      });
+      const pool = await getMySqlPool();
+      await prepareAccountAction(pool, action);
+      const result = await withAttendanceLock(targetId, async () => {
+        const conn = attendanceConnection.getStore();
+        if (!conn) throw new Error('Database-backed account administration is required.');
+        return commitAccountAction(conn, { action, targetId, actorId,
+          email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+          login: typeof req.body?.login === 'string' ? req.body.login : undefined,
+          requestId: req.body?.requestId });
+      }, { allowDeactivated: true });
+      if (result.email) removeAuthUserByEmail(result.email);
+      res.json({ ok: true, [action === 'deactivate' ? 'deleted' : 'reset']: result });
     } catch (error) {
-      res.status(500).json({
-        message: error instanceof Error ? error.message : "Unable to delete employee.",
-      });
+      const status = error instanceof AccountActionError ? error.status : error instanceof IdentityRecoveryError ? 409 : 500;
+      res.status(status).json({ message: status === 500 ? 'Unable to confirm account action. Retry the same action to verify its result.' : (error as Error).message });
     }
-  });
-
-app.post("/api/users/:id/reset-session", requireAuth, requireRoles("admin"), async (req, res) => {
-    const targetId = normalizeWhitespace(String(req.params.id || ""));
-    const body = (req.body || {}) as {
-      email?: unknown;
-      login?: unknown;
-      name?: unknown;
-    };
-    const targetEmail = normalizeEmail(typeof body.email === "string" ? body.email : "");
-    const targetLogin = normalizeLoginKey(typeof body.login === "string" ? body.login : "");
-    const targetName = normalizeWhitespace(typeof body.name === "string" ? body.name : "");
-    const requestUser = getRequestUser(req);
-    const requesterId = normalizeWhitespace(requestUser?.id || req.auth?.sub || "").replace(/^dolibarr_/i, "");
-    const requesterEmail = normalizeEmail(requestUser?.email || req.auth?.email || "");
-    const requesterLogin = normalizeLoginKey(
-      String(requestUser?.login || (requesterEmail ? requesterEmail.split("@")[0] : "") || "")
-    );
-    const reviewerId = normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin");
-    const reviewerName = normalizeWhitespace(requestUser?.name || req.auth?.email || "Admin");
-
-    if (!targetId && !targetEmail && !targetLogin) {
-      res.status(400).json({ message: "Employee id or email is required." });
-      return;
-    }
-    if (
-      (targetId && requesterId && targetId.replace(/^dolibarr_/i, "") === requesterId) ||
-      (targetEmail && requesterEmail && targetEmail === requesterEmail) ||
-      (targetLogin && requesterLogin && targetLogin === requesterLogin)
-    ) {
-      res.status(400).json({ message: "You cannot reset your own active admin session." });
-      return;
-    }
-
-    try {
-      const conn = await getMySqlPool();
-      const normalizedTargetId = targetId.replace(/^dolibarr_/i, "");
-      const lookupEmail = targetEmail || "__none__";
-      const lookupLogin = targetLogin || "__none__";
-      const lookupId = normalizedTargetId || "__none__";
-      const [rows] = await conn.query(
-        `SELECT rowid, login, email, firstname, lastname, admin, statut
-         FROM nmy5_user
-         WHERE CAST(rowid AS CHAR) = ?
-            OR LOWER(TRIM(email)) = ?
-            OR LOWER(TRIM(login)) = ?
-         LIMIT 1`,
-        [lookupId, lookupEmail, lookupLogin]
-      ).catch(() => [[] as any[]]);
-      const dolibarrUser = rows?.[0] || null;
-      const resolvedUserId = normalizeWhitespace(
-        String(dolibarrUser?.rowid || (normalizedTargetId.includes("@") ? "" : normalizedTargetId) || "")
-      );
-      const resolvedEmail = normalizeEmail(String(dolibarrUser?.email || targetEmail || ""));
-      const resolvedLogin = normalizeLoginKey(String(dolibarrUser?.login || targetLogin || ""));
-      const resolvedName =
-        targetName ||
-        normalizeWhitespace(`${dolibarrUser?.firstname || ""} ${dolibarrUser?.lastname || ""}`) ||
-        resolvedEmail ||
-        resolvedLogin ||
-        resolvedUserId;
-
-      if (!resolvedUserId && !resolvedEmail && !resolvedLogin) {
-        res.status(404).json({ message: "Employee not found." });
-        return;
-      }
-      if (
-        (resolvedUserId && requesterId && resolvedUserId === requesterId) ||
-        (resolvedEmail && requesterEmail && resolvedEmail === requesterEmail) ||
-        (resolvedLogin && requesterLogin && resolvedLogin === requesterLogin)
-      ) {
-        res.status(400).json({ message: "You cannot reset your own active admin session." });
-        return;
-      }
-
-      if (resolvedUserId) {
-        await deactivateAuthSession(resolvedUserId).catch(() => undefined);
-      }
-
-      const whereParts: string[] = [];
-      const whereValues: string[] = [];
-      for (const idCandidate of [resolvedUserId, resolvedUserId ? `dolibarr_${resolvedUserId}` : "", targetId]) {
-        const value = normalizeWhitespace(idCandidate);
-        if (value) {
-          whereParts.push("user_id = ?");
-          whereValues.push(value);
-        }
-      }
-      if (resolvedEmail) {
-        whereParts.push("LOWER(TRIM(email)) = ?");
-        whereValues.push(resolvedEmail);
-      }
-      if (whereParts.length) {
-        await conn.execute(
-          `UPDATE lff_auth_sessions
-           SET is_active = 0,
-               last_logout_at = NOW(),
-               updated_at = NOW()
-           WHERE is_active = 1 AND (${whereParts.join(" OR ")})`,
-          whereValues
-        ).catch(() => undefined);
-      }
-
-      await conn.execute(
-        `INSERT INTO lff_audit_logs (id, actor_id, actor_name, action, entity_type, entity_id, details_json, created_at)
-         VALUES (?, ?, ?, 'reset_employee_session', 'user', ?, ?, NOW())`,
-        [
-          randomUUID(),
-          reviewerId,
-          reviewerName,
-          resolvedUserId || resolvedEmail || targetId,
-          JSON.stringify({ email: resolvedEmail || null, login: resolvedLogin || null, name: resolvedName }),
-        ]
-      ).catch(() => undefined);
-
-      res.json({
-        ok: true,
-        reset: {
-          id: resolvedUserId || targetId,
-          email: resolvedEmail || null,
-          name: resolvedName,
-        },
-      });
-    } catch (error) {
-      res.status(500).json({
-        message: error instanceof Error ? error.message : "Unable to reset employee session.",
-      });
-    }
-  });
+  };
+  app.delete('/api/users/:id', requireAuth, requireRoles('admin'), accountActionHandler('deactivate'));
+  app.post('/api/users/:id/reset-session', requireAuth, requireRoles('admin'), accountActionHandler('reset_session'));
 
 app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (req, res) => {
     const targetId = normalizeWhitespace(String(req.params.id || ""));
@@ -877,13 +571,19 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
       name?: unknown;
       role?: unknown;
       companyIds?: unknown;
+      autoCheckoutEnabled?: unknown;
+      trackingEnabled?: unknown;
     };
     const targetEmail = normalizeEmail(typeof body.email === "string" ? body.email : "");
     const targetLogin = normalizeLoginKey(typeof body.login === "string" ? body.login : "");
     const targetName = normalizeWhitespace(typeof body.name === "string" ? body.name : "");
+    let directDolibarrId = /^dolibarr_(\d+)$/i.exec(targetId)?.[1] || (/^\d+$/.test(targetId) ? targetId : "");
     const nextRole = normalizeRole(body.role);
     const nextCompanyIds = normalizeCompanyIds(body.companyIds);
+    const hasAutoCheckoutSetting = Object.prototype.hasOwnProperty.call(body, "autoCheckoutEnabled");
+    const hasTrackingSetting = Object.prototype.hasOwnProperty.call(body, "trackingEnabled");
     const requestUser = getRequestUser(req);
+    const requestUserId = normalizeWhitespace(String(requestUser?.id || req.auth?.sub || "")).replace(/^dolibarr_/i, "");
 
     if (!targetId && !targetEmail && !targetLogin) {
       res.status(400).json({ message: "Employee id or email is required." });
@@ -893,10 +593,17 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
       res.status(400).json({ message: "Select at least one company." });
       return;
     }
+    if (typeof body.role !== "string" || !["employee", "salesperson", "manager", "hr", "admin"].includes(body.role)) {
+      res.status(400).json({ message: "Select a valid access role." });
+      return;
+    }
+    if (hasAutoCheckoutSetting !== hasTrackingSetting ||
+      (hasAutoCheckoutSetting && (typeof body.autoCheckoutEnabled !== "boolean" || typeof body.trackingEnabled !== "boolean"))) {
+      res.status(400).json({ message: "Provide both auto-checkout and tracking as ON/OFF settings." });
+      return;
+    }
     if (
-      (targetId && requestUser?.id && targetId === requestUser.id) ||
-      (targetEmail && requestUser?.email && targetEmail === normalizeEmail(requestUser.email)) ||
-      (targetLogin && requestUser?.login && targetLogin === normalizeLoginKey(requestUser.login))
+      targetId && requestUserId && (targetId === requestUserId || directDolibarrId === requestUserId)
     ) {
       res.status(400).json({ message: "You cannot change your own role or company access." });
       return;
@@ -920,11 +627,8 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
         return;
       }
       if (missingCompanyIds.length > 0) {
-        console.warn("Ignoring stale company ids during access update", {
-          targetId,
-          targetEmail,
-          missingCompanyIds,
-        });
+        res.status(400).json({ message: "A selected workspace no longer exists. Refresh the list before saving." });
+        return;
       }
 
       const primaryCompany = selectedCompaniesById.get(validCompanyIds[0]);
@@ -934,36 +638,69 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
       }
 
       const conn = await getMySqlPool();
-      const [rows] = await conn.query(
-        `SELECT rowid, login, email, firstname, lastname, admin
-         FROM nmy5_user
-         WHERE CAST(rowid AS CHAR) = ?
-            OR LOWER(TRIM(email)) = ?
-            OR LOWER(TRIM(login)) = ?
-         LIMIT 1`,
-        [
-          targetId || "__none__",
-          targetEmail || "__none__",
-          targetLogin || "__none__",
-        ]
-      );
-      const dolibarrUser = rows?.[0] || null;
+      if (!directDolibarrId && targetId) {
+        try {
+          const recovered = await (deps.getAttendanceIdentity || getAttendanceIdentity)(targetId);
+          if (/^\d+$/.test(recovered.canonicalId) && recovered.aliases.includes(targetId)) directDolibarrId = recovered.canonicalId;
+        } catch (error) { res.status(409).json({message:error instanceof Error ? error.message : 'Identity review is required.'}); return; }
+      }
+      const [rows] = directDolibarrId
+        ? await conn.query(
+          `SELECT rowid, login, email, firstname, lastname, admin FROM nmy5_user WHERE rowid = ? LIMIT 1`,
+          [directDolibarrId],
+        )
+        : await conn.query(
+          `SELECT rowid, login, email, firstname, lastname, admin
+           FROM nmy5_user WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ? LIMIT 3`,
+          [targetEmail || "__none__", targetLogin || "__none__"],
+        );
+      let dolibarrUser: any;
+      try { dolibarrUser = selectAccountIdentity(rows || [], { email: targetEmail, login: targetLogin, directId: directDolibarrId || undefined }); }
+      catch (error) { res.status(409).json({ message: error instanceof Error ? error.message : "Account identity is ambiguous." }); return; }
+      if (directDolibarrId && !dolibarrUser) {
+        res.status(404).json({ message: "This employee account no longer exists. Refresh Account & Access." });
+        return;
+      }
+      let approvedAppId = "";
+      let approvedRequestId = "";
+      let approvedEmail = "";
       if (!dolibarrUser) {
+        const requestId = targetId.startsWith("access_") ? targetId.slice(7) : targetId;
         const [appRows] = await conn.query(
-          "SELECT id FROM lff_users WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND approval_status = 'approved' LIMIT 1",
+          "SELECT id, email FROM lff_users WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND approval_status = 'approved' LIMIT 3",
           [targetId || "__none__", targetEmail || "__none__"],
         );
         const [requestRows] = await conn.query(
-          "SELECT id FROM lff_access_requests WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND status = 'approved' LIMIT 1",
-          [targetId.startsWith("access_") ? targetId.slice(7) : targetId || "__none__", targetEmail || "__none__"],
+          "SELECT id, email FROM lff_access_requests WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND status = 'approved' LIMIT 3",
+          [requestId || "__none__", targetEmail || "__none__"],
         );
-        if (!appRows.length && !requestRows.length) {
+        try {
+          const selectApproved = (candidates: any[], id: string) => {
+            const identities = candidates.map((row) => ({ ...row, rowid: String(row.id) }));
+            return selectAccountIdentity(identities, {
+              email: targetEmail,
+              directId: identities.some((row) => row.rowid === id) ? id : undefined,
+            });
+          };
+          const appUser = selectApproved(appRows || [], targetId);
+          const request = selectApproved(requestRows || [], requestId);
+          approvedAppId = normalizeWhitespace(String(appUser?.id || ""));
+          approvedRequestId = normalizeWhitespace(String(request?.id || ""));
+          approvedEmail = normalizeEmail(String(appUser?.email || request?.email || ""));
+          if (appUser && request && normalizeEmail(appUser.email) !== normalizeEmail(request.email)) {
+            throw new Error("Account and approval request identities conflict. Refresh Account & Access.");
+          }
+        } catch (error) {
+          res.status(409).json({ message: error instanceof Error ? error.message : "Account identity is ambiguous." });
+          return;
+        }
+        if (!approvedAppId && !approvedRequestId) {
           res.status(404).json({ message: "Employee no longer exists. Refresh the list and retry." });
           return;
         }
       }
-      const resolvedUserId = normalizeWhitespace(String(dolibarrUser?.rowid || (targetId.includes("@") ? "" : targetId) || ""));
-      const resolvedEmail = normalizeEmail(String(dolibarrUser?.email || targetEmail || ""));
+      const resolvedUserId = normalizeWhitespace(String(dolibarrUser?.rowid || approvedAppId || (approvedRequestId ? `access_${approvedRequestId}` : targetId) || ""));
+      const resolvedEmail = normalizeEmail(String(dolibarrUser?.email || approvedEmail || targetEmail || ""));
       const resolvedLogin = normalizeLoginKey(String(dolibarrUser?.login || targetLogin || ""));
       const resolvedName =
         targetName ||
@@ -976,9 +713,21 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
         return;
       }
 
+      // A stale app/request id may resolve to the current administrator's
+      // canonical account. Recheck after resolution, before any writes.
+      if (
+        (resolvedUserId && requestUserId && resolvedUserId.replace(/^dolibarr_/i, "") === requestUserId) ||
+        (!/^\d+$/.test(requestUserId) && resolvedEmail && requestUser?.email && resolvedEmail === normalizeEmail(requestUser.email)) ||
+        (!/^\d+$/.test(requestUserId) && resolvedLogin && requestUser?.login && resolvedLogin === normalizeLoginKey(requestUser.login))
+      ) {
+        res.status(400).json({ message: "You cannot change your own role or company access." });
+        return;
+      }
+
       const isAdminRole = nextRole === "admin";
       const isSalespersonRole = isSalesRole(nextRole);
       const employeeCategory = isAdminRole ? null : isSalespersonRole ? "on_field" : "fixed_location";
+      const department = normalizeDepartmentForRole(nextRole, String(dolibarrUser?.job || ""));
       const jobLabel =
         nextRole === "admin"
           ? "Admin"
@@ -990,44 +739,68 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
                 ? "On Field Sales"
                 : "Fixed Location Employee";
 
-      if (resolvedUserId || resolvedEmail || resolvedLogin) {
-        await conn.execute(
+      // Table creation must happen before BEGIN: MySQL DDL commits an open
+      // transaction. Role, workspace and both switches then share one commit.
+      await ensureUserWorkspaceAccessTable(conn);
+      if (hasAutoCheckoutSetting) {
+        await Promise.all([ensureAutoCheckoutPolicyTable(conn), ensureTrackingPolicyTable(conn)]);
+      }
+      await deps.prepareAttendance?.();
+      await (deps.withAttendanceLock || withAttendanceLock)(resolvedUserId, async () => {
+      const lockedIdentity = await (deps.getAttendanceIdentity || getAttendanceIdentity)(resolvedUserId);
+      if (lockedIdentity.canonicalId !== resolvedUserId) {
+        throw new Error("Employee identity changed while saving. Reload Account & Access and retry.");
+      }
+      const attendanceAliases = lockedIdentity.aliases;
+      if (attendanceAliases.includes(requestUserId)) throw new Error("You cannot change your own role or company access.");
+      const aliasPlaceholders = attendanceAliases.map(() => '?').join(',');
+      const requestAliases = attendanceAliases.filter((id: string) => id.startsWith('access_')).map((id: string) => id.slice(7));
+      const borrowedConnection = attendanceConnection.getStore();
+      const transaction = borrowedConnection || await conn.getConnection();
+      try {
+        await transaction.beginTransaction();
+        const [lockedRows] = dolibarrUser
+          ? await transaction.query("SELECT rowid FROM nmy5_user WHERE rowid = ? AND statut = 1 FOR UPDATE", [resolvedUserId])
+          : approvedAppId
+            ? await transaction.query("SELECT id FROM lff_users WHERE id = ? AND approval_status = 'approved' FOR UPDATE", [approvedAppId])
+            : await transaction.query("SELECT id FROM lff_access_requests WHERE id = ? AND status = 'approved' FOR UPDATE", [approvedRequestId]);
+        if (!lockedRows.length) throw new Error("Employee changed while saving. Refresh Account & Access and retry.");
+
+      if (dolibarrUser) {
+        await transaction.execute(
           `UPDATE nmy5_user
            SET admin = ?, employee = ?, job = ?, statut = 1, tms = NOW()
-           WHERE CAST(rowid AS CHAR) = ?
-              OR LOWER(TRIM(email)) = ?
-              OR LOWER(TRIM(login)) = ?`,
+           WHERE rowid = ?`,
           [
             isAdminRole ? 1 : 0,
             isAdminRole ? 0 : 1,
             jobLabel,
-            resolvedUserId || "__none__",
-            resolvedEmail || "__none__",
-            resolvedLogin || "__none__",
+            resolvedUserId,
           ]
         );
       }
 
-      if (resolvedUserId && !isAdminRole) {
+      if (dolibarrUser && /^\d+$/.test(resolvedUserId) && !isAdminRole) {
         try {
-          const [profileUpdate] = await conn.execute(
+          const [profileUpdate] = await transaction.execute(
             `UPDATE nmy5_hrm_employee_profile SET employee_category = ? WHERE fk_user = ?`,
             [employeeCategory, resolvedUserId]
           );
           const affected = Number((profileUpdate as { affectedRows?: number })?.affectedRows || 0);
           if (affected === 0) {
-            await conn.execute(
+            await transaction.execute(
               `INSERT INTO nmy5_hrm_employee_profile (fk_user, employee_category) VALUES (?, ?)`,
               [resolvedUserId, employeeCategory]
             );
           }
-        } catch {
-          // Some Dolibarr installs do not have the HRM profile table. The job/admin fields above remain authoritative.
+        } catch (error) {
+          // Older installations may not have the HRM profile table.
+          ignoreMissingOptionalTable(error);
         }
       }
 
-      if (resolvedEmail) {
-        await conn.execute(
+      if (requestAliases.length) {
+        await transaction.execute(
           `UPDATE lff_access_requests
            SET status = 'approved',
                approved_role = ?,
@@ -1036,19 +809,18 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
                reviewed_by_id = ?,
                reviewed_by_name = ?,
                review_comment = TRIM(CONCAT(COALESCE(review_comment, ''), '\nAccess updated by admin on ', NOW()))
-           WHERE LOWER(TRIM(email)) = ?`,
+           WHERE id IN (${requestAliases.map(() => '?').join(',')})`,
           [
             nextRole,
             JSON.stringify(validCompanyIds),
             normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin"),
             normalizeWhitespace(requestUser?.name || req.auth?.email || "Admin"),
-            resolvedEmail,
+            ...requestAliases,
           ]
-        ).catch(() => undefined);
+        ).catch(ignoreMissingOptionalTable);
       }
 
       const companyIdsJson = JSON.stringify(validCompanyIds);
-      const department = normalizeDepartmentForRole(nextRole, String(dolibarrUser?.job || ""));
       const updateValues = [
         nextRole,
         primaryCompany.id,
@@ -1057,52 +829,60 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
         department,
         primaryCompany.primaryBranch || requestUser?.branch || "Main Branch",
       ];
-      await conn.execute(
+      await transaction.execute(
         `UPDATE lff_users
          SET role = ?, company_id = ?, company_name = ?, company_ids_json = ?,
              department = ?, branch = ?, approval_status = 'approved', updated_at = NOW()
-         WHERE id = ? OR LOWER(TRIM(email)) = ?`,
-        [...updateValues, resolvedUserId || "__none__", resolvedEmail || "__none__"]
-      ).catch(() => undefined);
-      await conn.execute(
+         WHERE id IN (${aliasPlaceholders})`,
+        [...updateValues, ...attendanceAliases]
+      ).catch(ignoreMissingOptionalTable);
+      await transaction.execute(
         `UPDATE lff_employees
          SET role = ?, company_id = ?, department = ?, branch = ?
-         WHERE id = ? OR LOWER(TRIM(email)) = ?`,
+         WHERE id IN (${aliasPlaceholders})`,
         [
           nextRole,
           primaryCompany.id,
           department,
           primaryCompany.primaryBranch || requestUser?.branch || "Main Branch",
-          resolvedUserId || "__none__",
-          resolvedEmail || "__none__",
+          ...attendanceAliases,
         ]
-      ).catch(() => undefined);
+      ).catch(ignoreMissingOptionalTable);
 
-      const geofenceIdentityIds = Array.from(new Set([
-        resolvedUserId,
-        resolvedUserId ? `dolibarr_${resolvedUserId}` : "",
-        resolvedEmail,
-        resolvedLogin,
-        targetId,
-      ].map((item) => normalizeWhitespace(String(item || ""))).filter(Boolean)));
-      await syncWorkspaceGeofenceAccess(conn, geofenceIdentityIds, validCompanyIds).catch((error: unknown) => {
-        console.warn("Workspace geofence sync failed", error);
-      });
+      const geofenceIdentityIds = [resolvedUserId, ...attendanceAliases.filter((id: string) => id !== resolvedUserId)];
+      await syncWorkspaceGeofenceAccess(transaction, geofenceIdentityIds, validCompanyIds);
       await saveUserWorkspaceAccess(
-        conn,
+        transaction as any,
         resolvedUserId || targetId,
         validCompanyIds,
         normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin"),
       );
 
       await closeOpenAttendanceOutsideWorkspaceAccess(
-        conn,
-        geofenceIdentityIds,
+        transaction,
+        attendanceAliases,
         validCompanyIds,
         normalizeWhitespace(requestUser?.name || req.auth?.email || "Admin"),
       );
 
+      if (hasAutoCheckoutSetting) {
+        const policyUserId = resolvedUserId || targetId;
+        const actorId = normalizeWhitespace(requestUser?.id || req.auth?.sub || "admin");
+        await saveAutoCheckoutPolicy(transaction as any, policyUserId, body.autoCheckoutEnabled as boolean, actorId);
+        await saveTrackingPolicy(transaction as any, policyUserId, body.trackingEnabled as boolean, actorId);
+      }
+        await transaction.commit();
+      } catch (error) {
+        await transaction.rollback();
+        throw error;
+      } finally {
+        if (!borrowedConnection) transaction.release();
+      }
+
+      });
+
       if (resolvedEmail) removeAuthUserByEmail(resolvedEmail);
+      let warning: string | undefined;
       if (isAdminRole) {
         await forceDolibarrAdminPrivilegesForUserIdentity({
           id: resolvedUserId,
@@ -1117,11 +897,15 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
           branch: primaryCompany.primaryBranch || requestUser?.branch || "Main Branch",
           phone: "",
           joinDate: new Date().toISOString().slice(0, 10),
+        }).catch((error: unknown) => {
+          console.error("Additional Dolibarr admin privilege sync failed after access commit", error);
+          warning = "Access was saved, but additional Dolibarr admin privileges could not be synchronized. Contact the server administrator.";
         });
       }
 
       res.json({
         ok: true,
+        ...(warning ? { warning } : {}),
         user: {
           id: resolvedUserId || targetId,
           email: resolvedEmail,
@@ -1130,6 +914,10 @@ app.patch("/api/users/:id/access", requireAuth, requireRoles("admin"), async (re
           companyId: primaryCompany.id,
           companyName: primaryCompany.name,
           companyIds: validCompanyIds,
+          ...(hasAutoCheckoutSetting ? {
+            autoCheckoutEnabled: body.autoCheckoutEnabled,
+            trackingEnabled: body.trackingEnabled,
+          } : {}),
         },
       });
     } catch (error) {

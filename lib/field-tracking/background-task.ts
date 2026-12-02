@@ -16,10 +16,11 @@ try {
       }
       const locations = (data as { locations?: Location.LocationObject[] }).locations ?? [];
       let captured = 0;
+      let captureError: string | null = null;
       let latestCaptured: Awaited<ReturnType<typeof persistFieldLocation>> = null;
       for (const location of locations) {
-        const point = await persistFieldLocation(location).catch((failure: unknown) => {
-          void setState('last_tracker_error', failure instanceof Error ? failure.message : 'background_capture_failed');
+        const point = await persistFieldLocation(location, 'background').catch((failure: unknown) => {
+          captureError = failure instanceof Error ? failure.message : 'background_capture_failed';
           return null;
         });
         if (point) {
@@ -28,11 +29,19 @@ try {
         }
       }
       await processAttendanceLocationBatch(locations).catch(() => undefined);
-      if (captured) {
+      if (captureError) {
         await Promise.all([
-          setState('tracker_state', 'tracking'),
+          setState('tracker_state', 'degraded'),
+          setState('last_tracker_error', captureError),
+        ]).catch(() => undefined);
+      } else if (captured) {
+        const usable = latestCaptured?.routeEligible || latestCaptured?.rejectionReason === 'stationary_noise';
+        await Promise.all([
+          setState('tracker_state', usable ? 'tracking' : 'degraded'),
           setState('last_tracker_error', ''),
         ]).catch(() => undefined);
+      }
+      if (captured) {
         await syncFieldOutbox().catch(() => undefined);
       }
       await maybeSendFieldHeartbeat({ locations, capturedPoint: latestCaptured }).catch(() => undefined);

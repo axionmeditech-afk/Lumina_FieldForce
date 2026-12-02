@@ -1,3 +1,6 @@
+import { AttendanceDeliveryPanel } from "@/components/AttendanceDeliveryPanel";
+import { attendanceTimeReviewWarning, systemAttendanceReviewLabel } from "@/lib/attendance-review";
+import { readTrackingPreview } from "@/lib/field-tracking/tracking/preview";
 import * as Crypto from "expo-crypto";
 import { isUsableLocationSample } from "@/lib/location-evidence";
 import { useIsFocused, useLocalSearchParams } from "expo-router";
@@ -9,7 +12,6 @@ import * as Haptics from "expo-haptics";
 import * as ExpoLocation from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { LocationObject } from "expo-location";
-import { LinearGradient } from "expo-linear-gradient";
 import { useAuth } from "@/contexts/AuthContext";
 import { useAppTheme } from "@/contexts/ThemeContext";
 import { AppCanvas } from "@/components/AppCanvas";
@@ -51,7 +53,7 @@ import { refreshLocalShiftReminders } from "@/lib/employee-notifications";
 import { toMumbaiDateKey, formatMumbaiDateKey, getMumbaiDateKeyByOffset } from "@/lib/ist-time";
 import { reconcileAttendanceGeofence, startAttendanceGeofence, stopAttendanceGeofence } from "@/lib/attendance-background";
 import { prepareFieldTrackingForCheckIn, restoreFieldTrackingForActiveAttendance, startFieldTrackingForCheckIn, stopFieldTrackingForCheckOut } from "@/lib/field-tracking/attendance-lifecycle";
-import { getActiveSession as getActiveTrackingSession, getState as getTrackingState } from "@/lib/field-tracking/tracking/database";
+import { getActiveSession as getPreviewSession, getLastPoint as getPreviewPoint, getActiveSession as getActiveTrackingSession, getState as getTrackingState } from "@/lib/field-tracking/tracking/database";
 import { getFieldCheckInEligibility, type FieldCheckInEligibility } from "@/lib/field-tracking/api";
 import { getClientSecurityStatus } from "@/lib/security-client";
 import { canReviewAttendanceSignIns, isSalesRole } from "@/lib/role-access";
@@ -720,8 +722,8 @@ function buildAdminAttendanceStatuses(
       workHoursLabel: formatWorkDuration(workMinutes),
       geofenceName: latest?.geofenceName ?? latestCheckIn?.geofenceName ?? latestCheckOut?.geofenceName ?? null,
       locationLabel,
-      approvalStatus: latestCheckOut?.actionSource === "shift_cutoff" ? latestCheckOut.approvalStatus ?? "pending" : latestCheckIn?.approvalStatus ?? null,
-      autoClosed: latestCheckOut?.actionSource === "shift_cutoff",
+      approvalStatus: (latestCheckOut?.actionSource === "shift_cutoff" || latestCheckOut?.actionSource === "workspace_change" || latestCheckOut?.actionSource === "account_deactivation") ? latestCheckOut.approvalStatus ?? "pending" : latestCheckIn?.approvalStatus ?? null,
+      autoClosed: (latestCheckOut?.actionSource === "shift_cutoff" || latestCheckOut?.actionSource === "workspace_change" || latestCheckOut?.actionSource === "account_deactivation"),
       requiresReview: Boolean(latestCheckOut?.requiresReview),
       closeReason: latestCheckOut?.closeReason ?? null,
     };
@@ -939,7 +941,7 @@ function AttendanceScreenContent() {
   const [monthlySummary, setMonthlySummary] = useState<MonthlyAttendanceSummary | null>(null);
   const [monthlySummaryLoading, setMonthlySummaryLoading] = useState(false);
   const insets = useSafeAreaInsets();
-  const { colors, isDark } = useAppTheme();
+  const { colors } = useAppTheme();
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [pendingSignIns, setPendingSignIns] = useState<AttendanceRecord[]>([]);
   const [adminAttendanceStatuses, setAdminAttendanceStatuses] = useState<AdminAttendanceStatus[]>([]);
@@ -1573,6 +1575,15 @@ function AttendanceScreenContent() {
       }
 
       try {
+        if (!strict && user?.id) {
+          const preview = await readTrackingPreview(user.id, RELAXED_LOCATION_ACCURACY_METERS, { active: getPreviewSession, latest: getPreviewPoint }).catch(() => null);
+          if (preview) {
+            latestEvidenceRef.current = null;
+            setGpsEvidence("Live tracker location");
+            await handleLocationUpdate(preview);
+            return null; // preview is never submission-grade evidence
+          }
+        }
         const evidence = await getVerifiedLocationEvidence({
           minAccuracyMeters: strict ? STRICT_LOCATION_ACCURACY_METERS : RELAXED_LOCATION_ACCURACY_METERS,
           maxAttempts: strict ? 10 : 5,
@@ -2120,6 +2131,8 @@ function AttendanceScreenContent() {
     const todayEntries = records
       .filter((entry) => toMumbaiDateKey(entry.timestamp) === today)
       .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    const reviewWarning = attendanceTimeReviewWarning(todayEntries);
+    if (reviewWarning) return reviewWarning;
     let minutes = 0;
     let checkInTime: Date | null = null;
     for (const entry of todayEntries) {
@@ -2702,7 +2715,7 @@ function AttendanceScreenContent() {
                               : isCheckedOut
                                 ? colors.primary
                                 : colors.textTertiary;
-                            const statusLabel = entry.autoClosed ? (entry.requiresReview ? "Auto-closed / review" : "Auto-closed / approved") : isCheckedIn ? "Checked in" : isCheckedOut ? "Checked out" : "No activity";
+                            const statusLabel = entry.autoClosed ? (`Auto-closed / ${systemAttendanceReviewLabel(entry.approvalStatus)}`) : isCheckedIn ? "Checked in" : isCheckedOut ? "Checked out" : "No activity";
                             const statusIcon = isCheckedIn
                               ? "log-in-outline"
                               : isCheckedOut
@@ -2715,7 +2728,7 @@ function AttendanceScreenContent() {
                             ].filter(Boolean);
                             const approvalLabel =
                               entry.autoClosed
-                                ? entry.requiresReview ? "Missing checkout / HR review required" : "Auto-closed / HR approved"
+                                ? systemAttendanceReviewLabel(entry.approvalStatus)
                                 : entry.approvalStatus === "pending"
                                 ? "Pending approval"
                                 : entry.approvalStatus === "rejected"
@@ -2778,10 +2791,10 @@ function AttendanceScreenContent() {
           <View style={[styles.activeShiftBanner, { borderColor: colors.danger + "55", backgroundColor: colors.danger + "0D" }]}>
             <View style={styles.activeShiftCopy}>
               <Text style={[styles.activeShiftEyebrow, { color: colors.danger }]}>ACTIVE SHIFT</Text>
-              <Text style={[styles.activeShiftTitle, { color: colors.text }]}>You are checked in since {activeCheckinTimestamp ? formatAttendanceTime(activeCheckinTimestamp) : "today"}</Text>
-              <Text style={[styles.activeShiftHint, { color: colors.textSecondary }]}>{intent === "checkout" ? "Opened from checkout reminder. Close your shift now." : "Checkout stays visible here until your shift is closed."}</Text>
+              <Text style={[styles.activeShiftTitle, { color: colors.text }]}>Checked in since {activeCheckinTimestamp ? formatAttendanceTime(activeCheckinTimestamp) : "today"}</Text>
+              <Text style={[styles.activeShiftHint, { color: colors.textSecondary }]}>{intent === "checkout" ? "Your shift is still open." : ""}</Text>
             </View>
-            <Pressable disabled={actionLoading || permissionLoading} onPress={() => void submitAttendance("checkout")} style={[styles.activeShiftCheckout, { backgroundColor: colors.danger, opacity: actionLoading ? 0.75 : 1 }]}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Check out" disabled={actionLoading || permissionLoading || permissionExplainerOpen || !canSubmitAction} onPress={() => void submitAttendance("checkout")} style={[styles.activeShiftCheckout, { backgroundColor: colors.danger, opacity: actionLoading ? 0.75 : 1 }]}>
               {actionLoading ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="log-out-outline" size={18} color="#fff" />}
               <Text style={styles.activeShiftCheckoutText}>Check out</Text>
             </Pressable>
@@ -2793,7 +2806,7 @@ function AttendanceScreenContent() {
             <Text style={[styles.bannerText, { color: banner.text }]}>{banner.label}</Text>
             <Text style={[styles.bannerSubText, { color: colors.textSecondary }]}>
               {isFieldVisitRemoteCheckIn
-                ? "Fresh GPS and identity verification remain mandatory. Live tracking begins after check-in; directions still start only when you tap Start directions."
+                ? "Check in to start your shift. Start visit directions from Visits."
                 : isOfficeGeofenceAttendance
                   ? employeeDistanceLabel
                     ? `Office distance: ${employeeDistanceLabel}. Last GPS: ${lastStoredLocationLabel ?? "saving..."}.`
@@ -2852,6 +2865,35 @@ function AttendanceScreenContent() {
           </Pressable>
         ) : null}
 
+        {!checkedInState ? (
+        <View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Check in"
+            disabled={actionLoading || permissionLoading || permissionExplainerOpen || !canSubmitAction}
+            onPress={() => void submitAttendance(checkedInState ? "checkout" : "checkin")}
+            style={({ pressed }) => [
+              { opacity: pressed || actionLoading || !canSubmitAction ? 0.78 : 1 },
+            ]}
+          >
+            <View style={[styles.actionButton, { backgroundColor: canSubmitAction ? colors.primary : colors.textTertiary }]}>
+              {actionLoading ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <>
+                  <Ionicons
+                    name={checkedInState ? "log-out-outline" : "log-in-outline"}
+                    size={24}
+                    color="#fff"
+                  />
+                  <Text style={styles.actionText}>{checkedInState ? "Check out" : "Check in"}</Text>
+                </>
+              )}
+            </View>
+          </Pressable>
+        </View>
+        ) : null}
+
         <View style={styles.statRow}>
           <View style={[styles.statCard, { backgroundColor: colors.backgroundElevated, borderColor: colors.border }]}>
             <Text style={[styles.statValue, { color: colors.text }]}>{workingHours}</Text>
@@ -2892,7 +2934,7 @@ function AttendanceScreenContent() {
 
             <Text style={[styles.officePanelMeta, { color: colors.textSecondary }]}>
               {officeZone
-                ? "This geofence is used for secure check-in, checkout validation, and auto-checkout monitoring."
+                ? "Check in within this office boundary."
                 : "Set this workspace office GPS from Account & Access before employees use attendance."}
             </Text>
 
@@ -2930,43 +2972,7 @@ function AttendanceScreenContent() {
           </View>
         ) : null}
 
-        <View>
-          <Pressable
-            disabled={actionLoading || permissionLoading || permissionExplainerOpen || !canSubmitAction}
-            onPress={() => void submitAttendance(checkedInState ? "checkout" : "checkin")}
-            style={({ pressed }) => [
-              { opacity: pressed || actionLoading || !canSubmitAction ? 0.78 : 1 },
-            ]}
-          >
-            <LinearGradient
-              colors={
-                !canSubmitAction
-                  ? ["#94a3b8", "#64748b"]
-                  : checkedInState
-                  ? isDark
-                    ? ["#7f1d1d", "#b91c1c"]
-                    : ["#ef4444", "#dc2626"]
-                  : isDark
-                    ? ["#0b4f6c", "#1d4ed8"]
-                    : [colors.heroStart, colors.heroEnd]
-              }
-              style={styles.actionButton}
-            >
-              {actionLoading ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <>
-                  <Ionicons
-                    name={checkedInState ? "log-out-outline" : "log-in-outline"}
-                    size={24}
-                    color="#fff"
-                  />
-                  <Text style={styles.actionText}>{checkedInState ? "Secure Check-Out" : "Secure Check-In"}</Text>
-                </>
-              )}
-            </LinearGradient>
-          </Pressable>
-        </View>
+
 
         {!checkedInState && !canCheckIn ? (
           <Text style={[styles.helperWarning, { color: colors.danger }]}>
@@ -2981,6 +2987,8 @@ function AttendanceScreenContent() {
         ) : null}
           </>
         ) : null}
+
+        {user && ["admin", "hr"].includes(user.role) ? <AttendanceDeliveryPanel key={`${user.id}:${user.companyId || ""}`} /> : null}
 
         {canReviewSignIns ? (
           <View style={styles.approvalSection}>
@@ -3021,7 +3029,7 @@ function AttendanceScreenContent() {
                     >
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.logType, { color: colors.text }]}>{entry.userName}</Text>
-                        {entry.requiresReview ? <Text style={[styles.logMeta, { color: colors.warning }]}>Missing checkout · auto-closed at cutoff</Text> : null}
+                        {entry.requiresReview ? <Text style={[styles.logMeta, { color: colors.warning }]}>System close · HR review required</Text> : null}
                         <Text style={[styles.logMeta, { color: colors.textSecondary }]}>
                           {entry.geofenceName ?? locationLabel} -{" "}
                           {new Date(entry.timestamp).toLocaleTimeString([], {
@@ -3117,7 +3125,7 @@ function AttendanceScreenContent() {
                           <Text style={[styles.logMeta, { color: colors.textSecondary }]}>
                             {entry.geofenceName ?? locationLabel} -{" "}
                             {new Date(entry.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                            {entry.actionSource === "shift_cutoff" ? ` | Auto-closed / ${entry.requiresReview ? "needs HR review" : "HR approved"}` : approvalLabel ? ` | ${approvalLabel}` : ""}
+                            {(entry.actionSource === "shift_cutoff" || entry.actionSource === "workspace_change" || entry.actionSource === "account_deactivation") ? ` | Auto-closed / ${systemAttendanceReviewLabel(entry.approvalStatus)}` : approvalLabel ? ` | ${approvalLabel}` : ""}
                           </Text>
                         </>
                       );
@@ -3147,14 +3155,14 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    padding: 24,
+    padding: 16,
   },
   recoveryCard: {
     width: "100%",
     maxWidth: 420,
     borderRadius: 24,
     backgroundColor: "#FFFFFF",
-    padding: 24,
+    padding: 16,
     alignItems: "center",
     gap: 12,
     shadowColor: "#0F172A",
@@ -3199,6 +3207,8 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   dateNavButton: {
+    minWidth: 44,
+    minHeight: 44,
     padding: 8,
     justifyContent: "center",
     alignItems: "center",
@@ -3438,7 +3448,7 @@ const styles = StyleSheet.create({
   activeShiftEyebrow: { fontFamily: "Inter_700Bold", fontSize: 9, letterSpacing: 0.8 },
   activeShiftTitle: { fontFamily: "Inter_700Bold", fontSize: 14 },
   activeShiftHint: { fontFamily: "Inter_400Regular", fontSize: 10.5, lineHeight: 14 },
-  activeShiftCheckout: { minHeight: 38, borderRadius: 10, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
+  activeShiftCheckout: { minHeight: 48, borderRadius: 10, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
   activeShiftCheckoutText: { color: "#fff", fontFamily: "Inter_700Bold", fontSize: 12 },
   bannerText: {
     fontFamily: "Inter_600SemiBold",
@@ -3781,7 +3791,7 @@ const styles = StyleSheet.create({
   },
   approvalRejectButton: {
     minWidth: 72,
-    minHeight: 34,
+    minHeight: 44,
     borderRadius: 10,
     borderWidth: 1,
     alignItems: "center",
@@ -3790,7 +3800,7 @@ const styles = StyleSheet.create({
   },
   approvalApproveButton: {
     minWidth: 72,
-    minHeight: 34,
+    minHeight: 44,
     borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",

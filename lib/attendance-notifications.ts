@@ -1,3 +1,5 @@
+import { createReminderGate } from "./shift-reminder-key";
+import { getApiToken, getCurrentUser } from "./storage";
 import { Platform } from "react-native";
 import Constants from "expo-constants";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -6,6 +8,12 @@ type NotificationsModule = typeof import("expo-notifications");
 
 const ATTENDANCE_CHANNEL_ID = "attendance_auto_checkout";
 const CHECKIN_AVAILABLE_THROTTLE_PREFIX = "@lumina_checkin_available_v1:";
+
+const reminderGate = createReminderGate({
+  owner: async () => await getApiToken() ? (await getCurrentUser())?.id ?? null : null,
+  read: () => AsyncStorage.getItem("@lumina_presented_shift_reminders_v1"),
+  write: (value) => AsyncStorage.setItem("@lumina_presented_shift_reminders_v1", value),
+});
 
 let channelReady = false;
 let permissionAskedThisRun = false;
@@ -31,12 +39,10 @@ export async function getNotificationsModule(): Promise<NotificationsModule | nu
   }
   if (notificationsModule && !handlerConfigured) {
     notificationsModule.setNotificationHandler({
-      handleNotification: async () => ({
-        shouldShowBanner: true,
-        shouldShowList: true,
-        shouldPlaySound: true,
-        shouldSetBadge: false,
-      }),
+      handleNotification: async (notification) => {
+        const show = await reminderGate(notification.request.content.data ?? {});
+        return { shouldShowBanner: show, shouldShowList: show, shouldPlaySound: show, shouldSetBadge: false };
+      },
     });
     handlerConfigured = true;
   }
