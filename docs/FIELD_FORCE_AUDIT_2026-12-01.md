@@ -2024,3 +2024,16 @@ Counter: 123 → 124 specific source fixes (one combined atomic-assignment bundl
 
 
 Stage 44 final verification: **496/496 full regression tests pass**, zero skipped/cancelled/failed (193.83 seconds); **14/14 focused visit tests pass**; **98/98 disposable MySQL groups pass**, including the actual HTTP rejection check. The owned container was removed and productionDatabaseUsed=false. Whole-project typecheck passes. Changed-file lint has **0 errors / 1 existing array-type warning** in the tracking route. Final diff check passes. No builds were run this stage at the user's request; native/device verification remains pending. Both requested assignment gaps are source/MySQL verified, not phone/production certified.
+
+
+## Stage 45 — Correct introduced Render startup failure
+
+The supplied deployment logs show successful compilation then assertCredentialRollout throwing before listen. This was an overly broad startup gate introduced in Stage 43, not an Android signing, npm audit or PORT failure. Removed the process-level throw. Middleware before business routes now returns HTTP 503/CREDENTIAL_CUTOVER_PENDING only for login/token, signup/bootstrap, approval, admin creation and credential recovery mutations while hosted cutover is pending. Responses are no-store with Retry-After. Existing-session reads/logout and unrelated routes are outside this gate; ordinary authentication remains unchanged. OPTIONS is allowed.
+
+Actual loopback HTTP regression verifies the port can listen with RENDER=true and no flag, mutation handlers are not reached, case/trailing-slash matching, unrelated routes, and acknowledgement transition. This is a middleware test, not a full deployed-backend availability or phone-login test. Missing-cutover new login remains unavailable; operator acknowledgement still requires the documented migration rehearsal and legacy-writer drain. No remote configuration, migration, push, deploy or native build performed.
+
+Initial typecheck failed with fatal native out-of-memory; lint could not launch under memory pressure and a larger shell command reported stack overflow. These were not green checks. A sequential lower-memory auth/recovery/release run passes 36/36 with zero skips/cancellations. Final compiler/lint results follow. Counter remains 124 specific product fixes / 28 source-covered / 12 open; fixing an introduced regression is not counted as another product feature.
+
+Official deployment/port documentation checked: https://render.com/docs/deploys and https://render.com/docs/web-services#port-binding. No claim that a flag proves older writers are drained.
+
+Stage 45 final checks: sequential whole-project typecheck passes; changed-file lint passes with no warnings/errors; diff check passes. 36/36 focused auth/recovery/release tests pass. Changes remain uncommitted on local main; no push/deployment or production smoke test was performed.

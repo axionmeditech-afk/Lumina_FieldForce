@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { assertCredentialRollout } from '../server/services/credential-rollout';
+import { isCredentialCutoverPending } from '../server/services/credential-rollout';
 const require = createRequire(import.meta.url);
 const { applyReleaseSigning } = require('../plugins/with-release-signing');
 
@@ -16,13 +16,13 @@ test('prebuild removes release debug fallback, retains debug and is idempotent',
   assert.equal(applyReleaseSigning(output), output);
   assert.throws(() => applyReleaseSigning('unexpected template'), /Review Android/);
 });
-test('hosted server refuses unacknowledged credential cutover', () => {
+test('hosted cutover status is reported without throwing at startup', () => {
   const environments: Partial<NodeJS.ProcessEnv>[] = [{ NODE_ENV: 'production' }, { RENDER: 'true' }, { NODE_ENV: 'production', LFF_CREDENTIAL_CUTOVER: 'false' }];
   for (const env of environments) {
-    assert.throws(() => assertCredentialRollout(env), /Credential cutover required/);
+    assert.equal(isCredentialCutoverPending(env), true);
   }
-  assert.doesNotThrow(() => assertCredentialRollout({ NODE_ENV: 'test' }));
-  assert.doesNotThrow(() => assertCredentialRollout({ NODE_ENV: 'production', LFF_CREDENTIAL_CUTOVER: 'account-owned-v1' }));
+  assert.equal(isCredentialCutoverPending({ NODE_ENV: 'test' }), false);
+  assert.equal(isCredentialCutoverPending({ NODE_ENV: 'production', LFF_CREDENTIAL_CUTOVER: 'account-owned-v1' }), false);
 });
 test('iOS local and Codemagic offsets are incremented and persistent signing plugin enabled', () => {
   const app = JSON.parse(readFileSync('app.json', 'utf8')).expo;

@@ -1,5 +1,7 @@
 # Field-force progress — 8 December 2026
 
+**Stage 45 correction:** user-reported Render logs confirmed the Stage 43 startup guard crashed the process before listening. It is replaced locally with scoped HTTP 503 responses for credential operations during pending cutover. Existing-session routes are not blocked by this guard; new login still requires the coordinated cutover. No push/deploy performed. Counter stays 124 specific product fixes / 28 source-covered / 12 open; correcting an introduced regression is not another completed product feature.
+
 **Stage 44:** assignment target workspace validation and concurrent queue ordering now share the canonical account lock and a transaction. **124 specific fixes; 28 major source-covered / 12 open.** 496/496 full tests, 14/14 focused tests and 98/98 disposable MySQL groups pass; typecheck passes, changed-file lint has 0 errors / 1 existing warning. No build/install/deploy. Broad visit/native/release gates remain open.
 
 **Stage 43 release preparation:** iOS build number 19 → 20 and Codemagic offset 18 → 19; persistent Android signing guard and production credential-cutover acknowledgement added. 15 focused tests, 3 final release tests, typecheck, changed-file lint and backend compilation pass. Counts remain 123 recorded product fixes / 28 major source-covered / 12 open. The assignment-create target-workspace/queue gaps identified here are addressed by Stage 44. Native signing, staged migration and cutover were not performed. See [release preparation](RELEASE_PREPARATION_2026-12-08.md).

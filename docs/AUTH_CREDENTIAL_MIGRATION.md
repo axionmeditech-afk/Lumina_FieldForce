@@ -31,7 +31,7 @@ Admin reviewers retain the existing global review capability. HR/managers see an
 
 ## Boundaries still open
 
-Production (`NODE_ENV=production`) and Render (`RENDER=true`) startup now require `LFF_CREDENTIAL_CUTOVER=account-owned-v1` before registering routes. This is an operator acknowledgement, not proof that old writers stopped. Set it only after the staging rehearsal and legacy-instance drain described above. Local development/tests remain unaffected. A deploy without it intentionally fails startup.
+Stage 45 replaces the startup blocker: production/Render now start without the acknowledgement. Until `LFF_CREDENTIAL_CUTOVER=account-owned-v1` is set, login/token issuance, signup/bootstrap, approval, admin creation and credential recovery writes return HTTP 503/CREDENTIAL_CUTOVER_PENDING. Existing-session reads/logout and unrelated routes are outside this guard. OPTIONS remains available. This removes the process crash but does NOT restore new sign-ins before cutover. The flag is an operator acknowledgement, not proof old writers stopped; set it only after staging rehearsal and draining legacy instances.
 
 For the first incompatible transition, use a maintenance window: stop/drain old authentication writers and in-flight requests across all replicas, complete the approved migration, then start only the new version with this acknowledgement. Validate test-account authentication/recovery/access before reopening traffic. A pre-deploy migration alone does not stop old writers; no live cutover was performed. See [Render deployment behavior](https://render.com/docs/deploys).
 
