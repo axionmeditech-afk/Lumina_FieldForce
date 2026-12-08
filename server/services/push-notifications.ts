@@ -1,3 +1,4 @@
+import {authorizedSupervisorRegistrations} from './supervisor-push-scope';
 import type { Pool } from "mysql2/promise";
 import { ensurePushReceiptTable,recordPushTickets,type PushRegistration } from './push-receipts';
 
@@ -131,55 +132,32 @@ export async function sendPushToCompanySupervisors(pool: Pool, input: {
   companyId: string;
   payload: PushPayload;
 }): Promise<PushSendResult> {
-  await ensurePushDevicesTable(pool);
-  let rows: any[] = [];
   try {
-    [rows] = await pool.execute<any[]>(
-      `SELECT DISTINCT pd.push_token
-       FROM lff_push_devices pd
-       LEFT JOIN lff_users direct_user ON direct_user.id=pd.user_id
-       LEFT JOIN nmy5_user dol_user
-         ON CAST(dol_user.rowid AS CHAR)=REPLACE(LOWER(pd.user_id), 'dolibarr_', '')
-       LEFT JOIN lff_users mapped_user ON LOWER(TRIM(mapped_user.email))=LOWER(TRIM(dol_user.email))
-       WHERE pd.active=1 AND pd.company_id=?
-         AND (
-           direct_user.role IN ('admin','hr','manager')
-           OR mapped_user.role IN ('admin','hr','manager')
-           OR dol_user.admin=1
-           OR LOWER(COALESCE(dol_user.job,'')) REGEXP 'manager|supervisor|human resources|(^|[^a-z])hr([^a-z]|$)'
-         )`,
-      [input.companyId],
-    );
-  } catch (error) {
-    // Older deployments may not have lff_users. Preserve direct Dolibarr admin
-    // delivery instead of turning an operational event into a request failure.
-    try {
-      [rows] = await pool.execute<any[]>(
-        `SELECT DISTINCT pd.push_token
-         FROM lff_push_devices pd
-         INNER JOIN nmy5_user dol_user
-           ON CAST(dol_user.rowid AS CHAR)=REPLACE(LOWER(pd.user_id), 'dolibarr_', '')
-         WHERE pd.active=1 AND pd.company_id=?
-           AND (dol_user.admin=1 OR LOWER(COALESCE(dol_user.job,'')) REGEXP 'manager|supervisor|human resources|(^|[^a-z])hr([^a-z]|$)')`,
-        [input.companyId],
-      );
-    } catch (fallbackError) {
-      console.warn('[push] supervisor recipient lookup failed', fallbackError instanceof Error ? fallbackError.message : fallbackError);
-      return { attempted: 0, delivered: 0, failed: 0 };
-    }
-    console.warn('[push] supervisor lookup used Dolibarr compatibility path', error instanceof Error ? error.message : error);
+    await ensurePushDevicesTable(pool);
+    const [rows]=await pool.execute<any[]>('SELECT push_token,user_id,device_id,last_seen_at FROM lff_push_devices WHERE active=1 AND company_id=?',[input.companyId]);
+    return await sendExpoPushTokens(pool,rows.map(row=>String(row.push_token||'')),input.payload,{companyId:input.companyId,registrations:rows as PushRegistration[]});
+  } catch {
+    // Driver errors can include token lists/SQL. Callers may log this error, so
+    // expose only the category; do not attach the sensitive original as a cause.
+    throw new Error('Supervisor notification recipient verification is unavailable.');
   }
-  return sendExpoPushTokens(pool, rows.map((row) => String(row.push_token || '')), input.payload);
 }
 
-async function sendExpoPushTokens(pool: Pool, rawTokens: string[], payload: PushPayload): Promise<PushSendResult> {
+async function sendExpoPushTokens(pool: Pool, rawTokens: string[], payload: PushPayload, supervisor?:{companyId:string;registrations:PushRegistration[]}): Promise<PushSendResult> {
   const tokens = [...new Set(rawTokens.filter(isExpoPushToken))];
-  const result: PushSendResult = { attempted: tokens.length, delivered: 0, failed: 0 };
+  const result: PushSendResult = { attempted: supervisor?0:tokens.length, delivered: 0, failed: 0 };
   if (tokens.length) await ensurePushReceiptTable(pool);
   for (let offset = 0; offset < tokens.length; offset += MAX_BATCH_SIZE) {
     if (payload.expiration !== undefined && (!Number.isFinite(payload.expiration) || payload.expiration <= Math.floor(Date.now()/1000))) break;
-    const chunk = tokens.slice(offset, offset + MAX_BATCH_SIZE);
-    const [registrations]=await pool.execute<any[]>('SELECT push_token,user_id,device_id,last_seen_at FROM lff_push_devices WHERE push_token IN ('+chunk.map(()=>'?').join(',')+')',chunk);
+    let chunk = tokens.slice(offset, offset + MAX_BATCH_SIZE);
+    let registrations:PushRegistration[];
+    if(supervisor) {
+      registrations=await authorizedSupervisorRegistrations(pool,supervisor.companyId,supervisor.registrations.filter(row=>chunk.includes(row.push_token)));
+      chunk=registrations.map(row=>row.push_token);result.attempted+=chunk.length;
+      if(!chunk.length)continue;
+    } else {
+      [registrations]=await pool.execute<any[]>('SELECT push_token,user_id,device_id,last_seen_at FROM lff_push_devices WHERE push_token IN ('+chunk.map(()=>'?').join(',')+')',chunk);
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
     try {

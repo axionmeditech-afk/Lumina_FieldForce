@@ -20,7 +20,7 @@ workflows:
       vars:
         BUNDLE_ID: "com.luminafieldforce"
         APP_STORE_APP_ID: "6761368486"
-        IOS_BUILD_NUMBER_BASE: "18"
+        IOS_BUILD_NUMBER_BASE: "19"
         APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS: "--apple-id 6761368486"
       node: 22.14.0
       xcode: latest
@@ -41,6 +41,11 @@ workflows:
       - name: Install JavaScript dependencies
         script: |
           npm ci
+      - name: Validate release configuration and visit regressions
+        script: |
+          set -eu
+          npx tsc --noEmit
+          npx tsx --test --test-concurrency=1 tests/release-config.test.ts tests/field-visit-workflow.test.ts tests/visit-navigation-races.test.ts tests/visit-screen-races.test.ts
       - name: Generate iOS native project from Expo
         script: |
           npx expo prebuild --platform ios --non-interactive

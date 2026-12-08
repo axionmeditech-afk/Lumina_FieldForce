@@ -16,7 +16,7 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.luminafieldforce",
-      "buildNumber": "19",
+      "buildNumber": "20",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       },
@@ -84,7 +84,8 @@
           "locationAlwaysAndWhenInUsePermission": "Allow background location to automatically check out when you leave your office during an active attendance session."
         }
       ],
-      "expo-notifications"
+      "expo-notifications",
+      "./plugins/with-release-signing"
     ],
     "experiments": {
       "typedRoutes": true,

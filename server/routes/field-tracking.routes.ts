@@ -1,3 +1,4 @@
+import { withVisitAssignment, VisitAssignmentScopeError } from '../services/visit-assignment';
 import { readHistoryPage, HistoryPageError } from "../services/history-pagination";
 import { registerTrackingDiagnosticRoutes } from './tracking-diagnostics.routes';
 import { normalizeTimezoneOffset, localDateKey, localDateBounds, monthDateBounds, mapDailyActivity, asDateMillis, asIsoDate, mapKpiPoint, isValidKpiPoint, isHistoricalRoutePoint, haversineMetres, summarizeTrackingDay, evaluateSignificantMovement } from "@/lib/field-tracking/history-metrics";
@@ -414,29 +415,31 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const pool = await deps.getMySqlPool();
-    const identity = await requireIdentity(pool, parsed.data.employeeId, res);
-    if (!identity) return;
-    const employeeId = identity.canonicalId;
-    const [sequenceRows] = await pool.execute<any[]>(
-      `SELECT COALESCE(MAX(queue_order), 0) AS last_order
-       FROM lff_place_assignments
-       WHERE company_id=? AND employee_id IN (${identity.aliases.map(() => '?').join(',')}) AND scheduled_date=? AND status IN ('pending','in_progress')`,
-      [companyId, ...identity.aliases, parsed.data.scheduledDate],
-    );
-    const queueOrder = Number(sequenceRows[0]?.last_order || 0) + 1;
     const id = randomUUID();
-    await pool.execute(
-      `INSERT INTO lff_place_assignments
-        (id, company_id, employee_id, assigned_by, place_id, place_name, place_address,
-         latitude, longitude, queue_order, scheduled_date, scheduled_time, notes, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(3), NOW(3))`,
-      [
-        id, companyId, employeeId, String(req.auth?.sub || ''),
-        parsed.data.place.placeId, parsed.data.place.name, parsed.data.place.address,
-        parsed.data.place.latitude, parsed.data.place.longitude, queueOrder,
-        parsed.data.scheduledDate, `${parsed.data.scheduledTime}:00`, parsed.data.notes || null,
-      ],
-    );
+    let employeeId: string, queueOrder: number;
+    try {
+      const created = await withVisitAssignment(pool, parsed.data.employeeId, companyId, parsed.data.scheduledDate, async (conn, identity, queueOrder) => {
+        const employeeId = identity.canonicalId;
+        await conn.execute(
+          `INSERT INTO lff_place_assignments
+            (id, company_id, employee_id, assigned_by, place_id, place_name, place_address,
+             latitude, longitude, queue_order, scheduled_date, scheduled_time, notes, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(3), NOW(3))`,
+          [
+            id, companyId, employeeId, String(req.auth?.sub || ''),
+            parsed.data.place.placeId, parsed.data.place.name, parsed.data.place.address,
+            parsed.data.place.latitude, parsed.data.place.longitude, queueOrder,
+            parsed.data.scheduledDate, `${parsed.data.scheduledTime}:00`, parsed.data.notes || null,
+          ],
+        );
+        return { employeeId, queueOrder };
+      });
+      employeeId = created.employeeId; queueOrder = created.queueOrder;
+    } catch (error) {
+      const status = error instanceof VisitAssignmentScopeError || error instanceof AccountDisabledError ? 403 : error instanceof IdentityRecoveryError ? 409 : 503;
+      res.status(status).json({ code: status === 403 ? 'ASSIGNMENT_WORKSPACE_FORBIDDEN' : 'ASSIGNMENT_RETRY', message: status === 403 ? 'Employee is inactive or no longer assigned to this workspace. Reload the roster.' : 'Visit assignment could not be confirmed. Reload visits before retrying.' });
+      return;
+    }
     const alertTitle = 'New field visit assigned';
     const alertBody = `${parsed.data.place.name} on ${parsed.data.scheduledDate} at ${parsed.data.scheduledTime}`;
     if (deps.insertNotificationInMySql) {

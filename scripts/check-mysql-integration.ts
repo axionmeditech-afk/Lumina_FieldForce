@@ -1,3 +1,5 @@
+import {runVisitAssignmentChecks} from './mysql-visit-assignment';
+import {runSupervisorPushChecks} from './mysql-supervisor-push';
 import {runCredentialFlowChecks} from './mysql-credential-flows';
 import { runAccountActionChecks } from './mysql-account-actions-checks';
 import { runAuthProvisioningChecks } from './mysql-auth-provisioning';
@@ -212,6 +214,8 @@ async function main() {
     await runAccountActionChecks(db, check);
     await runAuthProvisioningChecks(db, check);
     await runCredentialFlowChecks(db, check);
+    await runSupervisorPushChecks(db, check);
+    await runVisitAssignmentChecks(db, check);
     const [plan] = await db.query<any[]>('EXPLAIN SELECT session_id,sequence_no FROM lff_tracking_points WHERE company_id=? AND employee_id IN (?,?) AND captured_at>=? AND captured_at<? ORDER BY captured_at,session_id,sequence_no LIMIT 2001', ['office', '51', 'old-app', input.start, input.end]);
     console.log(JSON.stringify({ queryPlan: plan.map((row) => ({ table: row.table, type: row.type, key: row.key, rows: row.rows, extra: row.Extra })) }));
     console.log(JSON.stringify({ passed: passed.length, checks: passed, productionDatabaseUsed: false }));

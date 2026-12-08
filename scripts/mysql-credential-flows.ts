@@ -166,6 +166,17 @@ export async function runCredentialFlowChecks(db:Pool,check:(name:string,work:()
     assert.deepEqual(JSON.parse(access[0].company_ids_json),['credential-office']);assert.deepEqual(d.record.user.companyIds,['credential-office']);
     const unassigned=draft('admin');await flow.create(unassigned.record,'Workspace not created',{kind:'admin',actorId:'9901',systemAdministrator:false});
     assert.equal(unassigned.record.user.companyId,'');assert.deepEqual(unassigned.record.user.companyIds,[]);
+    await db.query("INSERT INTO lff_companies(id,name,legal_name,created_at,updated_at) VALUES ('credential-second','Credential Second','Credential Second',NOW(),NOW())");
+    for(const ids of [['credential-second','credential-office'],[]]) {
+      const legacy=draft('admin'),oldId=legacy.record.user.id;
+      await db.query("INSERT INTO lff_users(id,email,approval_status) VALUES (?,?,'approved')",[oldId,legacy.record.user.email]);
+      await db.query('INSERT INTO lff_user_workspace_access(user_id,company_ids_json,updated_by) VALUES (?,?,?)',[oldId,JSON.stringify(ids),'prior-reviewer']);
+      await flow.create(legacy.record,'Credential Office',{kind:'admin',actorId:'9901',systemAdministrator:false});
+      assert.deepEqual(legacy.record.user.companyIds,ids);
+      const [retained]=await db.query<any[]>('SELECT company_ids_json,updated_by FROM lff_user_workspace_access WHERE user_id=?',[legacy.record.user.id]);
+      assert.deepEqual(JSON.parse(retained[0].company_ids_json),ids);assert.equal(retained[0].updated_by,'prior-reviewer');
+    }
+
     assert(await verifyAccountPassword(db,d.record.user.id,'FixturePassword12!',verify,hash));
     const privileged=draft('admin');await assert.rejects(flow.create(privileged.record,'Credential Office',{kind:'admin',actorId:d.record.user.id,systemAdministrator:true}),/system administrator/);
   });

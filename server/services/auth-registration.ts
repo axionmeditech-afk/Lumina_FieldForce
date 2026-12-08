@@ -91,11 +91,26 @@ export function createAuthRegistration(deps:Deps) {
         if(!owner)throw new IdentityRecoveryError('Created account could not be verified.');
         const credentialVersion=retainedCredential?.version || await writeAccountCredential(conn,owner,record.passwordHash,input.kind);
         if(input.kind!=='pending') {
-          const [workspaces]=await conn.query<any[]>('SELECT id,name FROM lff_companies WHERE LOWER(TRIM(name))=? FOR SHARE',[company.trim().toLowerCase()]);
-          if(workspaces.length>1)throw new AuthFlowError(409,'WORKSPACE_AMBIGUOUS','Workspace name is ambiguous. Use a unique existing workspace.');
-          const selected=workspaces[0],ids=selected?[String(selected.id)]:[];
-          await conn.execute(`INSERT INTO lff_user_workspace_access(user_id,company_ids_json,updated_by) VALUES (?,?,?)
-            ON DUPLICATE KEY UPDATE company_ids_json=VALUES(company_ids_json),updated_by=VALUES(updated_by),updated_at=NOW(3)`,[record.user.id,JSON.stringify(ids),input.actorId||record.user.id]);
+          const [saved]=await conn.query<any[]>('SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id=? FOR UPDATE',[record.user.id]);
+          let ids:string[]=[],selected:any;
+          if(saved[0]) {
+            // Policy migration may already have recovered an administrator's decision.
+            // Preserve that row, including explicit empty access and its audit metadata.
+            let parsed:unknown;
+            try {parsed=JSON.parse(saved[0].company_ids_json);}
+            catch {throw new AuthFlowError(409,'WORKSPACE_INVALID','Saved workspace access needs administrator review.');}
+            if(!Array.isArray(parsed)||parsed.some(id=>typeof id!=='string'||!id.trim()))throw new AuthFlowError(409,'WORKSPACE_INVALID','Saved workspace access needs administrator review.');
+            if(parsed.length) {
+              const [workspaces]=await conn.query<any[]>(`SELECT id,name FROM lff_companies WHERE id IN (${parsed.map(()=>'?').join(',')}) FOR SHARE`,parsed);
+              ids=[...new Set<string>(parsed)].filter(id=>workspaces.some(row=>row.id===id));
+              selected=workspaces.find(row=>row.id===ids[0]);
+            }
+          } else {
+            const [workspaces]=await conn.query<any[]>('SELECT id,name FROM lff_companies WHERE LOWER(TRIM(name))=? FOR SHARE',[company.trim().toLowerCase()]);
+            if(workspaces.length>1)throw new AuthFlowError(409,'WORKSPACE_AMBIGUOUS','Workspace name is ambiguous. Use a unique existing workspace.');
+            selected=workspaces[0];ids=selected?[String(selected.id)]:[];
+            await conn.execute('INSERT INTO lff_user_workspace_access(user_id,company_ids_json,updated_by) VALUES (?,?,?)',[record.user.id,JSON.stringify(ids),input.actorId||record.user.id]);
+          }
           if(ids.length)await syncApprovedGeofences(conn,record.user.id,ids);
           // A company name in a registration form does not create a workspace.
           record.user.companyIds=ids;record.user.companyId=ids[0]||'';record.user.companyName=selected?.name||'';

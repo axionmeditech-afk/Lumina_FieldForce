@@ -1,4 +1,4 @@
-# Specific fix ledger — 5 December 2026
+# Specific fix ledger — 8 December 2026
 
 This ledger starts at Stage 10, using the saved evidence in the audit. It does not retroactively count all earlier work or every test. Each row is one distinct source correction/improvement; several rows can advance the same broader product item. Source verification is not Android, external payroll or production verification.
 
@@ -36,6 +36,8 @@ This ledger starts at Stage 10, using the saved evidence in the audit. It does n
 | 39 | 2 coherent source improvements | **119** | **28 / 12** |
 | 40 | 2 coherent transaction/credential bundles | **121** | **28 / 12** |
 | 41 | 1 request-authorization/role bundle | **122** | **28 / 12** |
+| 42 | 1 supervisor-recipient isolation bundle | **123** | **28 / 12** |
+| 44 | 1 | 124 | 28 / 12 |
 
 | ID | Stage | Specific correction | Evidence |
 |---|---|---|---|
@@ -163,6 +165,8 @@ This ledger starts at Stage 10, using the saved evidence in the audit. It does n
 | D121 | 40 | Account-owned credential migration/recovery bundle: unique legacy verification, explicit exact-account recovery, generation/version guards, atomic scoped session revocation and keyed audit, stale-password token prevention and compact recovery UI | Shared-email isolation, no legacy fallback, rollback, replay/superseded replay, concurrency, generation change, HTTP bootstrap version binding and actual component callback regressions. Phone/mixed-version rollout remains unverified |
 | D122 | 41 | Request review authorization and role hydration: scope list and decision to current source/destination workspaces, no global cache on outage, reject numeric coercion of unprovisioned IDs, retain explicit provisioned app roles after DB reload | Source-scope/HTTP regressions and disposable MySQL source-workspace, request-stealing, revocation, safe rejection, app-admin/native-right separation checks; final totals recorded in the audit |
 
+| D123 | 42 | Supervisor operational push uses exact current/verified identity, active role, authoritative saved workspace and deactivation checks; avoids shared-email role borrowing/collation joins, suppresses changed registrations and removes unscoped failure fallback | 491 full regressions, 91 disposable MySQL groups and 17 final follow-up tests pass. Mixed-collation/shared-email/empty/foreign scope, rotation/revocation and sanitized failure checks; final typecheck and server compilation pass, lint has 0 errors / 48 existing warnings. Provider/phone delivery remains unverified |
+
 
 
 
@@ -176,3 +180,6 @@ Stage 15 advances UI structure and measured JS/request work, not physical frame 
 
 
 Stage 16 addresses the specific delete/reset/deactivation blockers discovered in Stage 15. It does not reconstruct deleted identity evidence, establish identical-ID account generations, certify every authorization consumer, cancel every in-flight request/provider message or prove a complete professional UI on the phone. Eight source fixes are grouped above; test assertions and neutral color replacements are not counted separately. Broad count remains 27 source-covered / 13 open. See the Stage 16 audit for migration and validation boundaries.
+
+
+| D124 | 44 | Visit assignment target-workspace validation and queue allocation share the canonical account lock and one database transaction; active-account/access proof, canonical-empty precedence, verified aliases, rollback and post-commit notifications | 496 full tests and 98 disposable MySQL groups pass, covering concurrency/revocation/rollback and HTTP denial; typecheck passes. No native or deployment claim |
