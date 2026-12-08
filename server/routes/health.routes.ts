@@ -1,3 +1,4 @@
+import {isCredentialMaintenanceEnabled} from "../services/credential-rollout";
 import type { Express } from "express";
 import {
   getGeospatialProvider,
@@ -13,6 +14,7 @@ export function registerHealthRoutes(app: Express, deps: HealthRouteDeps) {
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
+      authMaintenance: isCredentialMaintenanceEnabled(process.env),
       edition: "attendance-geofencing",
       commit: process.env.RENDER_GIT_COMMIT || null,
       ts: new Date().toISOString(),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { isCredentialCutoverPending } from '../server/services/credential-rollout';
+import { isCredentialMaintenanceEnabled } from '../server/services/credential-rollout';
 const require = createRequire(import.meta.url);
 const { applyReleaseSigning } = require('../plugins/with-release-signing');
 
@@ -16,13 +16,10 @@ test('prebuild removes release debug fallback, retains debug and is idempotent',
   assert.equal(applyReleaseSigning(output), output);
   assert.throws(() => applyReleaseSigning('unexpected template'), /Review Android/);
 });
-test('hosted cutover status is reported without throwing at startup', () => {
-  const environments: Partial<NodeJS.ProcessEnv>[] = [{ NODE_ENV: 'production' }, { RENDER: 'true' }, { NODE_ENV: 'production', LFF_CREDENTIAL_CUTOVER: 'false' }];
-  for (const env of environments) {
-    assert.equal(isCredentialCutoverPending(env), true);
-  }
-  assert.equal(isCredentialCutoverPending({ NODE_ENV: 'test' }), false);
-  assert.equal(isCredentialCutoverPending({ NODE_ENV: 'production', LFF_CREDENTIAL_CUTOVER: 'account-owned-v1' }), false);
+test('missing or legacy deployment flags never disable normal auth; maintenance is explicit', () => {
+  for (const env of [{RENDER:'true'},{NODE_ENV:'production' as const},{LFF_CREDENTIAL_CUTOVER:'invalid'},{}]) assert.equal(isCredentialMaintenanceEnabled(env),false);
+  assert.equal(isCredentialMaintenanceEnabled({LFF_AUTH_MAINTENANCE:'true'}),true);
+  assert.equal(isCredentialMaintenanceEnabled({LFF_AUTH_MAINTENANCE:'false'}),false);
 });
 test('iOS local and Codemagic offsets are incremented and persistent signing plugin enabled', () => {
   const app = JSON.parse(readFileSync('app.json', 'utf8')).expo;

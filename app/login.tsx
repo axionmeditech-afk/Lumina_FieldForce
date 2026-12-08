@@ -403,7 +403,8 @@ export default function LoginScreen() {
             <View style={[styles.formFooter, { borderTopColor: colors.borderLight }]}>
               <MaterialCommunityIcons name="lightning-bolt-circle" size={18} color={colors.primary} />
               <Text style={[styles.formFooterText, { color: colors.textSecondary }]}>
-                {mode === "signin"
+                {loading ? "Connecting to the server. This can take up to 90 seconds."
+                  : mode === "signin"
                   ? "Use your approved company credentials to continue."
                   : "New accounts stay pending until admin approval."}
               </Text>

@@ -183,3 +183,8 @@ Stage 16 addresses the specific delete/reset/deactivation blockers discovered in
 
 
 | D124 | 44 | Visit assignment target-workspace validation and queue allocation share the canonical account lock and one database transaction; active-account/access proof, canonical-empty precedence, verified aliases, rollback and post-commit notifications | 496 full tests and 98 disposable MySQL groups pass, covering concurrency/revocation/rollback and HTTP denial; typecheck passes. No native or deployment claim |
+
+
+| D125 | 46 | Interactive authentication cold-start tolerance: 90-second login/signup, 30-second profile verification, one token attempt per login, propagated transport errors and concise authoritative API errors | Fake deadline abort/cleanup, extracted production login and HTTP maintenance/default-enabled regressions; final counts in audit. Increased deadline does not guarantee Render availability |
+
+Stage 46: +1 source fix, cumulative 125; major count 28 source-covered / 12 open. Removing the introduced default auth denial is a regression correction, not an additional counted feature.

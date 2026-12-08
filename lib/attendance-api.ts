@@ -480,6 +480,11 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
           continue;
         }
 
+        if (isAuthRoute && response.status === 503 && messageFromJson) {
+          const details = parsed as Record<string, unknown>;
+          throw new ApiHttpError(messageFromJson, 503, typeof details.code === 'string' ? details.code : null, details);
+        }
+
         const shouldTryNextBase =
           response.status === 404 ||
           response.status === 502 ||
@@ -554,6 +559,7 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
 }
 
 interface AuthRequestOptions {
+  throwOnError?: boolean;
   token?: string;
   timeoutMs?: number;
   throwOnDeviceLock?: boolean;
@@ -635,7 +641,7 @@ export async function issueApiToken(
   password: string,
   options?: AuthRequestOptions
 ): Promise<string | null> {
-  const timeoutMs = Math.max(300, options?.timeoutMs ?? 1800);
+  const timeoutMs = Math.max(300, options?.timeoutMs ?? 90_000);
   const cleanIdentifier = identifier.trim();
   if (!cleanIdentifier) {
     return null;
@@ -668,6 +674,7 @@ export async function issueApiToken(
     if (options?.throwOnDeviceLock && isDeviceSessionLockedMessage(message)) {
       throw new DeviceSessionLockedError(message);
     }
+    if (options?.throwOnError) throw error;
     return null;
   }
 }
@@ -675,7 +682,7 @@ export async function issueApiToken(
 export async function getAuthenticatedApiUser(
   options?: AuthRequestOptions
 ): Promise<AppUser | null> {
-  const timeoutMs = Math.max(400, options?.timeoutMs ?? 2200);
+  const timeoutMs = Math.max(400, options?.timeoutMs ?? 30_000);
   try {
     const response = await fetchJsonWithTimeout<{ user: AppUser }>(
       "/auth/me",
@@ -712,7 +719,7 @@ export async function submitAccessRequestToBackend(
   payload: AccessRequestPayload,
   options?: AuthRequestOptions
 ): Promise<{ ok: boolean; message?: string; request?: UserAccessRequest } | null> {
-  const timeoutMs = Math.max(400, options?.timeoutMs ?? 2800);
+  const timeoutMs = Math.max(400, options?.timeoutMs ?? 90_000);
   try {
     return await fetchJsonWithTimeout<{ ok: boolean; message?: string; request?: UserAccessRequest }>(
       "/auth/access-request",

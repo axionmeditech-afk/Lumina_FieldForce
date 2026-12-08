@@ -165,8 +165,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ? rawIdentifier.toLowerCase()
       : rawIdentifier;
     const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-    const tokenTimeoutMs = isStandaloneRuntime ? 9000 : 4200;
-    const remoteUserTimeoutMs = isStandaloneRuntime ? 7000 : 3200;
+    const tokenTimeoutMs = 90_000;
+    const remoteUserTimeoutMs = 30_000;
     let blockedByActiveDeviceSession = false;
     let lastErrorMessage = "Invalid email/username or password. Please try again or create an account.";
     
@@ -179,12 +179,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return await issueApiToken(value, password, {
             timeoutMs: tokenTimeoutMs,
             throwOnDeviceLock: true,
+            throwOnError: true,
           });
         } catch (error) {
           if (error instanceof Error && error.message) {
-            if (!/network request failed|failed to fetch|econn|enotfound|timed out/i.test(error.message)) {
-              lastErrorMessage = error.message;
-            }
+            lastErrorMessage = error.message;
           }
           if (isDeviceSessionLockedError(error)) {
             blockedByActiveDeviceSession = true;
@@ -194,28 +193,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      let issued = await requestToken();
-      if (blockedByActiveDeviceSession) {
-        return null;
-      }
-      if (!issued) {
-        await delay(isStandaloneRuntime ? 650 : 350);
-        issued = await requestToken();
-      }
-      if (!issued && isStandaloneRuntime) {
-        await delay(900);
-        issued = await requestToken();
-      }
-      return issued;
+      return requestToken();
     };
 
-    let token = await attemptToken(normalizedIdentifier);
-    if (!token && rawIdentifier && rawIdentifier !== normalizedIdentifier) {
-      token = await attemptToken(rawIdentifier);
-    }
-    if (!token && rawIdentifier && !rawIdentifier.includes("@")) {
-      token = await attemptToken(rawIdentifier.toLowerCase());
-    }
+    const token = await attemptToken(normalizedIdentifier);
     if (blockedByActiveDeviceSession) {
       return {
         ok: false,
@@ -224,6 +205,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
     }
     if (token) {
+      lastErrorMessage = "Sign-in succeeded but your profile could not be loaded. Please retry when the server is available.";
       let remoteUser = await getAuthenticatedApiUser({ timeoutMs: remoteUserTimeoutMs, token });
       if (!remoteUser) {
         await delay(isStandaloneRuntime ? 500 : 250);
@@ -266,7 +248,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         phone: input.phone,
         pincode: input.pincode,
       },
-      { timeoutMs: 3500 }
+      { timeoutMs: 90_000 }
     );
 
     if (backendResult && !backendResult.ok) {

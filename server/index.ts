@@ -1,4 +1,4 @@
-import { registerCredentialRolloutGuard, isCredentialCutoverPending } from "./services/credential-rollout";
+import { registerCredentialRolloutGuard, isCredentialMaintenanceEnabled } from "./services/credential-rollout";
 import express from "express";
 import type { Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
@@ -289,8 +289,8 @@ function setupErrorHandler(app: express.Application) {
   setupBodyParsing(app);
   setupRequestLogging(app);
   registerCredentialRolloutGuard(app, process.env);
-  if (isCredentialCutoverPending(process.env)) {
-    console.warn('[auth] Credential cutover pending: sign-in/account credential writes return 503; server startup and existing-session routes remain available. See docs/AUTH_CREDENTIAL_MIGRATION.md.');
+  if (isCredentialMaintenanceEnabled(process.env)) {
+    console.warn('[auth] Explicit authentication maintenance enabled: sign-in/account credential writes return 503; server startup and existing-session routes remain available. See docs/AUTH_CREDENTIAL_MIGRATION.md.');
   }
 
   configureExpoAndLanding(app);

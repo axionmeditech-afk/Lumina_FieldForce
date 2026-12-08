@@ -46,3 +46,15 @@ test('tracking host preference follows successful attendance reads and drops hos
   assert.equal(changed[0], 'https://replacement.example.test/api');
   assert(!changed.includes(initial[0]));
 });
+
+
+test('auth service errors stay concise and a token mutation is not replayed across API bases',async()=>{
+ const module={exports:{} as any};let calls=0;
+ const code=readFileSync('lib/attendance-api.ts','utf8')+'\nmodule.exports.fixtureToken=()=>fetchJson("/auth/token",{method:"POST"});';
+ runInNewContext(transformSync(code,{loader:'ts',format:'cjs'}).code,{
+  module,exports:module.exports,process:{env:{EXPO_PUBLIC_API_URL:'https://first.example.test'}},__DEV__:false,URL,Headers,Error,
+  require:(name:string)=>name==='expo-constants'?{appOwnership:'standalone'}:name==='@/lib/storage'?{getSettings:async()=>({}),getApiToken:async()=>null}:name==='@/lib/global-loading'?{beginGlobalLoading:()=>()=>{}}:{},
+  fetch:async()=>{calls++;return {status:503,ok:false,headers:{get:()=> 'application/json'},text:async()=>JSON.stringify({code:'AUTH_MAINTENANCE',message:'Scheduled maintenance. Try again shortly.'})};},
+ });
+ await assert.rejects(module.exports.fixtureToken(),(error:any)=>error.message==='Scheduled maintenance. Try again shortly.'&&error.status===503&&error.code==='AUTH_MAINTENANCE');assert.equal(calls,1);
+});
