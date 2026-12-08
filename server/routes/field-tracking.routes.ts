@@ -1,6 +1,9 @@
 import { readHistoryPage, HistoryPageError } from "../services/history-pagination";
-import { normalizeTimezoneOffset, localDateKey, localDateBounds, monthDateBounds, mapDailyActivity, asDateMillis, asIsoDate, mapKpiPoint, isValidKpiPoint, haversineMetres, summarizeTrackingDay, evaluateSignificantMovement } from "@/lib/field-tracking/history-metrics";
-import { recoverAccountIdentity, loadIdentityEvidence } from "../services/identity-recovery";
+import { registerTrackingDiagnosticRoutes } from './tracking-diagnostics.routes';
+import { normalizeTimezoneOffset, localDateKey, localDateBounds, monthDateBounds, mapDailyActivity, asDateMillis, asIsoDate, mapKpiPoint, isValidKpiPoint, isHistoricalRoutePoint, haversineMetres, summarizeTrackingDay, evaluateSignificantMovement } from "@/lib/field-tracking/history-metrics";
+import { diagnoseTrackingGaps } from '@/lib/field-tracking/gap-diagnostics';
+import { recoverAccountIdentity, loadIdentityEvidence, IdentityRecoveryError } from "../services/identity-recovery";
+import { AccountDisabledError } from '../services/account-controls';
 import { projectLiveDirectory } from "../services/live-directory-identity";
 import { attendanceConnection, getAttendanceIdentity, withAttendanceLock } from '../services/attendance-lock';
 import { groupHistoryByDate, limitHistoryRows } from "../services/history-completeness";
@@ -41,6 +44,7 @@ type Deps = {
   resolveRequestCompanyId: (req: Request) => Promise<string | null>;
   getRequestUser: (req: Request) => { companyId?: string | null; companyIds?: string[] | null } | null;
   findActiveAttendance: (userId: string) => Promise<AttendanceRecord | null>;
+  withAttendanceLock?: typeof withAttendanceLock;
   insertNotificationInMySql?: (notification: AppNotification) => Promise<void>;
 };
 
@@ -167,6 +171,7 @@ const visitLocationEvidenceSchema = coordinateSchema.extend({
 });
 
 const visitEvidenceSchema = z.object({
+  activeAttendanceId: z.string().min(1).max(128).optional(),
   samples: z.array(visitLocationEvidenceSchema).min(VISIT_MIN_EVIDENCE_SAMPLES).max(5),
 });
 
@@ -207,6 +212,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       res.status(503).json({ message: 'Field tracking storage is unavailable.' });
     }
   };
+
+  registerTrackingDiagnosticRoutes(app,{requireAuth:deps.requireAuth,requireStore,getMySqlPool:deps.getMySqlPool,
+    resolveWorkspace:(req,companyId)=>resolveAuthorizedCompanyId(req,companyId,deps)});
 
   app.get('/api/field-tracking/health', deps.requireAuth, async (_req, res) => {
     if (healthCache && Date.now() - healthCache.checkedAt < 20_000) {
@@ -561,7 +569,19 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     }
   });
 
-  app.post('/api/field-tracking/assignments/:assignmentId/arrive', deps.requireAuth, requireStore, async (req, res) => {
+  // Share the canonical attendance lock with checkout, cutoff and Save Access.
+  // The current shift and identity are resolved only after that lock is acquired.
+  const lockedVisit = (work: (req: any, res: any) => Promise<void>) => async (req: any, res: any) => {
+    if (!req.auth?.sub) { res.status(401).json({ message: 'Sign in again.' }); return; }
+    try { await (deps.withAttendanceLock || withAttendanceLock)(req.auth.sub, () => work(req, res)); }
+    catch (error) {
+      if (res.headersSent) return;
+      const status = error instanceof AccountDisabledError ? 403 : error instanceof IdentityRecoveryError ? 409 : 503;
+      res.status(status).json({ message: 'Visit access or attendance changed. Reload and retry.' });
+    }
+  };
+
+  app.post('/api/field-tracking/assignments/:assignmentId/arrive', deps.requireAuth, requireStore, lockedVisit(async (req, res) => {
     const assignmentId = String(req.params.assignmentId || '').trim();
     const parsed = visitEvidenceSchema.safeParse(req.body || {});
     if (!assignmentId || !parsed.success) {
@@ -569,7 +589,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const employeeId = String(req.auth?.sub || '').trim();
-    const active = await requireActiveAttendance(employeeId, res, deps);
+    const active = await requireActiveAttendance(employeeId, res, deps, parsed.data.activeAttendanceId);
     if (!active) return;
     const pool = await deps.getMySqlPool();
     const identity = await requireIdentity(pool, employeeId, res);
@@ -600,7 +620,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const firstVerifiedArrival = !assignment.arrived_at;
-    await pool.execute(
+    const [arrivalUpdate] = await pool.execute<any>(
       `UPDATE lff_place_assignments
        SET arrived_at=COALESCE(arrived_at, NOW(3)),
            execution_date=CASE WHEN scheduled_date<? THEN ? ELSE execution_date END,
@@ -608,6 +628,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
        WHERE id=? AND employee_id IN (${owners}) AND status='pending'`,
       [toMumbaiDateKey(new Date()), toMumbaiDateKey(new Date()), evidence.sample.latitude, evidence.sample.longitude, evidence.sample.accuracy, assignmentId, ...aliases],
     );
+    if (!arrivalUpdate.affectedRows) { res.status(409).json({ message: 'The visit changed. Reload before confirming arrival.' }); return; }
     const [updatedRows] = await pool.execute<any[]>(
       `SELECT * FROM lff_place_assignments WHERE id=? AND employee_id IN (${owners}) LIMIT 1`,
       [assignmentId, ...aliases],
@@ -624,9 +645,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         data: { assignmentId },
       });
     }
-  });
+  }));
 
-  app.post('/api/field-tracking/assignments/:assignmentId/start', deps.requireAuth, requireStore, async (req, res) => {
+  app.post('/api/field-tracking/assignments/:assignmentId/start', deps.requireAuth, requireStore, lockedVisit(async (req, res) => {
     const assignmentId = String(req.params.assignmentId || '').trim();
     const parsed = visitEvidenceSchema.safeParse(req.body);
     if (!assignmentId || !parsed.success) {
@@ -634,14 +655,15 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const employeeId = String(req.auth?.sub || '').trim();
-    const active = await requireActiveAttendance(employeeId, res, deps);
+    const active = await requireActiveAttendance(employeeId, res, deps, parsed.data.activeAttendanceId);
     if (!active) return;
     const pool = await deps.getMySqlPool();
     const identity = await requireIdentity(pool, employeeId, res);
     if (!identity) return;
     const aliases = identity.aliases;
     const owners = aliases.map(() => '?').join(',');
-    const connection = await pool.getConnection();
+    const heldConnection = attendanceConnection.getStore();
+    const connection = heldConnection || await pool.getConnection();
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute<any[]>(
@@ -724,11 +746,11 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       console.error('[field-tracking] start visit failed', error);
       res.status(503).json({ message: 'Could not start this visit. Please retry.' });
     } finally {
-      connection.release();
+      if (!heldConnection) connection.release();
     }
-  });
+  }));
 
-  app.post('/api/field-tracking/assignments/:assignmentId/complete', deps.requireAuth, requireStore, async (req, res) => {
+  app.post('/api/field-tracking/assignments/:assignmentId/complete', deps.requireAuth, requireStore, lockedVisit(async (req, res) => {
     const assignmentId = String(req.params.assignmentId || '').trim();
     if (!assignmentId) {
       res.status(400).json({ message: 'Visit assignment id is required.' });
@@ -740,14 +762,15 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       return;
     }
     const employeeId = String(req.auth?.sub || '').trim();
-    const active = await requireActiveAttendance(employeeId, res, deps);
+    const active = await requireActiveAttendance(employeeId, res, deps, parsed.data.activeAttendanceId);
     if (!active) return;
     const pool = await deps.getMySqlPool();
     const identity = await requireIdentity(pool, employeeId, res);
     if (!identity) return;
     const aliases = identity.aliases;
     const owners = aliases.map(() => '?').join(',');
-    const connection = await pool.getConnection();
+    const heldConnection = attendanceConnection.getStore();
+    const connection = heldConnection || await pool.getConnection();
     try {
       await connection.beginTransaction();
       const [assignmentRows] = await connection.execute<any[]>(
@@ -807,9 +830,9 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       console.error('[field-tracking] complete visit failed', error);
       res.status(503).json({ message: 'Could not securely complete this visit. Please retry.' });
     } finally {
-      connection.release();
+      if (!heldConnection) connection.release();
     }
-  });
+  }));
 
   app.get('/api/field-tracking/outbox/identity', deps.requireAuth, requireStore, async (req, res) => {
     if (!req.auth?.sub) { res.status(401).json({ message: 'Sign in again.' }); return; }
@@ -831,7 +854,15 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         } : null };
       });
       res.set('Cache-Control', 'no-store').json(context);
-    } catch { res.status(503).json({ message: 'Tracking could not be reconciled. Reopen the app and retry tracking.' }); }
+    } catch (error) {
+      if (error instanceof IdentityRecoveryError) {
+        res.status(409).json({ code: 'IDENTITY_CONFLICT', message: 'Tracking identity needs administrator review. Saved points are retained.' });
+      } else if (error instanceof AccountDisabledError) {
+        res.status(403).json({ code: 'ACCOUNT_DISABLED', message: 'This account was deactivated. Contact your administrator.' });
+      } else {
+        res.status(503).json({ message: 'Tracking could not be reconciled. Reopen the app and retry tracking.' });
+      }
+    }
   });
   app.post('/api/field-tracking/locations/batch', deps.requireAuth, requireStore, async (req, res) => {
     const parsed = batchSchema.safeParse(req.body);
@@ -1400,6 +1431,20 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
        ORDER BY \`timestamp\` ASC, id ASC`,
       [companyId, ...aliases, bounds.start, bounds.end],
     );
+    // Opt-in v2 keeps calendar-day attendance unchanged while supplying bounded
+    // neighboring events for overnight diagnostics. Never synthesize checkout.
+    let attendanceContext: { events: { type: string; capturedAt: string }[]; complete: boolean } | undefined;
+    if (req.query.attendanceCoverage === '2') {
+      const [contextRows] = await pool.execute<any[]>(
+        `SELECT type, \`timestamp\` AS captured_at FROM lff_attendance
+         WHERE company_id=? AND user_id IN (${identitySlots})
+           AND \`timestamp\`>=? AND \`timestamp\`<? AND type IN ('checkin','checkout')
+         ORDER BY \`timestamp\` ASC, id ASC LIMIT 2001`,
+        [companyId, ...aliases, new Date(bounds.start.getTime() - 86400000), new Date(bounds.end.getTime() + 86400000)],
+      );
+      attendanceContext = { complete: contextRows.length <= 2000,
+        events: contextRows.length <= 2000 ? contextRows.map(row => ({ type: String(row.type), capturedAt: asIsoDate(row.captured_at) })) : [] };
+    }
     const points = rows.map(mapKpiPoint).filter(isValidKpiPoint);
     const summary = summarizeTrackingDay(points, date, offsetMinutes);
     const [visitRows] = await pool.execute<any[]>(
@@ -1417,13 +1462,13 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const nextVisit = date === today
       ? dayVisits.find((visit) => ['pending', 'in_progress'].includes(String(visit.status)))
       : null;
-    const latest = points.filter((point) => point.routeEligible).at(-1) ?? null;
+    const latest = points.filter(isHistoricalRoutePoint).at(-1) ?? null;
     const nextLatitude = Number(nextVisit?.latitude);
     const nextLongitude = Number(nextVisit?.longitude);
     const distanceToNext = latest && Number.isFinite(nextLatitude) && Number.isFinite(nextLongitude)
       ? haversineMetres(latest, { latitude: nextLatitude, longitude: nextLongitude })
       : null;
-    const routePoints = routeUnchanged ? [] : simplifyDisplayRoute(points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80)));
+    const routePoints = routeUnchanged ? [] : simplifyDisplayRoute(points.filter(isHistoricalRoutePoint));
     res.json({
       date,
       coverage,
@@ -1431,6 +1476,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       ...(pagination ? { revision: pagination.revision } : {}),
       ...(routeUnchanged ? { routeUnchanged: true } : {}),
       attendance: attendanceRows.map((row) => ({ type: String(row.type), capturedAt: asIsoDate(row.captured_at) })),
+      ...(attendanceContext ? { attendanceContext } : {}),
       points: (routeUnchanged ? [] : routePoints).map((point) => ({
         pointId: `${point.sessionId}:${point.sequence}`,
         sessionId: point.sessionId,
@@ -1448,6 +1494,11 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
         rejectionReason: null,
       })),
       kpis: {
+        gapDiagnosticsIncludeAttendance: ['1', '2'].includes(String(req.query.attendanceCoverage)) && coverage.complete && !pagination?.delta,
+        gapDiagnosticsIncludeOvernight: Boolean(attendanceContext?.complete && coverage.complete && !pagination?.delta),
+        gapDiagnostics: diagnoseTrackingGaps(points, 300_000, ['1', '2'].includes(String(req.query.attendanceCoverage)) && coverage.complete && !pagination?.delta
+          ? attendanceContext?.complete ? attendanceContext.events : attendanceRows.map(row => ({ type: String(row.type), capturedAt: asIsoDate(row.captured_at) })) : [],
+          { start: bounds.start.getTime(), end: bounds.end.getTime() }),
         sessionCount: summary.sessionCount,
         sessionId: `${employeeId}:${date}`,
         employeeId,
@@ -1555,7 +1606,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
     const allPoints = pointRows.map((row) => mapKpiPoint({ ...row, session_id: sessionId })).filter(isValidKpiPoint);
     const offsetMinutes = normalizeTimezoneOffset(req.query.tzOffsetMinutes);
     const requestedDate = String(req.query.date || '').trim();
-    const latestPoint = allPoints.filter((point) => point.routeEligible).at(-1) ?? allPoints.at(-1) ?? null;
+    const latestPoint = allPoints.filter(isHistoricalRoutePoint).at(-1) ?? allPoints.at(-1) ?? null;
     const selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
       ? requestedDate
       : localDateKey(latestPoint?.capturedAt ?? Date.now(), offsetMinutes);
@@ -1576,7 +1627,7 @@ export function registerFieldTrackingRoutes(app: Express, deps: Deps) {
       [session.company_id, ...owner.aliases, selectedDate],
     );
     const points = allPoints.filter((point) => localDateKey(point.capturedAt, offsetMinutes) === selectedDate);
-    const accepted = points.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80));
+    const accepted = points.filter(isHistoricalRoutePoint);
     const latest = accepted.at(-1) ?? null;
     const now = Date.now();
     const daySummary = summarizeTrackingDay(points, selectedDate, offsetMinutes, now);
@@ -1694,7 +1745,7 @@ async function resolveAuthorizedCompanyId(req: Request, requestedCompanyId: stri
   return resolvedCompanyId === normalized ? normalized : null;
 }
 
-async function requireActiveAttendance(employeeId: string, res: any, deps: Deps): Promise<AttendanceRecord | null> {
+async function requireActiveAttendance(employeeId: string, res: any, deps: Deps, expectedAttendanceId?: string): Promise<AttendanceRecord | null> {
   if (!employeeId) {
     res.status(401).json({ code: 'AUTH_REQUIRED', message: 'Sign in again before starting field work.' });
     return null;
@@ -1703,6 +1754,9 @@ async function requireActiveAttendance(employeeId: string, res: any, deps: Deps)
   if (!active) {
     res.status(403).json({ code: 'CHECK_IN_REQUIRED', message: 'Check in before starting directions or a visit.' });
     return null;
+  }
+  if (!active.companyId || (expectedAttendanceId && expectedAttendanceId !== active.id)) {
+    res.status(409).json({ code: 'ATTENDANCE_CHANGED', message: 'Your active shift or workspace changed. Reload attendance.' }); return null;
   }
   return active;
 }

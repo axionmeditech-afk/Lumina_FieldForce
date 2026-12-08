@@ -4,7 +4,8 @@ import { getFieldHealth } from './api';
 import { routeDistance } from './geo';
 import type { RoutePoint, TrackerSnapshot, TrackerState } from './types';
 import { subscribeToCapturedPoints } from './tracking/capture';
-import { countPending, getActiveSession, getLatestSession, getRoute, getRouteAfter, getState } from './tracking/database';
+import { countPending, getActiveSession, getLastPoint, getLatestSession, getRoute, getRouteAfter, getState } from './tracking/database';
+import { sessionReceiptTime } from './tracking/session-telemetry';
 import { readFieldPermissions, reconcileFieldTracking, stopFieldTracking } from './tracking/tracker';
 import { syncFieldOutbox } from './tracking/sync';
 
@@ -61,14 +62,14 @@ export function useFieldTracker(employeeId: string | null | undefined, companyId
     }
 
     const shouldReadDiagnostics = forceDiagnostics || Date.now() - diagnosticsAtRef.current > 12_000;
-    const [pendingCount, network, permissions, health, state, lastCapturedAt, lastSyncedAt, trackerError, syncError] = await Promise.all([
+    const [pendingCount, network, permissions, health, state, lastPoint, acknowledgement, trackerError, syncError] = await Promise.all([
       countPending(employeeId),
       NetInfo.fetch(),
       shouldReadDiagnostics ? readFieldPermissions() : Promise.resolve(null),
       shouldReadDiagnostics ? getFieldHealth() : Promise.resolve(null),
       getState('tracker_state') as Promise<TrackerState | null>,
-      getState('last_captured_at'),
-      getState('last_synced_at'),
+      session ? getLastPoint(session.id) : Promise.resolve(null),
+      getState('last_server_acknowledgement'),
       getState('last_tracker_error'),
       getState('last_sync_error'),
     ]);
@@ -79,8 +80,8 @@ export function useFieldTracker(employeeId: string | null | undefined, companyId
       points,
       pendingCount,
       distanceMetres: routeDistance(points),
-      lastCapturedAt,
-      lastSyncedAt,
+      lastCapturedAt: lastPoint?.capturedAt ?? null,
+      lastSyncedAt: session ? sessionReceiptTime(acknowledgement, session.id) : null,
       lastError: trackerError || syncError || null,
       precisePermission: permissions?.precisePermission ?? current.precisePermission,
       backgroundPermission: permissions?.backgroundPermission ?? current.backgroundPermission,

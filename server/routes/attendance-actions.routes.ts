@@ -105,6 +105,13 @@ export function registerAttendanceActionRoutes(app: Express, deps: AttendanceAct
             res.status(409).json({ message: "User already checked in", active }); return;
           }
           if (type === "checkout" && !active) { reject("No active check-in found for checkout"); return; }
+          if (type === "checkout" && !automatic && payload.activeAttendanceId && payload.activeAttendanceId !== active.id) {
+            res.status(409).json({ code: "ATTENDANCE_CHANGED", message: "Your active shift changed. Reload attendance before checking out." }); return;
+          }
+          // Legacy clients lack a binding. Do not apply old evidence to a newer shift.
+          if (type === "checkout" && capturedAt.getTime() < Date.parse(active.timestamp)) {
+            reject("Checkout evidence predates the active check-in."); return;
+          }
           const manualCheckoutFromDifferentDevice =
             type === "checkout" &&
             !automatic &&

@@ -10,12 +10,25 @@ export function numericIdentityAliases(id: string): string[] {
   return /^\d+$/.test(canonical) ? [canonical, "dolibarr_" + canonical] : [canonical];
 }
 type Queryable = Pick<Pool | PoolConnection, "query">;
+function assertNamespaceOwnership(rows: {email?:unknown}[], expectedEmail: string): void {
+  if (rows.some(row => String(row.email ?? '').trim().toLowerCase() !== expectedEmail)) {
+    throw new IdentityRecoveryError('Account ID namespace conflicts with another account. Administrator review is required.');
+  }
+}
 async function optionalRows(db: Queryable, sql: string, params: string[]): Promise<any[]> {
   try { const [rows] = await db.query<any[]>(sql, params); return rows; }
   catch (error) {
     if ((error as { code?: string }).code === "ER_NO_SUCH_TABLE") return [];
     throw error;
   }
+}
+async function verifyNamespaceOwnership(db: Queryable, identity: RecoveredIdentity, email: string): Promise<RecoveredIdentity> {
+  const { aliases } = identity;
+  const users = await optionalRows(db, "SELECT id,email FROM lff_users WHERE id IN (" + aliases.map(() => '?').join(',') + ") AND approval_status='approved'", aliases);
+  const requestIds = aliases.filter(alias => alias.startsWith('access_')).map(alias => alias.slice(7));
+  const requests = requestIds.length ? await optionalRows(db, "SELECT id,email FROM lff_access_requests WHERE id IN (" + requestIds.map(() => '?').join(',') + ") AND status='approved'", requestIds) : [];
+  assertNamespaceOwnership([...users, ...requests], email);
+  return identity;
 }
 /** Include approved cross-email namespace collisions in reviewed evidence. */
 export async function loadReviewedIdentityGroup(db:Queryable,email:string,locked=false):Promise<IdentityGroup> {
@@ -59,19 +72,22 @@ export async function recoverAccountIdentity(db: Queryable, inputId: string): Pr
     const rows = inputId.startsWith("access_")
       ? await optionalRows(db, "SELECT id, email FROM lff_access_requests WHERE id=? AND status='approved' LIMIT 1", [inputId.slice(7)])
       : await optionalRows(db, "SELECT id, email FROM lff_users WHERE id=? AND approval_status='approved' LIMIT 1", [id]);
-    email = String(rows[0]?.email || "").trim().toLowerCase();
+    const appFallback = !rows.length && inputId.startsWith('access_')
+      ? await optionalRows(db, "SELECT id, email FROM lff_users WHERE id=? AND approval_status='approved' LIMIT 1", [id]) : [];
+    email = String((rows[0] || appFallback[0])?.email || "").trim().toLowerCase();
   }
   const prior=await optionalRows(db,'SELECT source_id,canonical_id,evidence_hash,email FROM lff_identity_resolutions WHERE source_id=? OR canonical_id=? OR email=?',[inputId,id,email]);
   if (prior.some(row=>row.email !== email) || (prior.length && !email)) throw new IdentityRecoveryError('Reviewed identity evidence changed. Administrator review is required.');
-  if (!email) return { canonicalId, aliases: numericIdentityAliases(id) };
+  if (!email) return verifyNamespaceOwnership(db, { canonicalId, aliases: numericIdentityAliases(id) }, email);
   const [canonical] = await db.query<any[]>("SELECT rowid, email FROM nmy5_user WHERE LOWER(TRIM(email))=? LIMIT 2", [email]);
   if (canonical.length > 1 || prior.length) {
     const group=await loadReviewedIdentityGroup(db,email);
     const decisions=prior;
+    let reviewed: RecoveredIdentity | null;
     try {
-      const reviewed=resolveIdentityDecisions(inputId,group,decisions);
-      if (reviewed) return reviewed;
+      reviewed=resolveIdentityDecisions(inputId,group,decisions);
     } catch { throw new IdentityRecoveryError('Reviewed identity evidence changed. Administrator review is required.'); }
+    if (reviewed) return verifyNamespaceOwnership(db, reviewed, email);
     throw new IdentityRecoveryError("Ambiguous account identity. Administrator review is required.");
   }
   if (canonical.length) {
@@ -93,8 +109,11 @@ export async function recoverAccountIdentity(db: Queryable, inputId: string): Pr
     const [occupied] = await db.query<any[]>("SELECT rowid FROM nmy5_user WHERE rowid IN (" + numericIds.map(() => "?").join(",") + ")", numericIds);
     if (occupied.length) throw new IdentityRecoveryError("Legacy account ID conflicts with a current account. Administrator review is required.");
   }
-  return { canonicalId, aliases: [...new Set([inputId, id, ...numericIdentityAliases(canonicalId),
-    ...legacyIds.flatMap(numericIdentityAliases), ...requests.map((row) => "access_" + row.id)])].filter(Boolean) };
+  const aliases = [...new Set([inputId, id, ...numericIdentityAliases(canonicalId),
+    ...legacyIds.flatMap(numericIdentityAliases), ...requests.map((row) => "access_" + row.id)])].filter(Boolean);
+  // Email-group reads alone cannot see an occupied ID in a different group.
+  // Check every emitted alias before exposing history or authorizing a write.
+  return verifyNamespaceOwnership(db, { canonicalId, aliases }, email);
 }
 
 type IdentityEvidence = { canonical: { rowid: unknown; email?: unknown }[]; users: { id: unknown; email?: unknown }[]; requests: { id: unknown; email?: unknown }[]; decisions?:IdentityDecision[] };
@@ -102,8 +121,9 @@ type IdentityEvidence = { canonical: { rowid: unknown; email?: unknown }[]; user
 export function indexIdentityEvidence(evidence: IdentityEvidence): (inputId: string) => RecoveredIdentity {
   const text = (value: unknown) => String(value ?? "").trim();
   const email = (value: unknown) => text(value).toLowerCase();
+  const appKey = (value: unknown) => text(value).replace(/^dolibarr_(\d+)$/i, 'dolibarr_$1');
   const canonicalById = new Map(evidence.canonical.map((row) => [text(row.rowid), row]));
-  const usersById = new Map(evidence.users.map((row) => [text(row.id), row]));
+  const usersById = new Map(evidence.users.map((row) => [appKey(row.id), row]));
   const requestsById = new Map(evidence.requests.map((row) => [text(row.id), row]));
   const group = <T extends { email?: unknown }>(rows: T[]) => {
     const result = new Map<string, T[]>();
@@ -114,12 +134,16 @@ export function indexIdentityEvidence(evidence: IdentityEvidence): (inputId: str
   const decisionsByEmail=group(evidence.decisions || []),decisionBySource=new Map((evidence.decisions || []).map(row=>[row.source_id,row]));
   const decisionsByTarget=new Map<string,IdentityDecision[]>();
   for(const row of evidence.decisions || []) decisionsByTarget.set(row.canonical_id,[...decisionsByTarget.get(row.canonical_id) || [],row]);
+  const verify = (identity: RecoveredIdentity, expectedEmail: string) => {
+    assertNamespaceOwnership(identity.aliases.flatMap(alias => [usersById.get(alias), alias.startsWith('access_') ? requestsById.get(alias.slice(7)) : undefined].filter((row): row is NonNullable<typeof row> => Boolean(row))), expectedEmail);
+    return identity;
+  };
   return (inputId) => {
     const original = text(inputId), id = canonicalAccountId(original);
     if (!id) throw new Error("Account identity is required.");
     const direct = /^\d+$/.test(id) ? canonicalById.get(id) : undefined;
     let identityEmail = direct ? email(direct.email)
-      : original.startsWith("access_") ? email(requestsById.get(original.slice(7))?.email) : email(usersById.get(id)?.email);
+      : original.startsWith("access_") ? email((requestsById.get(original.slice(7)) || usersById.get(id))?.email) : email(usersById.get(id)?.email);
     if (!direct && /^\d+$/.test(id)) {
       const emails = [...new Set([usersById.get(id), usersById.get("dolibarr_" + id)].map((row) => email(row?.email)).filter(Boolean))];
       if (emails.length > 1) throw new Error("Ambiguous legacy account identity. Administrator review is required.");
@@ -128,7 +152,7 @@ export function indexIdentityEvidence(evidence: IdentityEvidence): (inputId: str
     const sourceDecision=decisionBySource.get(original);
     const prior=[...(sourceDecision ? [sourceDecision] : []),...decisionsByTarget.get(id) || []];
     if (prior.some(row=>row.email !== identityEmail) || (prior.length && !identityEmail)) throw new IdentityRecoveryError('Reviewed identity evidence changed. Administrator review is required.');
-    if (!identityEmail) return { canonicalId: id, aliases: numericIdentityAliases(id) };
+    if (!identityEmail) return verify({ canonicalId: id, aliases: numericIdentityAliases(id) }, identityEmail);
     const canonical = canonicalByEmail.get(identityEmail) || [];
     const users = usersByEmail.get(identityEmail) || [], requests = requestsByEmail.get(identityEmail) || [];
     if (canonical.length > 1 || decisionsByEmail.has(identityEmail)) {
@@ -136,7 +160,7 @@ export function indexIdentityEvidence(evidence: IdentityEvidence): (inputId: str
       for(const row of requests) { const collision=usersById.get('access_'+text(row.id)); if(collision) reviewedUsers.set(text(collision.id),collision); }
       for(const row of users) { const source=text(row.id); const collision=source.startsWith('access_') ? requestsById.get(source.slice(7)) : undefined; if(collision) reviewedRequests.set(text(collision.id),collision); }
       const reviewed=resolveIdentityDecisions(original,{ canonical,users:[...reviewedUsers.values()],requests:[...reviewedRequests.values()] },decisionsByEmail.get(identityEmail) || []);
-      if (reviewed) return reviewed;
+      if (reviewed) return verify(reviewed, identityEmail);
       throw new IdentityRecoveryError('Ambiguous account identity. Administrator review is required.');
     }
     if (!canonical.length && !users.length && requests.length > 1) throw new Error("Ambiguous approved account requests. Administrator review is required.");
@@ -147,7 +171,8 @@ export function indexIdentityEvidence(evidence: IdentityEvidence): (inputId: str
     if (legacyIds.some((value) => /^\d+$/.test(canonicalAccountId(value)) && canonicalAccountId(value) !== canonicalId && canonicalById.has(canonicalAccountId(value)))) {
       throw new Error("Legacy account ID conflicts with a current account. Administrator review is required.");
     }
-    return { canonicalId, aliases: [...new Set([original, id, ...numericIdentityAliases(canonicalId), ...legacyIds.flatMap(numericIdentityAliases), ...requests.map((row) => "access_" + text(row.id))])].filter(Boolean) };
+    const aliases = [...new Set([original, id, ...numericIdentityAliases(canonicalId), ...legacyIds.flatMap(numericIdentityAliases), ...requests.map((row) => "access_" + text(row.id))])].filter(Boolean);
+    return verify({ canonicalId, aliases }, identityEmail);
   };
 }
 

@@ -107,10 +107,11 @@ test("shift reminders and auto-close follow the configured IST shift, including 
 // Run the actual mobile orchestration with native adapters replaced in memory.
 // No device, production credentials, or database is used by these regressions.
 async function mobileModule(entry: string, mocks: Record<string, any>, globals: Record<string, any> = {}) {
+  if (mocks['./storage'] && !mocks['@/lib/storage']) mocks['@/lib/storage'] = mocks['./storage'];
   const { build } = await import("esbuild");
   const { runInNewContext } = await import("node:vm");
   const result = await build({
-    entryPoints: [entry], bundle: true, write: false, platform: "node", format: "cjs",
+    entryPoints: [entry], bundle: true, write: false, platform: "node", format: "cjs", supported: { 'dynamic-import': false },
     plugins: [{ name: "native-test-adapters", setup(build) {
       build.onResolve({ filter: /.*/ }, args => args.path in mocks ? { path: args.path, external: true } : undefined);
     } }],
@@ -177,7 +178,7 @@ test("background exit submits while stationary and survives offline restart with
       ensureAttendanceNotificationPermission: async () => true,
       notifyAutoCheckoutPending: async () => { pendingNotifications++; }, notifyAutoCheckoutSynced: async () => {},
     },
-    "./field-tracking/attendance-lifecycle": { stopFieldTrackingForCheckOut: async () => {} },
+    "./field-tracking/attendance-lifecycle": { stopFieldTrackingForCheckOut: async () => true },
     "./location-service": { getVerifiedLocationEvidence: async () => null },
   });
   assert.equal(await runtime.startAttendanceGeofence(active, [zone], true), true);
@@ -190,6 +191,15 @@ test("background exit submits while stationary and survives offline restart with
   assert.equal(watchdogStarts, 2, "older running registrations must adopt stationary sampling after update");
   const location = (timestamp: number, latitude = 23.01) => ({ timestamp, coords: { latitude, longitude: 72, accuracy: 10 } });
   const watchdog = tasks.get("BACKGROUND_ATTENDANCE_LOCATION_WATCHDOG_TASK")!;
+  const cleanSession = data.get(sessionKey)!;
+  await watchdog({ data: { locations: [location(clock - 20000, 23)] } });
+  await watchdog({ data: { locations: [location(clock - 90000), location(clock - 31000)] } });
+  assert.equal(requests, 0, "delayed outside fixes before a known inside fix must not create checkout evidence");
+  data.set(sessionKey, cleanSession);
+  await watchdog({ data: { locations: [location(clock - 20000)] } });
+  await watchdog({ data: { locations: [location(clock - 60000, 23)] } });
+  assert.equal(JSON.parse(data.get(sessionKey)!).exitSamples.length, 1, "older inside fixes cannot erase newer outside evidence");
+  data.set(sessionKey, cleanSession);
   await watchdog({ data: { locations: [location(clock - 150000)] } });
   assert.equal(requests, 0, "stale readings are ignored");
   await watchdog({ data: { locations: [{ ...location(clock - 100000), mocked: true }] } });
@@ -230,7 +240,7 @@ test("queue retry keeps concurrent new events, uses one flush and updates local 
     "expo-crypto": { randomUUID }, "expo-constants": {},
     "@/lib/global-loading": { beginGlobalLoading: () => () => {} },
     "./attendance-notifications": { notifyAutoCheckoutSynced: async () => { notifications++; } },
-    "./field-tracking/attendance-lifecycle": { stopFieldTrackingForCheckOut: async () => {} },
+    "./field-tracking/attendance-lifecycle": { stopFieldTrackingForCheckOut: async () => true },
     "@/lib/storage": {
       getSettings: async () => ({ autoSync: "false" }), getApiToken: async () => "token",
       getCurrentUser: async () => ({ id: "employee" }), getAttendanceQueue: async () => structuredClone(queue),
@@ -366,7 +376,7 @@ test("geofenced attendance accepts valid evidence, rejects invalid evidence, and
     locationSampleCount: 2, biometricRequired: true, biometricVerified: true };
   const post = async (action: string, overrides: Record<string, unknown> = {}) => {
     const response = await fetch(`http://127.0.0.1:${address.port}/api/attendance/${action}`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...payload, ...overrides }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...payload, capturedAtClient: new Date().toISOString(), ...overrides }),
     });
     await response.json();
     return response.status;
@@ -515,4 +525,88 @@ test("employees with the same name remain separate in the attendance roster", as
   assert.equal(isAttendanceRosterMember(promotedManager), true);
   assert.equal(isSystemAdministratorAccount(superAdmin), true);
   assert.equal(isAttendanceRosterMember(superAdmin), false);
+});
+
+test('queued overnight checkout scopes cleanup to the original shift and retains retries until cleanup succeeds',async()=>{
+  for(const outcome of ['replacement','retry']){
+    let queue:any[]=[],checkedIn=true,fail=outcome==='retry',notices=0;
+    const scopes:any[]=[],requestIds:string[]=[];
+    const api=await mobileModule('lib/attendance-api.ts',{
+      '@react-native-async-storage/async-storage':{getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}},
+      'expo-crypto':{randomUUID},'expo-constants':{},'@/lib/global-loading':{beginGlobalLoading:()=>()=>{}},
+      './attendance-notifications':{notifyAutoCheckoutSynced:async()=>{notices++;}},
+      './field-tracking/attendance-lifecycle':{stopFieldTrackingForCheckOut:async(...args:any[])=>{scopes.push(args);if(fail)throw Error('native stop failed');return outcome!=='replacement';}},
+      '@/lib/storage':{getSettings:async()=>({autoSync:'true'}),getApiToken:async()=>'fixture',getCurrentUser:async()=>({id:'employee'}),
+        getAttendanceQueue:async()=>structuredClone(queue),setAttendanceQueue:async(items:any[])=>{queue=structuredClone(items);},
+        addAttendance:async()=>{},setCheckedIn:async(value:boolean)=>{checkedIn=value;}},
+    },{fetch:async(_url:string,options:any)=>{requestIds.push(JSON.parse(options.body).requestId);return new Response(JSON.stringify({id:'one-checkout',type:'checkout'}),{status:200,headers:{'content-type':'application/json'}});}});
+    await api.enqueueAttendanceAction('checkout',{userId:'employee',activeAttendanceId:'overnight',actionSource:'geofence_exit',requestId:'stable-exit',capturedAtClient:'2026-12-04T01:00:00Z'});
+    await api.flushAttendanceQueue();assert.deepEqual(Array.from(scopes[0]),['employee','overnight']);
+    assert.equal(checkedIn,true);
+    if(outcome==='replacement'){assert.equal(queue.length,0);assert.equal(notices,0);}
+    else{
+      assert.equal(queue.length,1);fail=false;await api.flushAttendanceQueue();
+      assert.equal(queue.length,0);assert.equal(checkedIn,false);assert.equal(notices,1);
+      assert.deepEqual(requestIds,['stable-exit','stable-exit']);
+    }
+  }
+});
+
+test('attendance status cannot write a replacement account or overwrite a newer attendance mutation',async()=>{
+ for(const change of ['account','mutation']){
+  const gate=(()=>{let resolve!:(value:any)=>void;return {promise:new Promise<any>(done=>{resolve=done;}),resolve:(value:any)=>resolve(value)};})();
+  let owner='A',writes=0,started!:()=>void;const ready=new Promise<void>(resolve=>{started=resolve;});
+  const data=new Map<string,string>();
+  const api=await mobileModule('lib/attendance-api.ts',{
+   '@react-native-async-storage/async-storage':{getItem:async(k:string)=>data.get(k)||null,setItem:async(k:string,v:string)=>{data.set(k,v);},removeItem:async(k:string)=>{data.delete(k);}},
+   'expo-crypto':{randomUUID},'expo-constants':{},'@/lib/global-loading':{beginGlobalLoading:()=>()=>{}},
+   './attendance-notifications':{},'./field-tracking/attendance-lifecycle':{},
+   '@/lib/storage':{getCurrentUser:async()=>({id:owner}),getApiToken:async()=>'fixture',getSettings:async()=>({}),setCheckedIn:async()=>{writes++;}},
+  },{fetch:async(url:string)=>{if(url.includes('/attendance/status')){started();return gate.promise;}return new Response(JSON.stringify({id:'receipt',type:'checkout'}),{status:200,headers:{'content-type':'application/json'}});}});
+  const status=api.getAttendanceStatus();await ready;
+  if(change==='account')owner='B';else await api.attendanceCheckOut({userId:'A',activeAttendanceId:'shift',requestId:'checkout'});
+  gate.resolve(new Response(JSON.stringify({records:[],active:{id:'shift'}}),{status:200,headers:{'content-type':'application/json'}}));
+  await assert.rejects(status,/changed/i);assert.equal(writes,0);
+ }
+});
+
+test('old authentication rejection cannot clear a freshly replaced login token',async()=>{
+ let token:string|null='old',clears=0;
+ const api=await mobileModule('lib/attendance-api.ts',{
+  '@react-native-async-storage/async-storage':{getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}},
+  'expo-crypto':{randomUUID},'expo-constants':{},'@/lib/global-loading':{beginGlobalLoading:()=>()=>{}},
+  './attendance-notifications':{},'./field-tracking/attendance-lifecycle':{},
+  '@/lib/storage':{getCurrentUser:async()=>({id:'employee'}),getApiToken:async()=>token,getSettings:async()=>({}),setApiToken:async(value:string|null)=>{token=value;clears++;}},
+ },{fetch:async()=>{token='new-login';return new Response(JSON.stringify({message:'Invalid or expired token'}),{status:401,headers:{'content-type':'application/json'}});}});
+ await assert.rejects(api.getMyAutoCheckoutPolicyRemote());assert.equal(token,'new-login');assert.equal(clears,0);
+});
+
+test('manual checkout retries are bound to attendance and persist cleanup before returning success',async()=>{
+ const data=new Map<string,string>([['@attendance_request:employee:checkout:old','old-retry']]);const ids:string[]=[];
+ const api=await mobileModule('lib/attendance-api.ts',{
+  '@react-native-async-storage/async-storage':{getItem:async(k:string)=>data.get(k)||null,setItem:async(k:string,v:string)=>{data.set(k,v);},removeItem:async(k:string)=>{data.delete(k);}},
+  'expo-crypto':{randomUUID},'expo-constants':{},'@/lib/global-loading':{beginGlobalLoading:()=>()=>{}},
+  './attendance-notifications':{},'./field-tracking/attendance-lifecycle':{},
+  '@/lib/storage':{getCurrentUser:async()=>({id:'employee'}),getApiToken:async()=>'fixture',getSettings:async()=>({})},
+ },{fetch:async(_url:string,init:any)=>{ids.push(JSON.parse(init.body).requestId);return new Response(JSON.stringify({id:'receipt',type:'checkout'}),{status:200,headers:{'content-type':'application/json'}});}});
+ await api.attendanceCheckOut({userId:'employee',activeAttendanceId:'new',requestId:'new-retry'});
+ assert.deepEqual(ids,['new-retry']);assert.equal(data.get('@attendance_request:employee:checkout:old'),'old-retry');
+ assert.deepEqual(JSON.parse(data.get('@attendance_pending_field_stop_v1')!),[{userId:'employee',attendanceId:'new'}]);
+ await api.attendanceCheckOut({userId:'employee',activeAttendanceId:'old',requestId:'ignored'});
+ assert.deepEqual(ids,['new-retry','old-retry']);assert.equal(JSON.parse(data.get('@attendance_pending_field_stop_v1')!).length,2);
+});
+
+test('sign-in transport verifies the explicitly issued token without overwriting the selected account token',async()=>{
+ let pending='',selected='old-account',meBearer='';
+ const api=await mobileModule('lib/attendance-api.ts',{
+  '@react-native-async-storage/async-storage':{getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}},
+  'expo-crypto':{randomUUID},'expo-constants':{},'@/lib/global-loading':{beginGlobalLoading:()=>()=>{}},
+  './attendance-notifications':{},'./field-tracking/attendance-lifecycle':{},
+  '@/lib/storage':{getCurrentUser:async()=>({id:'A'}),getApiToken:async()=>selected,getSettings:async()=>({}),getOrCreateDeviceId:async()=>'fixture',setApiToken:async(token:string)=>{selected=token;},setPendingApiToken:async(token:string)=>{pending=token;}},
+ },{fetch:async(url:string,init:any)=>{
+   if(url.endsWith('/auth/token'))return new Response(JSON.stringify({token:'new-account'}),{status:200,headers:{'content-type':'application/json'}});
+   meBearer=init.headers.Authorization;return new Response(JSON.stringify({user:{id:'B'}}),{status:200,headers:{'content-type':'application/json'}});
+ }});
+ const issued=await api.issueApiToken('fixture@example.test','fixture');assert.equal(issued,'new-account');assert.equal(pending,'new-account');assert.equal(selected,'old-account');
+ assert.equal((await api.getAuthenticatedApiUser({token:issued})).id,'B');assert.equal(meBearer,'Bearer new-account');assert.equal(selected,'old-account');
 });

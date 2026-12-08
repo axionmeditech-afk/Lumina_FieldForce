@@ -25,6 +25,7 @@ type StoredSession = {
   speed: number | null;
   accuracy: number | null;
   status: NavigationStatus;
+  attendanceId?: string;
   updatedAt: string;
   routeDistanceMetres?: number;
 };
@@ -53,6 +54,14 @@ type NavigationContextValue = {
   setScreenExpanded: (expanded: boolean) => void;
 };
 
+// Serialize writes across provider remounts so a late GPS snapshot cannot undo clear.
+let storageWrites: Promise<void> = Promise.resolve();
+function storeNavigation(key: string, value: StoredSession | null): Promise<void> {
+  const next = storageWrites.then(() => value ? AsyncStorage.setItem(key, JSON.stringify(value)) : AsyncStorage.removeItem(key));
+  storageWrites = next.catch(() => undefined);
+  return next;
+}
+
 const VisitNavigationContext = createContext<NavigationContextValue | null>(null);
 
 export function VisitNavigationProvider({ userId, children }: { userId: string | null; children: ReactNode }) {
@@ -60,7 +69,7 @@ export function VisitNavigationProvider({ userId, children }: { userId: string |
   return <VisitNavigationSessionProvider key={userId || 'signed-out'} userId={userId}>{children}</VisitNavigationSessionProvider>;
 }
 
-function VisitNavigationSessionProvider({ userId, children }: { userId: string | null; children: ReactNode }) {
+export function VisitNavigationSessionProvider({ userId, children }: { userId: string | null; children: ReactNode }) {
   const [session, setSessionState] = useState<StoredSession | null>(null);
   const setSession = useCallback((update: React.SetStateAction<StoredSession | null>) => {
     setSessionState((current) => {
@@ -93,21 +102,24 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
 
   useEffect(() => {
     let disposed = false;
+    const generation = navigationGenerationRef.current;
+    const current = () => !disposed && generation === navigationGenerationRef.current;
     if (!storageKey) return;
-    void AsyncStorage.getItem(storageKey).then(async (raw) => {
-      if (!raw || disposed) return;
+    void storageWrites.then(() => AsyncStorage.getItem(storageKey)).then(async (raw) => {
+      if (!raw || !current()) return;
       try {
         const saved = JSON.parse(raw) as StoredSession;
         if (!saved?.visit?.assignmentId || saved?.route?.coordinates?.length < 2) return;
         const attendance = await getAttendanceStatus();
-        if (disposed) return;
+        if (!current()) return;
         if (!attendance.active) {
-          await AsyncStorage.removeItem(storageKey);
+          await storeNavigation(storageKey, null);
           return;
         }
-        setSession({ ...saved, speed: saved.speed ?? null, accuracy: saved.accuracy ?? null });
-      } catch { if (!disposed) void AsyncStorage.removeItem(storageKey); }
-    }).finally(() => { if (!disposed) setHydrated(true); });
+        if (saved.attendanceId && saved.attendanceId !== attendance.active.id) { await storeNavigation(storageKey, null); return; }
+        setSession({ ...saved, attendanceId: attendance.active.id, status: saved.attendanceId ? saved.status : 'preview', speed: saved.speed ?? null, accuracy: saved.accuracy ?? null });
+      } catch { /* An offline status read must not erase the saved route. */ }
+    }).catch(() => undefined).finally(() => { if (!disposed) setHydrated(true); });
     return () => {
       disposed = true;
       navigationGenerationRef.current += 1;
@@ -119,8 +131,8 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
 
   useEffect(() => {
     if (!hydrated || !storageKey) return;
-    if (!session) { void AsyncStorage.removeItem(storageKey); return; }
-    void AsyncStorage.setItem(storageKey, JSON.stringify(session));
+    // Null is removed explicitly by clear/confirmed checkout, not by a failed hydration.
+    if (session) void storeNavigation(storageKey, session).catch(() => undefined);
   }, [hydrated, session, storageKey]);
 
   const progress = useMemo<NavigationProgress | null>(() => {
@@ -180,11 +192,15 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
     setSession({ ...next, routeDistanceMetres: 0, status: 'preview', updatedAt: new Date().toISOString() });
   }, [setSession, stopWatch]);
 
-  const startWatch = useCallback(async (visit: FieldVisitAssignment) => {
+  const startWatch = useCallback(async (visit: FieldVisitAssignment, generation: number) => {
+    const assertCurrent = () => { if (generation !== navigationGenerationRef.current) throw Error('Directions changed. Select the visit again.'); };
+    assertCurrent();
     let permission = await Location.getForegroundPermissionsAsync();
+    assertCurrent();
     if (permission.status !== 'granted' && permission.canAskAgain) {
       permission = await Location.requestForegroundPermissionsAsync();
     }
+    assertCurrent();
     if (permission.status !== 'granted') throw new Error('Allow precise location for turn-by-turn directions.');
     stopWatch();
     let timedOut = false;
@@ -192,6 +208,7 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
     const watchPromise = Location.watchPositionAsync(
       { accuracy: Location.Accuracy.High, distanceInterval: 5, timeInterval: 3_000 },
       (location) => {
+        if (generation !== navigationGenerationRef.current) return;
         const evidence = toVisitLocationEvidence(location);
         arrivalEvidenceRef.current = evidence
           ? appendArrivalEvidence(arrivalEvidenceRef.current, evidence, visit)
@@ -206,7 +223,7 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
         } : null);
       },
     ).then((subscription) => {
-      if (timedOut) subscription.remove();
+      if (timedOut || generation !== navigationGenerationRef.current) { subscription.remove(); assertCurrent(); }
       return subscription;
     });
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -216,7 +233,9 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
       }, 10_000);
     });
     try {
-      watchRef.current = await Promise.race([watchPromise, timeoutPromise]);
+      const subscription = await Promise.race([watchPromise, timeoutPromise]);
+      if (generation !== navigationGenerationRef.current) { subscription.remove(); assertCurrent(); }
+      watchRef.current = subscription;
     } finally {
       if (timeout) clearTimeout(timeout);
     }
@@ -225,13 +244,16 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
   const start = useCallback(async (next?: Omit<StoredSession, 'status' | 'updatedAt'>) => {
     const candidate = next || session;
     if (!candidate || candidate.route.coordinates.length < 2) throw new Error('Route is still loading.');
+    const generation = ++navigationGenerationRef.current;
     setBusy(true);
     try {
-      // The visit screen checks server attendance immediately before route
-      // planning. Repeating the same 35-second request here made a successful
-      // route look stuck in standalone builds.
-      await startWatch(candidate.visit);
-      navigationGenerationRef.current += 1;
+      // Bind directions to the current shift after route planning. This replaces
+      // the old active-state effect which started a second watcher/request.
+      const attendance = await getAttendanceStatus();
+      if (generation !== navigationGenerationRef.current) return;
+      if (!attendance.active || (candidate.attendanceId && candidate.attendanceId !== attendance.active.id)) throw Error('Your active shift changed. Check attendance before starting directions.');
+      await startWatch(candidate.visit, generation);
+      if (generation !== navigationGenerationRef.current) return;
       voiceActiveRef.current = true;
       spokenRef.current.clear();
       offRouteSamplesRef.current = 0;
@@ -239,10 +261,10 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
       arrivalEvidenceRef.current = [];
       arrivalVerificationRef.current = false;
       deviationStartedAtRef.current = 0;
-      setSession({ ...candidate, routeDistanceMetres: 0, status: 'active', updatedAt: new Date().toISOString() });
+      setSession({ ...candidate, attendanceId: attendance.active.id, routeDistanceMetres: 0, status: 'active', updatedAt: new Date().toISOString() });
       announce('Directions started. Follow the highlighted route.');
       void notifyVisitNavigationStarted(candidate.visit.assignmentId, candidate.visit.placeName).catch(() => undefined);
-    } finally { setBusy(false); }
+    } finally { if (generation === navigationGenerationRef.current) setBusy(false); }
   }, [announce, session, setSession, startWatch]);
 
   const stop = useCallback((_announce = false) => {
@@ -268,7 +290,7 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
     arrivalEvidenceRef.current = [];
     arrivalVerificationRef.current = false;
     setSession(null);
-    if (storageKey) await AsyncStorage.removeItem(storageKey);
+    if (storageKey) await storeNavigation(storageKey, null);
   }, [storageKey, setSession, stopWatch]);
 
   useEffect(() => subscribeToVisitNavigationCheckout(() => clear()), [clear]);
@@ -299,13 +321,13 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
   }, [clear, session?.visit.assignmentId]);
 
   useEffect(() => {
-    if (session?.status !== 'active') return;
-    void getAttendanceStatus().then((attendance) => {
-      if (!attendance.active) return clear();
-      return startWatch(session.visit);
-    }).catch(() => stop());
-    return stopWatch;
-  }, [clear, session?.status, session?.visit, startWatch, stop, stopWatch]);
+    if (session?.status !== 'active' || watchRef.current) return;
+    // Only hydration needs to attach a watcher; start() already owns one.
+    const generation = navigationGenerationRef.current;
+    void startWatch(session.visit, generation).catch(() => {
+      if (navigationGenerationRef.current === generation) stop();
+    });
+  }, [session?.status, session?.visit, startWatch, stop]);
 
   useEffect(() => {
     if (!session || session.status !== 'active' || !session.position || !progress) return;
@@ -313,7 +335,9 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
     if (isEvidenceInsideVisitGeofence(arrivalEvidence, session.visit) && !arrivalVerificationRef.current) {
       arrivalVerificationRef.current = true;
       const assignmentId = session.visit.assignmentId;
-      void confirmFieldVisitArrival(assignmentId, { samples: arrivalEvidence }).then((result) => {
+      const generation = navigationGenerationRef.current;
+      void confirmFieldVisitArrival(assignmentId, { samples: arrivalEvidence, activeAttendanceId: session.attendanceId }).then((result) => {
+        if (generation !== navigationGenerationRef.current) return;
         stopWatch();
         setSession((current) => current && current.visit.assignmentId === assignmentId
           ? { ...current, visit: result.assignment, status: 'arrived', updatedAt: new Date().toISOString() }
@@ -324,7 +348,7 @@ function VisitNavigationSessionProvider({ userId, children }: { userId: string |
       }).catch(() => {
         // The server is authoritative for arrival. Keep navigating after a
         // transient failure and retry when another stable GPS sample arrives.
-      }).finally(() => { arrivalVerificationRef.current = false; });
+      }).finally(() => { if (generation === navigationGenerationRef.current) arrivalVerificationRef.current = false; });
       return;
     }
     if (progress.distanceToManeuver <= 180) {

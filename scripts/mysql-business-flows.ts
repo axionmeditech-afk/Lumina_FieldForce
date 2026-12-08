@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {canonicalAccountId,IdentityRecoveryError} from '../server/services/identity-recovery';
+import {withProvisioningLock,provisioningConnection} from '../server/services/provisioning-lock';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +15,7 @@ import { registerAutoCheckoutPolicyRoutes } from '../server/routes/auto-checkout
 import { normalizeWorkspaceShift } from '../server/services/attendance-shifts';
 import { ensureCompanyColumns } from '../server/services/company-schema';
 import { selectAccountIdentity } from '../server/services/account-identity';
-import { migrateAccountPolicies } from '../server/services/account-policy-migration';
+import { migrateAccountPolicies, ensureAccountPolicyTables } from '../server/services/account-policy-migration';
 import { ensureAutoCheckoutPolicyTable } from '../server/services/auto-checkout-policy';
 
 // Compile explicitly selected real route helpers, without evaluating routes.ts
@@ -25,7 +27,7 @@ function businessRuntime(pool: Pool) {
     'companyProfileFromRow', 'normalizeCompanyProfilePayload', 'ensureCompaniesTableInMySql',
     'upsertCompanyProfileInMySql', 'updateCompanyProfileInMySql', 'migrateLegacyCompaniesStateToMySql', 'listCompanyProfilesFromMySqlRaw',
     'listCompaniesFromMySql', 'persistCompaniesLegacyStateFromMySql', 'toIsoTimestamp', 'parseIsoDate',
-    'upsertAuthUserInMySql', 'normalizeLoginKey', 'buildLoginFromEmailAndName', 'isLikelyMd5', 'resolveApprovalStatus'];
+    'upsertAuthUserInMySql', 'upsertAuthUserInMySqlUnlocked', 'normalizeLoginKey', 'buildLoginFromEmailAndName', 'isLikelyMd5', 'resolveApprovalStatus'];
   const functions = names.map((name) => {
     const node = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name);
     assert.ok(node, 'Missing real business helper: ' + name); return node.getText(ast);
@@ -35,7 +37,7 @@ function businessRuntime(pool: Pool) {
     + '\nmodule.exports = {' + names.join(',') + '};', { loader: 'ts', format: 'cjs' }).code;
   runInNewContext(code, { module, exports: module.exports, Date, Error, console,
     DEFAULT_COMPANY_NAME: 'Test Office', DEFAULT_COMPANY_ID: 'test-office',
-    normalizeWorkspaceShift, ensureCompanyColumns, selectAccountIdentity, migrateAccountPolicies,
+    normalizeWorkspaceShift, ensureCompanyColumns, selectAccountIdentity, migrateAccountPolicies,ensureAccountPolicyTables,canonicalAccountId,IdentityRecoveryError,withProvisioningLock,provisioningConnection,
     isMySqlStateEnabled: () => true, getMySqlPool: async () => pool,
     getMySqlStateValue: async (key: string) => { const [rows] = await pool.query<any[]>('SELECT value FROM business_state WHERE id=?', [key]); return rows[0]?.value ?? null; },
     setMySqlStateValue: async (key: string, value: string) => { await pool.execute('INSERT INTO business_state VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)', [key, value]); },
@@ -135,6 +137,31 @@ export async function runMySqlBusinessChecks(db: Pool, check: (name: string, wor
     await db.execute('INSERT INTO lff_auto_checkout_policy(user_id,enabled) VALUES (?,0)', [id]); // Explicit test-admin decision.
     await migrateAccountPolicies(db, id, 'conflict@example.test', 'conflict-app');
     const [saved] = await db.query<any[]>('SELECT enabled FROM lff_tracking_policy WHERE user_id=?', [id]); assert.equal(saved[0].enabled, 0);
+  });
+  await check('concurrent provisioning runtimes create one canonical account and return its ID; retries preserve identity',async()=>{
+    const make=()=>({user:{id:'pending-concurrent',email:'provision-concurrent@example.test',login:'provision-concurrent',name:'Fixture',role:'employee'},approvalStatus:'approved'});
+    const first=make(),second=make();
+    await Promise.all([businessRuntime(db).upsertAuthUserInMySql(first),businessRuntime(db).upsertAuthUserInMySql(second)]);
+    const [rows]=await db.query<any[]>("SELECT rowid FROM nmy5_user WHERE email='provision-concurrent@example.test'");
+    assert.equal(rows.length,1);assert.equal(first.user.id,String(rows[0].rowid));assert.equal(second.user.id,first.user.id);
+    await runtime.upsertAuthUserInMySql(first);assert.equal(first.user.id,second.user.id);
+    await db.query('DELETE FROM nmy5_user WHERE rowid=?',[first.user.id]);
+    await assert.rejects(runtime.upsertAuthUserInMySql(first),/no longer exists/);
+    const [remaining]=await db.query<any[]>("SELECT rowid FROM nmy5_user WHERE email='provision-concurrent@example.test'");assert.equal(remaining.length,0);
+  });
+  await check('account provisioning and policy migration roll back together; failed retries cannot leave a new admin or publish an uncommitted ID',async()=>{
+    const record={user:{id:'atomic-app',email:'atomic-provision@example.test',login:'atomic-provision',name:'Atomic Fixture',role:'employee'},approvalStatus:'approved'};
+    await db.query("INSERT INTO lff_tracking_policy(user_id,enabled) VALUES ('atomic-app',0)");
+    await assert.rejects(runtime.upsertAuthUserInMySql(record),/ownership cannot be verified/);
+    assert.equal(record.user.id,'atomic-app');
+    const [absent]=await db.query<any[]>("SELECT rowid FROM nmy5_user WHERE email='atomic-provision@example.test'");assert.equal(absent.length,0);
+    await db.query("INSERT INTO lff_users(id,email,approval_status) VALUES ('atomic-app','atomic-provision@example.test','approved')");
+    await runtime.upsertAuthUserInMySql(record);assert.match(record.user.id,/^\d+$/);
+    await db.query("INSERT INTO lff_tracking_policy(user_id,enabled) VALUES ('unverified-atomic',1)");
+    const stale={...record,user:{...record.user,id:'unverified-atomic',role:'admin'}};
+    await assert.rejects(runtime.upsertAuthUserInMySql(stale),/ownership cannot be verified/);
+    const [saved]=await db.query<any[]>('SELECT admin FROM nmy5_user WHERE rowid=?',[record.user.id]);assert.equal(saved[0].admin,0);
+    const [policy]=await db.query<any[]>('SELECT enabled FROM lff_tracking_policy WHERE user_id=?',[record.user.id]);assert.equal(policy[0].enabled,0);
   });
   await check('no-workspace provisioning and same-login different-email creation remain separate and retryable', async () => {
     const record = { user: { id: 'unassigned-app', name: 'Unassigned Test', email: 'unassigned@example.test', login: 'integration-worker', role: 'employee' }, approvalStatus: 'approved' };

@@ -1,4 +1,4 @@
-import Constants, { ExecutionEnvironment } from 'expo-constants';
+import { isRunningInExpoGo } from 'expo';
 import { FIELD_TRACKING_LOCATION_TASK } from './task-names';
 import { fieldTrackingSamplingPolicy } from './sampling-policy';
 
@@ -22,5 +22,5 @@ export const fieldTrackingConfig = {
   osmTileUrl:
     (process.env.EXPO_PUBLIC_OSM_TILE_URL || '').trim() ||
     'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-  isExpoGo: Constants.executionEnvironment === ExecutionEnvironment.StoreClient,
+  isExpoGo: isRunningInExpoGo(),
 } as const;

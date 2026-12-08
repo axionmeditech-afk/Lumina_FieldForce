@@ -1,5 +1,7 @@
 import * as SQLite from 'expo-sqlite';
 import type { RoutePoint, TrackingSession } from '../types';
+import { makeCaptureArchive, readCaptureArchive, type CaptureArchive } from './capture-archive';
+import { readUploadDiagnostics, recordUploadDiagnostic, type UploadDiagnosticEvent } from './upload-diagnostics';
 
 let databasePromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let databaseOperationTail: Promise<void> = Promise.resolve();
@@ -132,6 +134,12 @@ export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
           detail TEXT,
           created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS tracking_diagnostic_samples (
+          id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, employee_id TEXT NOT NULL,
+          company_id TEXT NOT NULL, observed_at TEXT NOT NULL, payload TEXT NOT NULL, synced_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_diagnostic_pending ON tracking_diagnostic_samples(employee_id, synced_at, observed_at);
+        CREATE INDEX IF NOT EXISTS idx_diagnostic_session ON tracking_diagnostic_samples(session_id, observed_at);
       `);
       const sessionColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(tracking_sessions)');
       if (!sessionColumns.some((column) => column.name === 'company_id')) {
@@ -160,9 +168,57 @@ export async function getState(key: string): Promise<string | null> {
   return row?.value ?? null;
 }
 
-export async function createSession(session: TrackingSession): Promise<void> {
+export type TrackingAttendanceBinding = { id: string; userId: string; companyId: string; timestamp: string };
+
+/** Called only at segment boundaries, inside the same ownership transaction. */
+async function archiveCaptureOn(txn: Pick<SQLite.SQLiteDatabase, 'getFirstAsync' | 'runAsync' | 'execAsync'>, sessionId: string): Promise<void> {
+  await txn.execAsync('SAVEPOINT capture_archive_write');
+  try {
+    const current = await txn.getFirstAsync<{ value: string }>("SELECT value FROM app_state WHERE key='capture_diagnostics'");
+    const archive = makeCaptureArchive(current?.value ?? null, sessionId, new Date().toISOString());
+    if (archive) {
+      await upsertStateOn(txn, `capture_archive:${sessionId}`, JSON.stringify(archive));
+      // Bound local metadata by insertion order even if the device clock changes.
+      // Never delete route points, attendance or session-end retry records here.
+      await txn.runAsync(`DELETE FROM app_state WHERE key IN (
+        SELECT key FROM app_state WHERE key GLOB 'capture_archive:*' ORDER BY rowid DESC LIMIT -1 OFFSET 32
+      )`);
+    }
+  } catch {
+    // Optional diagnostics must not prevent a valid checkout or replacement shift.
+    await txn.execAsync('ROLLBACK TO SAVEPOINT capture_archive_write');
+  }
+  await txn.execAsync('RELEASE SAVEPOINT capture_archive_write');
+}
+
+/** Exact current owner only; historical alias adoption requires separate server proof. */
+export async function getLatestCaptureArchive(employeeId: string): Promise<CaptureArchive | null> {
+  if (!employeeId.trim()) throw Error('tracking_owner_required');
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{ value: string; session_id: string; upload_value: string | null }>(
+    `SELECT a.value, s.id AS session_id, u.value AS upload_value FROM (
+       SELECT key, value, rowid AS archive_order FROM app_state
+       WHERE key GLOB 'capture_archive:*' ORDER BY rowid DESC LIMIT 32
+     ) a JOIN tracking_sessions s ON a.key='capture_archive:' || s.id
+     LEFT JOIN app_state u ON u.key='upload_diagnostics:' || s.id
+     WHERE s.employee_id=? AND s.status='completed' ORDER BY a.archive_order DESC`, employeeId,
+  );
+  for (const row of rows) {
+    const archive = readCaptureArchive(row.value, row.session_id);
+    if (archive) return { ...archive, upload: readUploadDiagnostics(row.upload_value, row.session_id) };
+  }
+  return null;
+}
+
+export async function createSession(session: TrackingSession, attendance?: TrackingAttendanceBinding): Promise<void> {
+  if (attendance && (!attendance.id || attendance.userId !== session.employeeId
+    || attendance.companyId !== session.companyId || !Number.isFinite(Date.parse(attendance.timestamp)))) {
+    throw new Error('invalid_tracking_attendance_binding');
+  }
   const db = await getDatabase();
   await db.withExclusiveTransactionAsync(async (txn) => {
+    const previous = await txn.getFirstAsync<{ id: string }>("SELECT id FROM tracking_sessions WHERE status='active' ORDER BY started_at DESC LIMIT 1");
+    if (previous) await archiveCaptureOn(txn, previous.id);
     await txn.runAsync(
       "UPDATE tracking_sessions SET status='completed', ended_at=COALESCE(ended_at, ?) WHERE status='active'",
       session.startedAt
@@ -177,7 +233,33 @@ export async function createSession(session: TrackingSession): Promise<void> {
       session.status
     );
     await upsertStateOn(txn, 'active_session_id', session.id);
+    // Offline recovery proof must survive a crash/native-start failure after
+    // session creation. Commit the verified binding with the segment itself.
+    if (attendance) {
+      await upsertStateOn(txn, `tracking_attendance:${session.id}`, attendance.id);
+      await upsertStateOn(txn, `tracking_attendance_context:${session.id}`, JSON.stringify({
+        id: attendance.id, userId: attendance.userId, companyId: attendance.companyId, timestamp: attendance.timestamp,
+      }));
+    }
+    // Reset only current-session presentation state. Retained points/receipts
+    // remain durable and keep their original session ownership.
+    for (const key of ['last_captured_at', 'last_tracker_error', 'last_sync_error', 'last_upload_attempt_at', 'capture_diagnostics', 'last_heartbeat_attempt_at', 'last_heartbeat_error']) {
+      await upsertStateOn(txn, key, '');
+    }
+    await upsertStateOn(txn, 'tracking_sampling_profile', 'waiting');
   });
+}
+
+/** Commit liveness only while its originating session is still active. */
+export async function setActiveSessionStates(sessionId: string, values: Record<string, string>): Promise<boolean> {
+  const db = await getDatabase();
+  let applied = false;
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    if (!await txn.getFirstAsync("SELECT id FROM tracking_sessions WHERE id=? AND status='active'", sessionId)) return;
+    for (const [key, value] of Object.entries(values)) await upsertStateOn(txn, key, value);
+    applied = true;
+  });
+  return applied;
 }
 
 export async function setSessionCompanyIfMissing(sessionId: string, companyId: string): Promise<void> {
@@ -248,6 +330,7 @@ export async function completeActiveSession(endedAt: string, employeeId?: string
       ...(employeeId ? [employeeId] : []),
     );
     if (!row) return;
+    await archiveCaptureOn(txn, row.id);
     await txn.runAsync("UPDATE tracking_sessions SET status='completed', ended_at=? WHERE id=?", endedAt, row.id);
     await txn.runAsync(
       `INSERT INTO session_end_outbox(session_id, ended_at, synced_at, created_at)
@@ -440,6 +523,62 @@ export async function acknowledgeRejectedPoints(
     }
     await upsertStateOn(txn, 'last_synced_at', acknowledgedAt);
   });
+}
+
+type UploadTransaction = Pick<SQLite.SQLiteDatabase, 'getFirstAsync' | 'runAsync' | 'execAsync'>;
+
+async function recordUploadOn(txn: UploadTransaction, sessionId: string, event: UploadDiagnosticEvent): Promise<void> {
+  const key = `upload_diagnostics:${sessionId}`;
+  const row = await txn.getFirstAsync<{ value: string }>('SELECT value FROM app_state WHERE key=?', key);
+  const previous = readUploadDiagnostics(row?.value ?? null, sessionId);
+  const elapsed = previous ? Date.parse(event.at) - Date.parse(previous.lastObservedAt) : Infinity;
+  // Retain an offline observation without writing the same state every sync tick.
+  if (event.kind === 'offline' && previous?.lastOutcome === 'offline' && elapsed >= 0 && elapsed < 60000) return;
+  const value = recordUploadDiagnostic(row?.value ?? null, sessionId, event);
+  // Refresh insertion order for the bounded cache, independent of wall-clock correction.
+  await txn.runAsync('INSERT OR REPLACE INTO app_state(key,value,updated_at) VALUES (?,?,?)', key, JSON.stringify(value), event.at);
+  await txn.runAsync(`DELETE FROM app_state WHERE key IN (
+    SELECT key FROM app_state WHERE key GLOB 'upload_diagnostics:*' ORDER BY rowid DESC LIMIT -1 OFFSET 32
+  )`);
+}
+
+/** Scoped original-owner metadata; also valid after a segment has completed. */
+export async function recordSessionUploadDiagnostic(sessionId: string, employeeId: string, event: UploadDiagnosticEvent): Promise<void> {
+  if (!employeeId || !sessionId) throw Error('tracking_owner_required');
+  const db = await getDatabase();
+  await db.withExclusiveTransactionAsync(async txn => {
+    if (!await txn.getFirstAsync('SELECT id FROM tracking_sessions WHERE id=? AND employee_id=?', sessionId, employeeId)) throw Error('tracking_owner_mismatch');
+    await recordUploadOn(txn, sessionId, event);
+  });
+}
+
+/** Accepted/rejected rows commit together, scoped to one segment; retries count only new acknowledgements. */
+export async function acknowledgeUploadBatch(sessionId: string, accepted: string[], rejected: { pointId: string; reason: string }[], committedAt: string): Promise<{ accepted: number; rejected: number }> {
+  const ids = [...accepted, ...rejected.map(item => item.pointId)];
+  if (!sessionId || !ids.length || new Set(ids).size !== ids.length || !Number.isFinite(Date.parse(committedAt))) throw Error('invalid_server_acknowledgement');
+  const db = await getDatabase();
+  const result = { accepted: 0, rejected: 0 };
+  await db.withExclusiveTransactionAsync(async txn => {
+    // A foreign or unknown point must fail the whole acknowledgement before writes.
+    const owned = await txn.getFirstAsync<{ total: number }>(
+      `SELECT COUNT(*) AS total FROM location_points WHERE session_id=? AND point_id IN (${ids.map(() => '?').join(',')})`, sessionId, ...ids);
+    if (Number(owned?.total) !== ids.length) throw Error('invalid_server_acknowledgement');
+    let acceptedCount = 0, rejectedCount = 0;
+    for (const id of accepted) acceptedCount += Number((await txn.runAsync(
+      'UPDATE location_points SET synced_at=? WHERE session_id=? AND point_id=? AND synced_at IS NULL', committedAt, sessionId, id)).changes);
+    for (const item of rejected) rejectedCount += Number((await txn.runAsync(
+      'UPDATE location_points SET synced_at=?, route_eligible=0, rejection_reason=? WHERE session_id=? AND point_id=? AND synced_at IS NULL',
+      committedAt, item.reason === 'sequence_conflict' ? 'server_sequence_conflict' : 'server_rejected', sessionId, item.pointId)).changes);
+    // Optional receipts cannot strand successfully acknowledged queue rows.
+    await txn.execAsync('SAVEPOINT upload_receipt_write');
+    try {
+      await recordUploadOn(txn, sessionId, { kind: 'acknowledged', at: new Date().toISOString(), committedAt, accepted: acceptedCount, rejected: rejectedCount });
+      await upsertStateOn(txn, 'last_synced_at', committedAt);
+    } catch { await txn.execAsync('ROLLBACK TO SAVEPOINT upload_receipt_write'); }
+    await txn.execAsync('RELEASE SAVEPOINT upload_receipt_write');
+    result.accepted = acceptedCount; result.rejected = rejectedCount;
+  });
+  return result;
 }
 
 export async function getPendingSessionEnds(employeeId?: string | string[]): Promise<{ sessionId: string; endedAt: string }[]> {

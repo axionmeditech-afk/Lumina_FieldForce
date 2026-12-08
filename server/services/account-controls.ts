@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 
 type Database = Pick<Pool | PoolConnection, 'query'>;
+export class AccountDisabledError extends Error {
+  readonly code = 'ACCOUNT_DISABLED';
+  constructor() { super('This account was deactivated by an administrator.'); }
+}
 const ready = new WeakMap<Pool, Promise<void>>();
 /** Additive migration; run outside a business transaction. Historical identity evidence is retained. */
 export async function ensureAccountControlTables(pool: Pool): Promise<void> {
@@ -24,7 +28,7 @@ export async function ensureAccountControlTables(pool: Pool): Promise<void> {
 export async function assertAccountEnabled(db: Database, ids: string[]): Promise<void> {
   if (!ids.length) throw new Error('Account identity is required.');
   const [rows] = await db.query<any[]>('SELECT user_id FROM lff_account_controls WHERE user_id IN (' + ids.map(() => '?').join(',') + ') LIMIT 1', ids);
-  if (rows.length) throw new Error('This account was deactivated by an administrator.');
+  if (rows.length) throw new AccountDisabledError();
 }
 
 /** Indexed exact-ID lookup; never revoke a different account sharing an email. */

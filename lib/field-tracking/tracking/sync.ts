@@ -2,18 +2,19 @@ import NetInfo from '@react-native-community/netinfo';
 import { getCurrentUser } from '@/lib/storage';
 import { completeFieldSession, uploadFieldPoints, getMyTrackingIdentity } from '../api';
 import { fieldTrackingConfig } from '../config';
+import { syncFieldDiagnosticOutbox } from './diagnostic-sync';
+import { uploadFailureCode, validateUploadAcknowledgement, type UploadDiagnosticEvent } from './upload-diagnostics';
 import {
-  acknowledgePoints,
-  acknowledgeRejectedPoints,
+  acknowledgeUploadBatch,
   acknowledgeSessionEnd,
   countPendingForSession,
-  getActiveSession,
   getPendingBatch,
   getPendingOwners,
   getPendingSessionEnds,
   getSession,
   pruneSyncedHistory,
-  setState,
+  setActiveSessionStates,
+  recordSessionUploadDiagnostic,
 } from './database';
 
 let running: Promise<{ uploaded: number; error: string | null }> | null = null;
@@ -23,21 +24,36 @@ let identityProof: { scope: string; aliases: string[]; expiresAt: number } | nul
 export function syncFieldOutbox(employeeId?: string, force = false): Promise<{ uploaded: number; error: string | null }> {
   if (running) return running;
   const now = Date.now();
-  if (!force && now - lastAttemptAt < fieldTrackingConfig.syncIntervalMs) {
+  const elapsed = now - lastAttemptAt;
+  if (!force && lastAttemptAt > 0 && elapsed >= 0 && elapsed < fieldTrackingConfig.syncIntervalMs) {
     return Promise.resolve({ uploaded: 0, error: null });
   }
   lastAttemptAt = now;
-  running = runSync(employeeId).finally(() => { running = null; });
+  running = runSync(employeeId).finally(() => { running = null; void syncFieldDiagnosticOutbox().catch(() => undefined); });
   return running;
 }
 
 async function runSync(employeeId?: string): Promise<{ uploaded: number; error: string | null }> {
   let uploaded = 0;
+  let scope: string | undefined;
+  let healthSessionId: string | undefined;
+  let uploadOwner: { sessionId: string; employeeId: string } | null = null;
+  let localAcknowledgement = false;
+  const recordUpload = async (event: UploadDiagnosticEvent) => {
+    if (uploadOwner) await recordSessionUploadDiagnostic(uploadOwner.sessionId, uploadOwner.employeeId, event).catch(() => undefined);
+  };
+  const reportHealth = async (values: Record<string, string>) => {
+    // A retained historical queue is not the current shift. Presentation writes
+    // must also survive logout/session rotation while an upload is in flight.
+    if (scope && healthSessionId && (await getCurrentUser())?.id === scope) {
+      await setActiveSessionStates(healthSessionId, values);
+    }
+  };
   try {
   // Shared devices retain offline queues for previous accounts. Never select
   // those points using the currently signed-in account's credentials.
   const currentUser = await getCurrentUser();
-  const scope = currentUser?.id;
+  scope = currentUser?.id;
   if (!scope || (employeeId && employeeId !== scope)) {
     return { uploaded: 0, error: 'tracking_account_changed' };
   }
@@ -62,10 +78,17 @@ async function runSync(employeeId?: string): Promise<{ uploaded: number; error: 
     }
   }
   if (!points.length && !pendingEnds.length) return { uploaded: 0, error: null };
+  healthSessionId = points[0]?.sessionId ?? pendingEnds[0]?.sessionId;
   const network = await NetInfo.fetch();
   if (!network.isConnected || network.isInternetReachable === false) {
-    await setState('tracker_state', 'offline');
-    await setState('tracking_runtime_state', 'offline_buffering');
+    if (points[0]) {
+      const session = await getSession(points[0].sessionId);
+      if (session && (Array.isArray(owners) ? owners : [owners]).includes(session.employeeId)) {
+        uploadOwner = { sessionId: session.id, employeeId: session.employeeId };
+        await recordUpload({ kind: 'offline', at: new Date().toISOString() });
+      }
+    }
+    await reportHealth({ tracker_state: 'offline', tracking_runtime_state: 'offline_buffering' }).catch(() => undefined);
     return { uploaded: 0, error: 'offline' };
   }
     for (let index = 0; index < 8; index += 1) {
@@ -75,39 +98,42 @@ async function runSync(employeeId?: string): Promise<{ uploaded: number; error: 
       const session = await getSession(points[0]!.sessionId);
       if (!session) throw new Error('local_session_missing');
       if (!(Array.isArray(owners) ? owners : [owners]).includes(session.employeeId)) throw new Error('tracking_account_changed');
-      await setState('last_upload_attempt_at', new Date().toISOString());
+      healthSessionId = session.id;
+      uploadOwner = { sessionId: session.id, employeeId: session.employeeId };
+      localAcknowledgement = false;
+      await recordUpload({ kind: 'attempt', at: new Date().toISOString() });
+      await reportHealth({ last_upload_attempt_at: new Date().toISOString() }).catch(() => undefined);
       const data = await uploadFieldPoints(session, points, scope);
-      const accepted = data.accepted.map((item) => item.pointId);
-      const rejected = data.rejected.filter((item): item is { pointId: string; reason: string } => Boolean(item.pointId && item.reason));
-      const requestedIds = new Set(points.map((point) => point.pointId));
-      if (!Number.isFinite(Date.parse(data.committedAt))
-        || [...accepted, ...rejected.map((item) => item.pointId)].some((id) => !requestedIds.has(id))) {
-        throw new Error('invalid_server_acknowledgement');
-      }
-      if (!accepted.length && !rejected.length) throw new Error('server_acknowledged_zero_points');
-      await acknowledgePoints(accepted, data.committedAt);
-      await acknowledgeRejectedPoints(rejected, data.committedAt);
-      uploaded += accepted.length;
-      await setState('last_server_acknowledged_at', data.committedAt);
-      if (accepted.length) await setState('last_successful_upload_at', data.committedAt);
+      const receipt = validateUploadAcknowledgement(data, points.map(point => point.pointId));
+      localAcknowledgement = true;
+      const acknowledged = await acknowledgeUploadBatch(session.id, receipt.accepted, receipt.rejected, receipt.committedAt);
+      uploaded += acknowledged.accepted;
+      // Durable upload history belongs to the original segment, even after checkout.
+      // Current-health receipts must never be overwritten by a recovered old segment.
+      uploadOwner = null; localAcknowledgement = false;
+      await reportHealth({ last_sync_error: '', last_server_acknowledged_at: receipt.committedAt,
+        last_server_acknowledgement: JSON.stringify({ sessionId: session.id, at: receipt.committedAt }),
+        ...(receipt.accepted.length ? { last_successful_upload_at: receipt.committedAt } : {}),
+      }).catch(() => undefined);
     }
     for (const pending of pendingEnds) {
+      healthSessionId = pending.sessionId;
       if ((await getCurrentUser())?.id !== scope) throw new Error('tracking_account_changed');
       if (await countPendingForSession(pending.sessionId)) continue;
       await completeFieldSession(pending.sessionId, pending.endedAt, scope);
       await acknowledgeSessionEnd(pending.sessionId, new Date().toISOString());
     }
-    await setState('last_sync_error', '');
     // last_synced_at belongs to acknowledged GPS points, not an empty poll.
     await pruneSyncedHistory(fieldTrackingConfig.maxRoutePointsOnDevice);
     // Network success does not prove native capture recovered. Only the
     // tracker/callback may replace an interrupted state with healthy tracking.
-    if (!(await getActiveSession(scope))) await setState('tracker_state', 'stopped');
     return { uploaded, error: null };
   } catch (error) {
+    await recordUpload({ kind: 'failed', at: new Date().toISOString(), code: uploadFailureCode(error, localAcknowledgement) });
     const message = error instanceof Error ? error.message : 'field_sync_failed';
-    await setState('last_sync_error', message);
-    await setState('tracking_runtime_state', 'sync_blocked');
+    // Failure reporting must never turn a handled upload failure into an
+    // unhandled timer rejection if SQLite itself is temporarily unavailable.
+    await reportHealth({ last_sync_error: message, tracking_runtime_state: 'sync_blocked' }).catch(() => undefined);
     return { uploaded, error: message };
   }
 }

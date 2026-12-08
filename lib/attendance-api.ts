@@ -1,3 +1,4 @@
+import {rememberConfirmedCheckout} from './attendance-checkout-cleanup';
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
 import type { AppUser, AttendanceCheckPayload, AttendanceRecord, AttendanceShift, CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
@@ -8,6 +9,7 @@ import {
   getOrCreateDeviceId,
   getSettings,
   setApiToken,
+  setPendingApiToken,
   setAttendanceQueue,
   getCurrentUser,
   addAttendance,
@@ -363,6 +365,13 @@ function buildBodyPreview(text: string): string {
 
 let cachedLastWorkingApiBase: string | null = null;
 
+/** Share only a configured, recently successful host with tracking requests. */
+export async function getPreferredApiBaseUrlCandidates(): Promise<string[]> {
+  const bases = await getApiBaseUrlCandidates();
+  return cachedLastWorkingApiBase && bases.includes(cachedLastWorkingApiBase)
+    ? [cachedLastWorkingApiBase, ...bases.filter(base => base !== cachedLastWorkingApiBase)] : bases;
+}
+
 class ApiHttpError extends Error {
   constructor(
     message: string,
@@ -385,19 +394,25 @@ export function isAutoCheckoutDisabledError(error: unknown): error is AutoChecko
 }
 
 type ApiRequestInit = RequestInit & {
+  authToken?: string;
+  expectedUserId?: string;
   skipGlobalLoading?: boolean;
   allowMutationFallback?: boolean;
 };
 
 async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T> {
-  const { skipGlobalLoading, allowMutationFallback, ...requestInit } = init;
+  const { skipGlobalLoading, allowMutationFallback, expectedUserId, authToken, ...requestInit } = init;
+  let requestToken: string | null | undefined;
+  const assertOwner = async () => {
+    if (expectedUserId && (await getCurrentUser())?.id !== expectedUserId) throw new Error('Account changed. Reopen attendance and retry.');
+    if (expectedUserId && requestToken !== undefined && await getApiToken() !== requestToken) throw new Error('Session changed. Reopen attendance and retry.');
+  };
   const endGlobalLoading = skipGlobalLoading ? () => {} : beginGlobalLoading();
   try {
-  let apiBases = await getApiBaseUrlCandidates();
-  if (cachedLastWorkingApiBase && apiBases.includes(cachedLastWorkingApiBase)) {
-    apiBases = [cachedLastWorkingApiBase, ...apiBases.filter((b) => b !== cachedLastWorkingApiBase)];
-  }
-  const token = await getApiToken();
+  let apiBases = await getPreferredApiBaseUrlCandidates();
+  const token = authToken || await getApiToken();
+  requestToken = token;
+  await assertOwner();
   const headers = buildHeaders(token, init.headers);
   const networkFailures: string[] = [];
   const applicationFailures: string[] = [];
@@ -415,6 +430,7 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
     apiBases = apiBases.slice(0, 1);
   }
   for (const apiBase of apiBases) {
+    await assertOwner();
     if (requestInit.signal?.aborted) {
       throw new Error("Request aborted.");
     }
@@ -425,6 +441,7 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
         headers,
       });
       const text = await response.text();
+      await assertOwner();
       const contentType = response.headers.get("content-type") || "";
       const { parsed, isValid } = parseJsonBody(text);
       if (!response.ok) {
@@ -513,7 +530,7 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
     authenticationFailures.length > 0 &&
     authenticationFailures.length === apiBases.length
   ) {
-    await setApiToken(null);
+    if (await getApiToken() === token) await setApiToken(null, token);
     throw new ApiSessionInvalidError(
       authenticationFailures[authenticationFailures.length - 1]?.message ||
         "Session is no longer active. Please sign in again."
@@ -537,6 +554,7 @@ async function fetchJson<T>(path: string, init: ApiRequestInit = {}): Promise<T>
 }
 
 interface AuthRequestOptions {
+  token?: string;
   timeoutMs?: number;
   throwOnDeviceLock?: boolean;
   throwOnInvalidSession?: boolean;
@@ -642,7 +660,8 @@ export async function issueApiToken(
       },
       timeoutMs
     );
-    await setApiToken(result.token);
+    if (typeof result?.token !== 'string' || !result.token.trim()) throw new Error('Sign-in did not return a session token.');
+    await setPendingApiToken(result.token);
     return result.token;
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
@@ -660,7 +679,7 @@ export async function getAuthenticatedApiUser(
   try {
     const response = await fetchJsonWithTimeout<{ user: AppUser }>(
       "/auth/me",
-      { method: "GET" },
+      { method: "GET", authToken: options?.token },
       timeoutMs
     );
     return response.user;
@@ -804,8 +823,11 @@ export async function updateGeofence(zoneId: string, payload: Partial<Geofence>)
   });
 }
 
+let attendanceRevision = 0;
+
 async function submitAttendanceAction(type: "checkin" | "checkout", payload: AttendanceCheckPayload): Promise<AttendanceRecord> {
-  const key = `@attendance_request:${payload.userId}:${type}`;
+  const key = `@attendance_request:${payload.userId}:${type}${type === "checkout" && payload.activeAttendanceId ? ":" + payload.activeAttendanceId : ""}`;
+  attendanceRevision++;
   const automatic = payload.actionSource === "geofence_exit";
   const saved = automatic ? null : await AsyncStorage.getItem(key);
   const requestId = saved || payload.requestId || Crypto.randomUUID();
@@ -813,8 +835,10 @@ async function submitAttendanceAction(type: "checkin" | "checkout", payload: Att
   try {
     const record = await fetchJsonWithTimeout<AttendanceRecord>(`/attendance/${type}`, {
       method: "POST", skipGlobalLoading: automatic, allowMutationFallback: true,
+      expectedUserId: payload.userId,
       body: JSON.stringify({ ...payload, requestId }),
     }, automatic ? 30000 : 45000);
+    if (type === "checkout" && payload.activeAttendanceId) await rememberConfirmedCheckout(payload.userId, payload.activeAttendanceId);
     if (!automatic) await AsyncStorage.removeItem(key);
     return record;
   } catch (error) {
@@ -824,7 +848,7 @@ async function submitAttendanceAction(type: "checkin" | "checkout", payload: Att
     }
     if (!automatic && error instanceof ApiHttpError && error.status >= 400 && error.status < 500) await AsyncStorage.removeItem(key);
     throw error;
-  }
+  } finally { attendanceRevision++; }
 }
 
 export async function attendanceCheckIn(payload: AttendanceCheckPayload): Promise<AttendanceRecord> {
@@ -985,11 +1009,13 @@ async function flushAttendanceQueueOnce(): Promise<void> {
       } else {
         const record = await attendanceCheckOut(entry.payload);
         await addAttendance(record);
-        if ((await getCurrentUser())?.id === entry.payload.userId) await setCheckedIn(false);
-        await import("./field-tracking/attendance-lifecycle")
-          .then(({ stopFieldTrackingForCheckOut }) => stopFieldTrackingForCheckOut(entry.payload.userId))
-          .catch((error) => console.warn("Unable to stop field tracking after queued checkout", error));
-        if (automatic) await notifyAutoCheckoutSynced({ detectedAt: entry.payload.capturedAtClient }).catch(console.warn);
+        // Keep the idempotent queue entry until local cleanup succeeds. A delayed
+        // prior-shift acknowledgement cannot stop a replacement tracker/navigation
+        // or overwrite its checked-in flag.
+        const applies = await import("./field-tracking/attendance-lifecycle")
+          .then(({ stopFieldTrackingForCheckOut }) => stopFieldTrackingForCheckOut(entry.payload.userId, entry.payload.activeAttendanceId));
+        if (applies && (await getCurrentUser())?.id === entry.payload.userId) await setCheckedIn(false);
+        if (automatic && applies) await notifyAutoCheckoutSynced({ detectedAt: entry.payload.capturedAtClient }).catch(console.warn);
       }
       if (entry.payload.requestId) await removeQueuedAttendanceAction(entry.type, entry.payload.requestId);
     } catch (error) {
@@ -1125,9 +1151,11 @@ export async function updateUserAccessRemote(
 }
 
 export async function getAttendanceStatus(date?: string): Promise<{ records: AttendanceRecord[]; active: AttendanceRecord | null }> {
+  const owner = await getCurrentUser();
+  const revision = attendanceRevision;
   let status = await fetchJsonWithTimeout<{ records: AttendanceRecord[]; active: AttendanceRecord | null }>(
     `/attendance/status${date ? `?date=${encodeURIComponent(date)}` : ""}`,
-    { method: "GET", skipGlobalLoading: true },
+    { method: "GET", skipGlobalLoading: true, expectedUserId: owner?.id },
     35000,
   );
   if (!status.active) {
@@ -1137,18 +1165,18 @@ export async function getAttendanceStatus(date?: string): Promise<{ records: Att
     // employee in an uncloseable check-in. The server-side status route now
     // returns this directly, but this fallback keeps the APK compatible while
     // a rolling Render deployment is still replacing instances.
-    const currentUser = await getCurrentUser();
+    const currentUser = owner;
     if (currentUser?.id) {
       const history = await fetchJsonWithTimeout<AttendanceRecord[]>(
         `/attendance/history?user_id=${encodeURIComponent(currentUser.id)}&limit=50`,
-        { method: "GET", skipGlobalLoading: true },
+        { method: "GET", skipGlobalLoading: true, expectedUserId: owner?.id },
         12000,
       ).catch(() => []);
       const latestCheckIn = history
         .filter((record) => record.type === "checkin")
         .sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))[0] ?? null;
       const hasLaterCheckout = latestCheckIn
-        ? history.some((record) => record.type === "checkout" && Date.parse(record.timestamp) >= Date.parse(latestCheckIn.timestamp))
+        ? history.some((record) => record.type === "checkout" && (!latestCheckIn.companyId || !record.companyId || record.companyId === latestCheckIn.companyId) && Date.parse(record.timestamp) >= Date.parse(latestCheckIn.timestamp))
         : false;
       if (latestCheckIn && !hasLaterCheckout) status = { ...status, active: latestCheckIn };
     }
@@ -1156,7 +1184,9 @@ export async function getAttendanceStatus(date?: string): Promise<{ records: Att
   // The backend is the attendance source of truth. Keeping the scoped local
   // flag in sync prevents the attendance, dashboard and visit screens from
   // presenting three different states after a failed or delayed request.
-  await setCheckedIn(Boolean(status.active));
+  if (revision !== attendanceRevision) throw new Error('Attendance changed while loading. Refresh attendance.');
+  if (!owner?.id || (await getCurrentUser())?.id !== owner.id) throw new Error('Account changed. Reload attendance.');
+  await setCheckedIn(Boolean(status.active), owner.id);
   return status;
 }
 
@@ -1203,4 +1233,12 @@ export function saveIdentityResolutionRemote(input:{ requestId:string;sourceId:s
 }
 export function getPushReceiptStatusRemote():Promise<{ counts:Record<string,number>;windowDays:number }> {
   return fetchJsonWithTimeout('/notifications/receipts/status',{ method:'GET',skipGlobalLoading:true,cache:'no-store' },12000);
+}
+
+export type CredentialRecoveryPreview={userId:string;login:string;email:string;generation:string;version:string|null};
+export function previewUserCredentialRemote(id:string):Promise<CredentialRecoveryPreview> {
+  return fetchJson(`/users/${encodeURIComponent(id)}/credentials`);
+}
+export function recoverUserCredentialRemote(id:string,input:{requestId:string;generation:string;expectedVersion:string|null;password:string;reason:string;confirmed:true}):Promise<{userId:string;replayed:boolean;superseded?:boolean}> {
+  return fetchJson(`/users/${encodeURIComponent(id)}/credentials`,{method:'POST',body:JSON.stringify(input)});
 }

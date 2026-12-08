@@ -5,6 +5,7 @@ import { AppState, PermissionsAndroid, Platform, type AppStateStatus } from 'rea
 import { getCurrentPositionWithTimeout } from '@/lib/location-service';
 import { getCurrentUser, isCheckedIn } from '@/lib/storage';
 import { getTrackingRestorationContext, type TrackingRestorationContext } from '../api';
+import { restorationFailure } from '../request-error';
 import {
   resumeAttendanceWatchdogAfterFieldTracking,
   suspendAttendanceWatchdogForFieldTracking,
@@ -13,9 +14,12 @@ import { fieldTrackingConfig } from '../config';
 import { LEGACY_FIELD_TRACKING_LOCATION_TASKS } from '../task-names';
 import type { TrackingSession } from '../types';
 import { persistFieldLocation, waitForFieldCaptures } from './capture';
-import { completeActiveSession, createSession, getActiveSession, getState, setSessionCompanyIfMissing, setState } from './database';
+import { completeActiveSession, createSession, getActiveSession, getState, setSessionCompanyIfMissing, setState, type TrackingAttendanceBinding } from './database';
+import { recordDiagnosticObservation } from './diagnostic-recorder';
+import { syncFieldDiagnosticOutbox } from './diagnostic-sync';
 import { syncFieldOutbox } from './sync';
 import { maybeSendFieldHeartbeat } from './heartbeat';
+import { decideNativeRecovery } from './native-recovery';
 
 let lifecycleTail: Promise<unknown> = Promise.resolve();
 let lifecycleRevision = 0;
@@ -36,7 +40,7 @@ export async function readFieldPermissions() {
   const taskManagerAvailable = await TaskManager.isAvailableAsync().catch(() => false);
   const backgroundCapable = !fieldTrackingConfig.isExpoGo && taskManagerAvailable;
   return {
-    precisePermission: foreground.granted && (Platform.OS !== 'android' || !foreground.android?.accuracy || foreground.android.accuracy === 'fine'),
+    precisePermission: foreground.granted && (Platform.OS !== 'android' || foreground.android?.accuracy === 'fine'),
     backgroundPermission: backgroundCapable ? Boolean(background?.granted) : false,
     locationServicesEnabled,
     backgroundCapable,
@@ -155,7 +159,18 @@ function stopSyncTimer() {
   syncTimer = null;
 }
 
-async function startNativeTask(): Promise<void> {
+async function startNativeTask(restart = false, checkCurrent?: () => Promise<void>): Promise<void> {
+  const assertVisibleRetry = () => {
+    if (restart && AppState.currentState !== 'active') throw new Error('Open attendance and retry tracking while the app is visible.');
+  };
+  assertVisibleRetry();
+  const started = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName);
+  // Expo may restore registration after process/reboot recovery without being
+  // allowed to promote its location foreground service. Never initiate a new
+  // producer from a backgrounded UI reconciliation or assume a failed read is OFF.
+  if ((!started || restart) && AppState.currentState !== 'active') {
+    throw new Error('Open attendance to restart background tracking. Saved points are retained.');
+  }
   // Establish ownership before checking registration. This also repairs an
   // older build that accidentally restarted the attendance watchdog after the
   // field task was already active.
@@ -166,14 +181,26 @@ async function startNativeTask(): Promise<void> {
         await Location.stopLocationUpdatesAsync(taskName).catch(() => undefined);
       }
     }
-    const started = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName).catch(() => false);
-    if (started) return;
+    if (started && !restart) return;
+    if (started) {
+      await checkCurrent?.();
+      assertVisibleRetry();
+      // An explicit retry must repair a registered-but-silent producer too.
+      // Keep the same local session/queue; this is not an attendance checkout.
+      await Location.stopLocationUpdatesAsync(fieldTrackingConfig.locationTaskName);
+      if (await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName)) {
+        throw new Error('Background tracking did not stop. Reopen attendance and retry tracking.');
+      }
+    }
+    await checkCurrent?.();
+    assertVisibleRetry();
+    if (AppState.currentState !== 'active') throw new Error('Open attendance to restart background tracking. Saved points are retained.');
     await Location.startLocationUpdatesAsync(fieldTrackingConfig.locationTaskName, {
       accuracy: Location.Accuracy.High,
       timeInterval: fieldTrackingConfig.captureTimeMs,
       distanceInterval: fieldTrackingConfig.captureDistanceM,
       // Let Android batch short bursts instead of waking JS for every fix. The
-      // route still retains 5-second/8-metre fidelity while using less battery.
+      // requested cadence is unchanged; actual delivery depends on Android.
       deferredUpdatesInterval: 10_000,
       deferredUpdatesDistance: fieldTrackingConfig.captureDistanceM,
       activityType: Location.ActivityType.OtherNavigation,
@@ -192,12 +219,13 @@ async function startNativeTask(): Promise<void> {
   } catch (error) {
     // Never leave attendance exit protection suspended when native field
     // tracking could not take ownership of the location stream.
-    await resumeAttendanceWatchdogAfterFieldTracking().catch(() => undefined);
+    const stillRegistered = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName).catch(() => true);
+    if (!stillRegistered) await resumeAttendanceWatchdogAfterFieldTracking().catch(() => undefined);
     throw error;
   }
 }
 
-async function restoreFieldTrackerInternal(employeeId?: string, checkCurrent?: () => Promise<void>): Promise<void> {
+async function restoreFieldTrackerInternal(employeeId?: string, checkCurrent?: () => Promise<void>, restartNative = false): Promise<void> {
   const session = await getActiveSession(employeeId);
   if (!session) return;
   const permissions = await readFieldPermissions();
@@ -221,17 +249,27 @@ async function restoreFieldTrackerInternal(employeeId?: string, checkCurrent?: (
   }
   try {
     await checkCurrent?.();
-    await startNativeTask();
+    const registered = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName);
+    const recovery = decideNativeRecovery({ sessionId: session.id, startedAt: session.startedAt,
+      captureRaw: await getState('capture_diagnostics'), attemptRaw: await getState('native_recovery'), now: Date.now(),
+      registered, visible: AppState.currentState === 'active', explicit: restartNative });
+    if (recovery.message) throw new Error(recovery.message);
+    await checkCurrent?.();
+    if (recovery.attempt) await setState('native_recovery', JSON.stringify(recovery.attempt));
+    await startNativeTask(recovery.action === 'restart', checkCurrent);
+    if (recovery.attempt) await setState('native_recovery', JSON.stringify({...recovery.attempt,registered:true}));
+    startSyncTimer();
+    // A restarted registration is waiting for a callback, not confirmed healthy.
+    const recoveredState = recovery.action === 'keep' && recovery.callbackObserved ? 'tracking' : 'starting';
+    await setState('tracker_state', recoveredState);
+    await setState('tracking_runtime_state', recoveredState);
+    await setState('last_tracker_error', '');
   } catch (error) {
     await setState('tracker_state', 'degraded');
     await setState('tracking_runtime_state', 'gps_degraded');
     await setState('last_tracker_error', error instanceof Error ? error.message : 'native_tracker_start_failed');
     throw error;
   }
-  startSyncTimer();
-  await setState('tracker_state', 'tracking');
-  await setState('tracking_runtime_state', 'tracking');
-  await setState('last_tracker_error', '');
 }
 
 async function startFieldTrackingInternal(
@@ -240,6 +278,8 @@ async function startFieldTrackingInternal(
   initialLocation?: Location.LocationObject,
   restoring = false,
   checkCurrent?: () => Promise<void>,
+  restartNative = false,
+  attendanceBinding?: TrackingAttendanceBinding,
 ): Promise<TrackingSession> {
   if (!companyId.trim()) throw new Error('Select a workspace before starting field tracking.');
   const existing = await getActiveSession();
@@ -249,7 +289,7 @@ async function startFieldTrackingInternal(
       await completeActiveSession(new Date().toISOString(), existing.employeeId);
     } else {
       await setSessionCompanyIfMissing(existing.id, companyId);
-      await restoreFieldTrackerInternal(employeeId, checkCurrent);
+      await restoreFieldTrackerInternal(employeeId, checkCurrent, restartNative);
       return { ...existing, companyId: existing.companyId || companyId };
     }
   }
@@ -271,7 +311,7 @@ async function startFieldTrackingInternal(
     endedAt: null,
     status: 'active',
   };
-  await createSession(session);
+  await createSession(session, attendanceBinding);
   try {
     // Attendance has already verified a recent, precise fix at check-in. Reuse it so
     // the live session is committed immediately instead of waiting for a second GPS lock.
@@ -279,7 +319,7 @@ async function startFieldTrackingInternal(
     // the evidence. Do not manufacture a point from an old attendance location.
     if (initialLocation || !restoring) await persistFieldLocation(initialLocation ?? await getInitialFix());
     await checkCurrent?.();
-    if (permissions.backgroundCapable) await startNativeTask();
+    if (permissions.backgroundCapable) await startNativeTask(restartNative, checkCurrent);
     else {
       installExpoGoLifecycle();
       await startForegroundWatcher();
@@ -293,8 +333,8 @@ async function startFieldTrackingInternal(
     void maybeSendFieldHeartbeat({ force: true }).catch(() => undefined);
     return session;
   } catch (error) {
-    await stopNativeTrackingProducer().catch(() => undefined);
-    await resumeAttendanceWatchdogAfterFieldTracking().catch(() => undefined);
+    const stopped = await stopNativeTrackingProducer().then(() => true, () => false);
+    if (stopped) await resumeAttendanceWatchdogAfterFieldTracking().catch(() => undefined);
     // Preserve the session and queued evidence for a truthful retry. Attendance
     // remains checked in; a native startup failure is not a checkout.
     await setState('tracker_state', 'degraded');
@@ -319,29 +359,51 @@ async function stopFieldTrackingInternal(employeeId?: string, captureFinalLocati
   await completeActiveSession(new Date().toISOString(), session.employeeId);
   // The outbox verifies historical owners against the signed-in account.
   await syncFieldOutbox(undefined, true);
+  // Final metadata uses the archived capture and original session, with no native
+  // permission requests on the checkout path. Failure cannot block checkout.
+  void recordDiagnosticObservation(session.id, true).then(() => syncFieldDiagnosticOutbox(true)).catch(() => undefined);
   await resumeAttendanceWatchdogAfterFieldTracking();
   await setState('tracker_state', 'stopped');
 }
 
 /** End local capture on sign-out without fabricating an attendance checkout. */
 async function stopFieldTrackingForSignOutInternal(): Promise<void> {
+  let stopped = false;
   try {
     await stopNativeTrackingProducer();
+    stopped = true;
   } finally {
+    // Remove local capture ownership even if Android cannot confirm service
+    // shutdown; do not turn that failure into a healthy stopped state.
     await completeActiveSession(new Date().toISOString());
-    await setState('tracker_state', 'stopped');
-    await setState('tracking_runtime_state', 'stopping');
+    if (stopped) {
+      await setState('tracker_state', 'stopped');
+      await setState('tracking_runtime_state', 'stopping');
+    }
   }
 }
 
 async function stopNativeTrackingProducer(): Promise<void> {
-  if (!fieldTrackingConfig.isExpoGo) {
-    const started = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName).catch(() => false);
-    if (started) await Location.stopLocationUpdatesAsync(fieldTrackingConfig.locationTaskName).catch(() => undefined);
+  try {
+    if (!fieldTrackingConfig.isExpoGo) {
+      const started = await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName);
+      if (started) await Location.stopLocationUpdatesAsync(fieldTrackingConfig.locationTaskName);
+      if (await Location.hasStartedLocationUpdatesAsync(fieldTrackingConfig.locationTaskName)) {
+        throw new Error('Background tracking did not stop. Reopen attendance and retry.');
+      }
+    }
+  } catch (error) {
+    await Promise.all([
+      setState('tracker_state', 'degraded'),
+      setState('tracking_runtime_state', 'gps_degraded'),
+      setState('last_tracker_error', error instanceof Error ? error.message.slice(0, 255) : 'native_tracker_stop_failed'),
+    ]).catch(() => undefined);
+    throw error;
+  } finally {
+    stopForegroundWatcher();
+    stopSyncTimer();
+    await waitForFieldCaptures();
   }
-  stopForegroundWatcher();
-  stopSyncTimer();
-  await waitForFieldCaptures();
 }
 
 export function restoreFieldTracker(employeeId?: string): Promise<void> {
@@ -375,11 +437,66 @@ export function stopFieldTrackingForSignOut(): Promise<void> {
   return serializeLifecycle(stopFieldTrackingForSignOutInternal);
 }
 
+/** A delayed geofence completion belongs to one attendance, never a new shift. */
+export function stopFieldTrackingForAttendanceEnd(employeeId: string, attendanceId?: string): Promise<boolean> {
+  return serializeLifecycle(async () => {
+    if ((await getCurrentUser())?.id !== employeeId) throw Error('tracking_account_changed');
+    const session = await getActiveSession();
+    // Legacy queued receipts carry no shift binding. A committed retry may be
+    // for an older shift, so never treat its receipt as authority to stop today.
+    const legacyProof = attendanceId ? null : await getTrackingRestorationContext(employeeId);
+    if (legacyProof) {
+      if ((await getCurrentUser())?.id !== employeeId) throw Error('tracking_account_changed');
+      if (legacyProof.active) return false;
+      if (session && !legacyProof.aliases.includes(session.employeeId)) throw Error('tracking_identity_unverified');
+    }
+    if (!session) {
+      if (await isCheckedIn()) {
+        const proof = legacyProof || await getTrackingRestorationContext(employeeId);
+        if ((await getCurrentUser())?.id !== employeeId) throw Error('tracking_account_changed');
+        if (proof.active) {
+          if (proof.active.id !== attendanceId) return false;
+          throw Error('Checkout confirmation is pending. Retry tracking reconciliation.');
+        }
+      }
+      lifecycleRevision += 1;
+      await stopNativeTrackingProducer();
+      await setState('tracker_state', 'stopped');
+      return true;
+    }
+    const binding = await getState(`tracking_attendance:${session.id}`);
+    if (attendanceId && binding && binding !== attendanceId) return false;
+    if (!binding || session.employeeId !== employeeId) {
+      const proof = legacyProof || await getTrackingRestorationContext(employeeId);
+      if ((await getCurrentUser())?.id !== employeeId || !proof.aliases.includes(session.employeeId)) throw Error('tracking_identity_unverified');
+      if (!binding && proof.active) {
+        if (proof.active.id !== attendanceId) return false;
+        throw Error('Checkout confirmation is pending. Retry tracking reconciliation.');
+      }
+    }
+    lifecycleRevision += 1;
+    await stopFieldTrackingInternal(session.employeeId, false);
+    return true;
+  });
+}
+
+/** A delayed policy response must not stop a replacement shift. */
+export function stopFieldTrackingForPolicy(sessionId: string, authenticatedEmployeeId: string): Promise<void> {
+  return serializeLifecycle(async () => {
+    const session = await getActiveSession();
+    if (session?.id !== sessionId || (await getCurrentUser())?.id !== authenticatedEmployeeId) return;
+    lifecycleRevision += 1;
+    await setState(`tracking_policy:${authenticatedEmployeeId}`, '0');
+    await stopFieldTrackingInternal(session.employeeId, false);
+  });
+}
+
 /** Reconcile a server-confirmed shift before restoring a native producer. */
 export function reconcileFieldTracking(
   employeeId: string,
   activeHint?: TrackingRestorationContext['active'],
   initialLocation?: Location.LocationObject,
+  options: { restartNative?: boolean; onAttendanceEnded?: () => void } = {},
 ): Promise<boolean> {
   const revision = ++lifecycleRevision;
   return serializeLifecycle(async () => {
@@ -390,25 +507,50 @@ export function reconcileFieldTracking(
     };
     await assertCurrent();
     const existing = await getActiveSession();
+    // The caller has just confirmed checkout and no local segment needs recovery.
+    // Do not turn an unrelated restoration endpoint outage into a tracking alarm.
+    if (activeHint === null && !existing && !await isCheckedIn()) {
+      await assertCurrent();
+      options.onAttendanceEnded?.();
+      await stopNativeTrackingProducer();
+      await setState('tracker_state', 'stopped');
+      await setState('last_tracker_error', '');
+      await setState('last_restoration_error_code', '');
+      return false;
+    }
+    if (fieldTrackingConfig.isExpoGo) {
+      const message = 'Background tracking is unavailable in Expo Go. Use an installed development or production build for tracking. Saved route points are retained.';
+      await stopNativeTrackingProducer();
+      await setState('tracker_state', 'degraded');
+      await setState('last_tracker_error', message);
+      await setState('last_restoration_error_code', 'unsupported_runtime');
+      throw new Error(message);
+    }
     let context: TrackingRestorationContext;
     try {
       context = await getTrackingRestorationContext(employeeId);
-    } catch {
       await assertCurrent();
+      await setState('last_restoration_error_code', '');
+    } catch (error) {
+      await assertCurrent();
+      const failure = restorationFailure(error);
+      await setState('last_restoration_error_code', failure.code);
       // Offline continuation is limited to an explicitly bound, current-owner
       // session. Historical ownership is never inferred from cached names/IDs.
       const binding = existing && await getState(`tracking_attendance:${existing.id}`);
+      const locallyCheckedIn = await isCheckedIn();
       let offlineActive = activeHint;
-      if (offlineActive === undefined && existing && await isCheckedIn()) {
+      if (offlineActive === undefined && existing && locallyCheckedIn) {
         try { offlineActive = JSON.parse(await getState(`tracking_attendance_context:${existing.id}`) || 'null'); }
         catch { offlineActive = null; }
       }
-      if (!existing || existing.employeeId !== employeeId || !offlineActive || offlineActive.userId !== employeeId
+      if (!failure.canContinueOffline || !locallyCheckedIn || !existing || existing.employeeId !== employeeId || !offlineActive || offlineActive.userId !== employeeId
         || binding !== offlineActive.id || existing.companyId !== offlineActive.companyId
         || await getState(`tracking_policy:${employeeId}`) !== '1') {
         await stopNativeTrackingProducer();
-        await setState('last_tracker_error', 'Connect to the server and retry tracking. Saved route points are retained.');
-        throw new Error('Connect to the server and retry tracking. Saved route points are retained.');
+        await setState('tracker_state', 'degraded');
+        await setState('last_tracker_error', failure.message);
+        throw new Error(failure.message);
       }
       context = { aliases: [employeeId], enabled: true, active: offlineActive };
     }
@@ -427,6 +569,7 @@ export function reconcileFieldTracking(
       throw new Error('A different account owns the local tracking session. Saved points are retained.');
     }
     if (!context.enabled || !context.active) {
+      if (!context.active) options.onAttendanceEnded?.();
       if (existing) await stopFieldTrackingInternal(existing.employeeId, false);
       else {
         await stopNativeTrackingProducer();
@@ -446,7 +589,8 @@ export function reconcileFieldTracking(
     const actionFix = initialLocation && activeHint?.id === active.id
       && initialLocation.timestamp >= Date.parse(active.timestamp) - 5000
       && Date.now() - initialLocation.timestamp <= 30000 ? initialLocation : undefined;
-    const session = await startFieldTrackingInternal(employeeId, active.companyId!, actionFix, true, assertCurrent);
+    const session = await startFieldTrackingInternal(employeeId, active.companyId!, actionFix, true, assertCurrent, options.restartNative === true,
+      { id: active.id, userId: employeeId, companyId: active.companyId!, timestamp: active.timestamp });
     await setState(`tracking_attendance:${session.id}`, active.id);
     await setState(`tracking_attendance_context:${session.id}`, JSON.stringify({ ...active, userId: employeeId }));
     // A checkout/sign-out requested during a native await wins. Its queued

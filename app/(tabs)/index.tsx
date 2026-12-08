@@ -13,6 +13,7 @@ import { createDashboardRefreshGate, createDashboardRosterCache } from "@/lib/da
 import { Ionicons } from "@expo/vector-icons";
 import { router, useIsFocused } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { EmployeeAttendanceOverview } from "@/components/EmployeeAttendanceOverview";
 import { AppCanvas } from "@/components/AppCanvas";
 import { DrawerToggleButton } from "@/components/DrawerToggleButton";
 import { useAuth } from "@/contexts/AuthContext";
@@ -484,13 +485,14 @@ export default function Dashboard() {
               </View>
             </View>
 
-            <View style={styles.heroProfileStack}>
+            <View style={[styles.heroProfileStack, !isSupervisor && styles.employeeProfile]}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Open your account"
                 onPress={() => router.push("/(tabs)/account")}
                 style={[
                   styles.heroAvatarWrap,
+                  !isSupervisor && styles.employeeAvatar,
                   {
                     backgroundColor: isDark ? "rgba(255,255,255,0.08)" : "#FFFFFF",
                     borderColor: isDark ? "rgba(255,255,255,0.14)" : "rgba(15, 23, 42, 0.06)",
@@ -505,18 +507,20 @@ export default function Dashboard() {
                   </Text>
                 )}
               </Pressable>
-              <Text style={[styles.heroGreetingText, { color: isDark ? "#8FB9FF" : colors.textTertiary }]}>
+              <View style={!isSupervisor ? styles.employeeProfileCopy : undefined}>
+              <Text style={[styles.heroGreetingText, { color: isDark ? "#8FB9FF" : colors.textTertiary }, !isSupervisor && styles.employeeProfileText]}>
                 {formatRole(user?.role)} Dashboard
               </Text>
-              <Text style={[styles.heroTitleText, { color: colors.text }]} numberOfLines={1}>
+              <Text style={[styles.heroTitleText, { color: colors.text }, !isSupervisor && styles.employeeProfileText]} numberOfLines={isSupervisor ? 1 : undefined}>
                 {user?.name || "Lumina User"}
               </Text>
-              <Text style={[styles.heroHandleText, { color: colors.textTertiary }]} numberOfLines={1}>
+              <Text style={[styles.heroHandleText, { color: colors.textTertiary }, !isSupervisor && styles.employeeProfileText]} numberOfLines={isSupervisor ? 1 : undefined}>
                 {company?.name || user?.companyName || "Lumina FieldForce"}
               </Text>
+              </View>
             </View>
 
-            <View
+            {isSupervisor ? <View
               style={[
                 styles.heroInsightRow,
                 {
@@ -545,7 +549,7 @@ export default function Dashboard() {
                   ) : null}
                 </React.Fragment>
               ))}
-            </View>
+            </View> : null}
           </View>
         </View>
 
@@ -562,6 +566,15 @@ export default function Dashboard() {
           </Pressable>
         ) : null}
 
+        {!isSupervisor ? <EmployeeAttendanceOverview
+          loaded={Boolean(snapshot)}
+          checkedInAt={snapshot?.active ? formatMumbaiTime(snapshot.active.timestamp) : null}
+          office={snapshot?.active?.geofenceName || company?.attendanceZoneLabel || ""}
+          recordCount={snapshot?.records.length || 0}
+          syncedAt={snapshot?.syncedAt || null}
+          error={Boolean(error)}
+          onAttendance={() => router.push("/(tabs)/attendance")}
+        /> : <>
         <View style={styles.sectionHeaderRow}>
           <View>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>
@@ -603,23 +616,26 @@ export default function Dashboard() {
           ))}
         </View>
 
-        <View style={styles.sectionHeaderRow}>
+        </>}
+
+        {isSupervisor ? <View style={styles.sectionHeaderRow}>
           <View>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>Quick Actions</Text>
             <Text style={[styles.sectionSubtitle, { color: colors.textSecondary }]}>
               Only attendance, geofencing, and account tools
             </Text>
           </View>
-        </View>
+        </View> : null}
 
         <View style={styles.actionGrid}>
-          {actions.map((action) => (
+          {actions.filter(action => isSupervisor || action.id !== "attendance").map((action) => (
             <Pressable
               key={action.id}
               accessibilityRole="button"
               onPress={() => router.push(action.route)}
               style={({ pressed }) => [
                 styles.actionCard,
+                !isSupervisor && styles.employeeAction,
                 {
                   borderColor: colors.border,
                   backgroundColor: colors.backgroundElevated,
@@ -642,7 +658,7 @@ export default function Dashboard() {
 
         <View style={styles.sectionHeaderRow}>
           <View>
-            <Text style={[styles.sectionTitle, { color: colors.text }]}>Attendance Timeline</Text>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>{isSupervisor ? "Attendance Timeline" : "Recent attendance"}</Text>
             <Text style={[styles.sectionSubtitle, { color: colors.textSecondary }]}>
               {isSupervisor ? "Latest team check-in and check-out events" : "Your latest check-in and check-out events"}
             </Text>
@@ -689,9 +705,9 @@ export default function Dashboard() {
           ) : (
             <View style={styles.emptyTimeline}>
               <Ionicons name="finger-print-outline" size={30} color={colors.textTertiary} />
-              <Text style={[styles.emptyTitle, { color: colors.text }]}>No attendance yet</Text>
+              <Text style={[styles.emptyTitle, { color: colors.text }]}>{!snapshot ? error ? 'Attendance unavailable' : 'Loading attendance…' : 'No attendance in this view'}</Text>
               <Text style={[styles.emptyBody, { color: colors.textSecondary }]}>
-                Open attendance to create the first verified geofence record.
+                {!snapshot ? error ? 'Use pull to refresh and try again.' : 'Waiting for attendance records.' : snapshot.syncedAt === 'Cached' ? 'Saved records only. Connect to confirm the latest attendance.' : 'Open attendance to check in or review your shifts.'}
               </Text>
             </View>
           )}
@@ -702,6 +718,11 @@ export default function Dashboard() {
 }
 
 const styles = StyleSheet.create({
+  employeeProfile: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 0, paddingVertical: 6 },
+  employeeProfileCopy: { flex: 1, minWidth: 0 },
+  employeeProfileText: { textAlign: "left" },
+  employeeAvatar: { width: 44, height: 44, borderRadius: 22, marginBottom: 0, marginTop: 0 },
+  employeeAction: { minHeight: 64, padding: 12, borderRadius: 12, shadowOpacity: 0, elevation: 0 },
   scrollContent: {
     width: "100%",
     maxWidth: 1060,

@@ -16,6 +16,7 @@ import * as Speech from 'expo-speech';
 import { router, useIsFocused, useNavigation } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '@/contexts/AuthContext';
+import { useAppTheme } from '@/contexts/ThemeContext';
 import { useVisitNavigation } from '@/contexts/VisitNavigationContext';
 import { getAttendanceStatus, getUsersRemote } from '@/lib/attendance-api';
 import { getCurrentPositionWithTimeout, getLastKnownLocationSafe } from '@/lib/location-service';
@@ -50,6 +51,7 @@ export default function ScopedFieldVisitsScreen() {
 
 export function FieldVisitsScreen() {
   const { user, company } = useAuth();
+  const { colors } = useAppTheme();
   const companyId = company?.id;
   const userRole = user?.role;
   const navigation = useNavigation();
@@ -60,8 +62,12 @@ export function FieldVisitsScreen() {
   const [assignmentFormOpen, setAssignmentFormOpen] = useState(false);
   const [employeeSearch, setEmployeeSearch] = useState('');
   const [employeeLimit, setEmployeeLimit] = useState(25);
+  const [visitSearch, setVisitSearch] = useState('');
+  const [visitLimit, setVisitLimit] = useState(25);
   const [loadError, setLoadError] = useState('');
   const requestSequence = useRef(0);
+  const actionRevision = useRef(0);
+  const actionFlight = useRef<number | null>(null);
   const assignmentFlights = useRef(new Set<string>());
   const scope = `${user?.id || ''}:${userRole || ''}:${companyId || ''}`;
   const scopeRef = useRef(scope);
@@ -123,6 +129,8 @@ export function FieldVisitsScreen() {
   }, [visitNavigation.session]);
 
   useEffect(() => subscribeToVisitNavigationCheckout(() => {
+    actionRevision.current++; actionFlight.current = null;
+    setRouting(false); setVisitActionBusy(false);
     setCheckedIn(false);
     setNavigationActive(false);
     setArrived(false);
@@ -172,8 +180,8 @@ export function FieldVisitsScreen() {
 
   useLayoutEffect(() => {
     scopeRef.current = scope;
-    const requests = requestSequence, owner = scopeRef;
-    return () => { requests.current++; if (owner.current === scope) owner.current = ''; };
+    const requests = requestSequence, owner = scopeRef, revision = actionRevision, flight = actionFlight;
+    return () => { requests.current++; revision.current++; flight.current = null; if (owner.current === scope) owner.current = ''; };
   }, [scope]);
 
   useEffect(() => {
@@ -195,6 +203,10 @@ export function FieldVisitsScreen() {
   }, [isFocused]);
 
   const pending = useMemo(() => assignments.filter((item) => item.status === 'pending' || item.status === 'in_progress'), [assignments]);
+  const matchingVisits = useMemo(() => {
+    const query = visitSearch.trim().toLowerCase();
+    return query ? pending.filter(visit => `${visit.placeName} ${visit.placeAddress} ${visit.notes || ''}`.toLowerCase().includes(query)) : pending;
+  }, [pending, visitSearch]);
   const matchingEmployees = useMemo(() => employees.filter(employee => !employeeSearch.trim() ||
     [employee.name,employee.login,employee.email,employee.id,employee.companyName].join(' ').toLowerCase().includes(employeeSearch.trim().toLowerCase())), [employees,employeeSearch]);
   const employeeById = useMemo(() => new Map(employees.map((item: any) => [`${String(item.companyId || '')}:${String(item.id)}`, item])), [employees]);
@@ -348,8 +360,11 @@ export function FieldVisitsScreen() {
   useEffect(() => () => undefined, []);
 
   const openVisit = async (visit: FieldVisitAssignment) => {
+    const revision = ++actionRevision.current; actionFlight.current = null;
+    setRouting(false); setVisitActionBusy(false);
     stopDirections();
     await visitNavigation.clear();
+    if (scopeRef.current !== scope || revision !== actionRevision.current) return;
     setMapOpen(true);
     setSelectedVisit(visit);
     setRoute(EMPTY_ROUTE);
@@ -362,10 +377,13 @@ export function FieldVisitsScreen() {
   };
 
   const startDirections = async () => {
-    if (!selectedVisit || selectedVisit.status !== 'pending') return;
+    if (!selectedVisit || selectedVisit.status !== 'pending' || actionFlight.current !== null) return;
+    const revision = ++actionRevision.current; actionFlight.current = revision;
+    const current = () => scopeRef.current === scope && revision === actionRevision.current;
     setRouting(true);
     try {
       const attendance = await getAttendanceStatus();
+      if (!current()) return;
       setCheckedIn(Boolean(attendance.active));
       if (!attendance.active) {
         Alert.alert('Check-in required', 'Check in before starting directions for this visit.', [
@@ -375,6 +393,7 @@ export function FieldVisitsScreen() {
         return;
       }
       const permission = await Location.requestForegroundPermissionsAsync();
+      if (!current()) return;
       if (permission.status !== 'granted') throw new Error('Allow precise location to start directions.');
       // Expo's unbounded getCurrentPositionAsync can wait indefinitely on
       // some Android devices. Prefer a live fix, then a recent precise cached
@@ -387,6 +406,7 @@ export function FieldVisitsScreen() {
         if (!cached) throw new Error('GPS fix timed out. Move near an open area and retry.');
         return cached;
       });
+      if (!current()) return;
       const position = { latitude: location.coords.latitude, longitude: location.coords.longitude };
       const nextHeading = Number.isFinite(location.coords.heading) ? location.coords.heading : null;
       const accuracy = Number.isFinite(location.coords.accuracy) ? location.coords.accuracy : null;
@@ -394,58 +414,82 @@ export function FieldVisitsScreen() {
         placeId: selectedVisit.placeId, name: selectedVisit.placeName, address: selectedVisit.placeAddress,
         latitude: selectedVisit.latitude, longitude: selectedVisit.longitude, primaryType: null,
       }, 'auto', selectedVisit.assignmentId);
+      if (!current()) return;
       if (planned.source === 'unavailable' || planned.coordinates.length < 2) throw new Error('No road route was found for this place.');
       setCurrentPosition(position);
       setHeading(nextHeading);
       setRoute(planned);
       await visitNavigation.start({
         visit: selectedVisit,
+        attendanceId: attendance.active.id,
         route: planned,
         position,
         heading: nextHeading,
         speed: Number.isFinite(location.coords.speed) ? location.coords.speed : null,
         accuracy,
       });
+      if (!current()) return;
       setArrived(false);
       setNavigationActive(true);
     } catch (error) {
+      if (!current()) return;
       setNavigationActive(false);
       Alert.alert('Directions unavailable', humanize(error));
     } finally {
-      setRouting(false);
+      if (current()) { actionFlight.current = null; setRouting(false); }
     }
   };
 
   const startVisit = async (visit: FieldVisitAssignment) => {
+    if (actionFlight.current !== null || scopeRef.current !== scope) return;
+    const revision = ++actionRevision.current; actionFlight.current = revision;
+    const current = () => scopeRef.current === scope && revision === actionRevision.current;
     setVisitActionBusy(true);
     try {
+      const attendance = await getAttendanceStatus();
+      if (!current()) return;
+      if (!attendance.active) throw Error('Check in before updating this visit.');
       const samples = await captureFreshVisitEvidence();
-      const result = await startFieldVisitAssignment(visit.assignmentId, { samples });
+      if (!current()) return;
+      const result = await startFieldVisitAssignment(visit.assignmentId, { samples, activeAttendanceId: attendance.active.id });
+      if (!current()) return;
       stopDirections();
       await visitNavigation.clear();
+      if (!current()) return;
       setSelectedVisit(result.assignment);
       setAssignments((current) => current.map((item) => item.assignmentId === result.assignment.assignmentId ? result.assignment : item));
       setRoute(EMPTY_ROUTE);
       setArrived(false);
       speak('Visit started. Complete it here when your work is finished.');
     } catch (error) {
+      if (!current()) return;
       Alert.alert('Could not start visit', humanize(error));
     } finally {
-      setVisitActionBusy(false);
+      if (current()) { actionFlight.current = null; setVisitActionBusy(false); }
     }
   };
 
   const completeVisit = async (visit: FieldVisitAssignment) => {
+    if (actionFlight.current !== null || scopeRef.current !== scope) return;
+    const revision = ++actionRevision.current; actionFlight.current = revision;
+    const current = () => scopeRef.current === scope && revision === actionRevision.current;
     setVisitActionBusy(true);
     try {
+      const attendance = await getAttendanceStatus();
+      if (!current()) return;
+      if (!attendance.active) throw Error('Check in before updating this visit.');
       const samples = await captureFreshVisitEvidence();
-      const result = await completeFieldVisitAssignment(visit.assignmentId, { samples });
+      if (!current()) return;
+      const result = await completeFieldVisitAssignment(visit.assignmentId, { samples, activeAttendanceId: attendance.active.id });
+      if (!current()) return;
       stopDirections();
       await visitNavigation.clear();
+      if (!current()) return;
       setSelectedVisit(null);
       setMapOpen(false);
       setRoute(EMPTY_ROUTE);
       await reload(true);
+      if (!current()) return;
       if (result.nextAssignment) {
         Alert.alert(
           'Visit completed',
@@ -459,9 +503,10 @@ export function FieldVisitsScreen() {
         Alert.alert('Visit completed', 'All currently assigned visits are complete.');
       }
     } catch (error) {
+      if (!current()) return;
       Alert.alert('Could not complete visit', humanize(error));
     } finally {
-      setVisitActionBusy(false);
+      if (current()) { actionFlight.current = null; setVisitActionBusy(false); }
     }
   };
 
@@ -678,17 +723,18 @@ export function FieldVisitsScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.background }]} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
-        <Pressable onPress={() => (navigation as any).openDrawer?.()} style={styles.menuButton}>
-          <Ionicons name="menu" size={25} color="#152238" />
+        <Pressable accessibilityRole="button" accessibilityLabel="Open navigation" onPress={() => (navigation as any).openDrawer?.()} style={[styles.menuButton, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <Ionicons name="menu" size={25} color={colors.text} />
         </Pressable>
+        <Text style={[styles.title, { color: colors.text, flex: 1 }]}>{supervisor ? 'Field visits' : 'My visits'}</Text>
         <Pressable accessibilityRole="button" accessibilityLabel="Refresh visits" disabled={loading || refreshing} onPress={() => void reload(true, true)} style={styles.refreshButton}>
           {refreshing ? <ActivityIndicator size="small" color="#1769D2" /> : <Ionicons name="refresh" size={21} color="#1769D2" />}
         </Pressable>
       </View>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <Text style={styles.title}>{supervisor ? 'Field visits' : 'My visits'}</Text>
+        <Text style={[styles.subtitle, { color: colors.textSecondary }]}>{company?.name || 'Visit queue'} · {pending.length} active {pending.length === 1 ? 'visit' : 'visits'}</Text>
         {loadError ? <Text accessibilityRole="alert" style={styles.note}>Could not refresh visits: {loadError}{assignments.length ? ' Showing previously loaded visits.' : ''}</Text> : null}
         {supervisor ? <Pressable accessibilityRole="button" accessibilityState={{expanded:assignmentFormOpen}} onPress={() => setAssignmentFormOpen(value => !value)} style={[styles.assignButton,{marginBottom:12}]}><Text style={styles.assignButtonText}>{assignmentFormOpen ? 'Close visit form' : selectedPlace || selectedEmployeeId ? 'Resume visit draft' : 'Assign visit'}</Text></Pressable> : null}
 
@@ -780,19 +826,25 @@ export function FieldVisitsScreen() {
           </View>
         ) : null}
 
-        <Text style={styles.sectionTitle}>{supervisor ? 'Assigned visits' : `Active queue · ${pending.length}`}</Text>
+        {(pending.length > 5 || visitSearch) ? <View style={[styles.queueSearch, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+          <Ionicons name="search-outline" size={18} color={colors.textSecondary} />
+          <TextInput accessibilityLabel="Search visits" value={visitSearch} onChangeText={value => { setVisitSearch(value); setVisitLimit(25); }} placeholder="Search place, address or note" placeholderTextColor={colors.textSecondary} style={[styles.queueSearchInput, { color: colors.text }]} />
+          {visitSearch ? <Pressable accessibilityRole="button" accessibilityLabel="Clear visit search" onPress={() => { setVisitSearch(''); setVisitLimit(25); }} style={styles.clearSearch}><Ionicons name="close" size={20} color={colors.textSecondary} /></Pressable> : null}
+        </View> : null}
+        <Text style={[styles.sectionTitle, { color: colors.text }]}>{supervisor ? 'Assigned visits' : 'Your next stops'}</Text>
         {loading ? <ActivityIndicator color="#1769D2" style={{ marginTop: 30 }} /> : null}
-        {!loading && !loadError && !pending.length ? <View style={styles.empty}><Ionicons name="navigate-outline" size={30} color="#64748B" /><Text style={styles.emptyTitle}>No pending visits</Text><Text style={styles.emptyBody}>{supervisor ? 'Use Assign visit to add a stop.' : 'Your admin will send places here when they are ready.'}</Text></View> : null}
-        {pending.map((visit) => (
-          <Pressable key={visit.assignmentId} onPress={() => supervisor ? undefined : void openVisit(visit)} style={[styles.visitCard, visit.status === 'in_progress' && styles.visitCardActive]}>
+        {!loading && !loadError && !pending.length ? <View style={[styles.empty, { backgroundColor: colors.surface, borderColor: colors.border }]}><View style={styles.emptyIcon}><Ionicons name="navigate-outline" size={25} color="#1769D2" /></View><Text style={[styles.emptyTitle, { color: colors.text }]}>No pending visits</Text><Text style={[styles.emptyBody, { color: colors.textSecondary }]}>{supervisor ? 'Use Assign visit to add a stop.' : 'Assigned stops will appear here. Attendance is available from the menu.'}</Text></View> : null}
+        {!!pending.length && !matchingVisits.length ? <Text style={[styles.emptyBody, { color: colors.textSecondary }]}>No matching visits. Try another place or clear search.</Text> : null}
+        {matchingVisits.slice(0, visitLimit).map((visit) => (
+          <Pressable key={visit.assignmentId} accessibilityRole={supervisor ? undefined : 'button'} accessibilityLabel={supervisor ? undefined : `Open visit to ${visit.placeName}`} onPress={() => supervisor ? undefined : void openVisit(visit)} style={[styles.visitCard, { backgroundColor: colors.surface, borderColor: colors.border }, visit.status === 'in_progress' && { borderColor: colors.success }]}>
             <View style={styles.orderBubble}><Text style={styles.orderText}>{visit.queueOrder}</Text></View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.visitTitle}>{visit.placeName}</Text>
-              <Text style={styles.visitAddress}>{visit.placeAddress}</Text>
+              <Text style={[styles.visitTitle, { color: colors.text }]}>{visit.placeName}</Text>
+              <Text style={[styles.visitAddress, { color: colors.textSecondary }]}>{visit.placeAddress}</Text>
               <Text style={styles.visitSchedule}>{visit.scheduledDate < todayDateKey ? 'Overdue · ' : ''}{formatVisitSchedule(visit.scheduledDate, visit.scheduledTime)}</Text>
               {visit.status === 'in_progress' ? <Text style={styles.visitInProgress}>Visit in progress</Text> : null}
               {supervisor ? <Text style={styles.visitMeta}>For: {employeeById.get(`${visit.companyId}:${visit.employeeId}`)?.name || visit.employeeId}</Text> : null}
-              {visit.notes ? <Text style={styles.visitMeta}>Note: {visit.notes}</Text> : null}
+              {visit.notes ? <Text style={[styles.visitMeta, { color: colors.textSecondary }]}>Note: {visit.notes}</Text> : null}
             </View>
             {!supervisor ? <Ionicons name="navigate" size={21} color="#1769D2" /> : (
               <Pressable
@@ -809,6 +861,7 @@ export function FieldVisitsScreen() {
             )}
           </Pressable>
         ))}
+        {matchingVisits.length > visitLimit ? <Pressable accessibilityRole="button" onPress={() => setVisitLimit(value => value + 25)} style={[styles.moreVisits, { borderColor: colors.border }]}><Text style={{ color: colors.primary }}>Show more visits ({visitLimit} of {matchingVisits.length})</Text><Ionicons name="chevron-down" size={18} color={colors.primary} /></Pressable> : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -926,8 +979,13 @@ function speak(text: string) {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#F6F6F7' }, mapScreen: { flex: 1, backgroundColor: '#F6F6F7' },
-  header: { height: 72, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'space-between', flexDirection: 'row' },
-  menuButton: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', elevation: 3 },
+  header: { minHeight: 64, paddingVertical: 8, paddingHorizontal: 16, gap: 12, alignItems: 'center', flexDirection: 'row' },
+  menuButton: { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC' },
+  queueSearch: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 12, borderWidth: 1, borderRadius: 12, marginBottom: 16 },
+  queueSearchInput: { flex: 1, minWidth: 0, minHeight: 48, fontSize: 14 },
+  clearSearch: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  moreVisits: { minHeight: 48, padding: 12, gap: 8, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderRadius: 12 },
+  emptyIcon: { width: 48, height: 48, borderRadius: 16, backgroundColor: '#EAF1FF', alignItems: 'center', justifyContent: 'center' },
   refreshButton: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EAF1FF' },
   content: { paddingHorizontal: 16, paddingBottom: 24 }, title: { color: '#10233F', fontSize: 22, fontWeight: '700' }, subtitle: { color: '#64748B', fontSize: 13, lineHeight: 20, marginTop: 7, marginBottom: 18 },
   card: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', borderRadius: 20, padding: 15, marginBottom: 22 }, cardTitle: { color: '#10233F', fontSize: 15, fontWeight: '700', marginBottom: 12 },

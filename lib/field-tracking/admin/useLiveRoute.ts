@@ -11,11 +11,13 @@ import type {
 } from '../types';
 import { getFieldHealth } from '../api';
 import { getApiToken } from '@/lib/storage';
-import { getApiBaseUrlCandidates } from '@/lib/attendance-api';
+import { getPreferredApiBaseUrlCandidates } from '@/lib/attendance-api';
 import { toMumbaiDateKey } from '@/lib/ist-time';
 import { deriveLiveTrackingStatus } from '../live-health';
 import { createRequestGate } from './request-gate';
 import { loadDailyHistory } from './history-loader';
+import { createHistoryReader, HistoryRequestError, isHistoryAccessFailure } from './history-request';
+import { isTrackingCalendar } from './history-calendar';
 
 const timezoneOffsetMinutes = 5 * 60 + 30;
 
@@ -23,38 +25,22 @@ function localDateKey(date = new Date()): string {
   return toMumbaiDateKey(date);
 }
 
-async function fetchJsonFast<T>(url: string, token: string, timeoutMs = 8_000): Promise<T> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const request = (async () => {
-    const response = await fetch(url, {
-      headers: { authorization: `Bearer ${token}` },
-      signal: controller.signal,
-    });
-    const body = await response.json().catch(() => null) as T | { message?: string } | null;
-    if (!response.ok) throw Object.assign(new Error((body as { message?: string } | null)?.message || `tracking_${response.status}`), { code: (body as { code?: string } | null)?.code });
-    return body as T;
-  })();
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new Error('Field history request timed out.'));
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([request, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+function trackingTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.getTime() > 0 ? date.toISOString() : null;
 }
 
 function mapEmployee(row: any): LiveEmployee {
   const name = String(row.employee_name || row.name || row.employee_id || 'Employee');
   const words = name.trim().split(/\s+/).filter(Boolean);
-  const capturedAt = row.captured_at ? new Date(row.captured_at).toISOString() : new Date(0).toISOString();
-  const heartbeatAt = row.heartbeat_at ? new Date(row.heartbeat_at).toISOString() : null;
-  const receivedAt = row.received_at ? new Date(row.received_at).toISOString() : null;
-  const deviceCapturedAt = row.device_captured_at ? new Date(row.device_captured_at).toISOString() : null;
+  const capturedAt = trackingTimestamp(row.captured_at) || new Date(0).toISOString();
+  const heartbeatAt = trackingTimestamp(row.heartbeat_at);
+  const receivedAt = trackingTimestamp(row.received_at);
+  const deviceCapturedAt = trackingTimestamp(row.device_captured_at);
+  const invalidTimestamp = [row.captured_at, row.heartbeat_at, row.received_at, row.device_captured_at]
+    .some(value => value != null && value !== '' && !trackingTimestamp(value));
+  const runtimeError = row.runtime_error || (invalidTimestamp ? 'Invalid tracking timestamp. Device health could not be verified.' : null);
   // A stationary employee may correctly produce no route geometry. Liveness is
   // therefore driven by the explicit engine heartbeat, with the last GPS point
   // retained only as a compatibility fallback for pre-heartbeat deployments.
@@ -71,7 +57,7 @@ function mapEmployee(row: any): LiveEmployee {
     heartbeatAt,
     capturedAt,
     runtimeState: row.runtime_state || null,
-    runtimeError: row.runtime_error || null,
+    runtimeError,
   });
   return {
     employeeId: String(row.employee_id),
@@ -93,7 +79,7 @@ function mapEmployee(row: any): LiveEmployee {
     deviceCapturedAt,
     runtimeState: row.runtime_state || null,
     pendingPoints: Math.max(0, Number(row.pending_points || 0)),
-    runtimeError: row.runtime_error || null,
+    runtimeError,
     samplingProfile: row.sampling_profile || null,
     heartbeatGapSeconds: row.heartbeat_gap_seconds == null
       ? (heartbeatAt ? Math.max(0, Math.floor((Date.now() - Date.parse(heartbeatAt)) / 1000)) : null)
@@ -112,12 +98,14 @@ function mapEmployee(row: any): LiveEmployee {
   };
 }
 
-export function useLiveRoute(companyId?: string | null, allCompanies = false) {
+export function useLiveRoute(companyId?: string | null, allCompanies = false, loadInitialHistory = true) {
   const isFocused = useIsFocused();
   const visibleRef = useRef(isFocused);
   useEffect(() => { visibleRef.current = isFocused; }, [isFocused]);
   const today = localDateKey();
   const [employee, setEmployee] = useState<LiveEmployee | null>(null);
+  const [showingDirectory, setShowingDirectory] = useState(!loadInitialHistory);
+  const historyRequestedRef = useRef(loadInitialHistory);
   const [employees, setEmployees] = useState<LiveEmployee[]>([]);
   const [points, setPoints] = useState<RoutePoint[]>([]);
   const [attendanceEvents, setAttendanceEvents] = useState<FieldTrackingDaily['attendance']>([]);
@@ -139,7 +127,9 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   const employeeRef = useRef<LiveEmployee | null>(null);
   const employeesRef = useRef<LiveEmployee[]>([]);
   const selectedEmployeeKeyRef = useRef<string | null>(null);
+  const selectionLostRef = useRef(false);
   const selectedDateRef = useRef(today);
+  const followsTodayRef = useRef(true);
   const calendarMonthRef = useRef(today.slice(0, 7));
   const [requestGate] = useState(createRequestGate);
   const rosterCacheRef = useRef<{ key: string; fetchedAt: number; rows: any[] } | null>(null);
@@ -149,10 +139,63 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
 
   const refresh = useCallback(async function refreshCurrent(force = false) {
     if (!visibleRef.current || AppState.currentState !== "active") return;
+    const currentDay = localDateKey();
+    if (followsTodayRef.current && selectedDateRef.current !== currentDay) {
+      // Refresh/resume detects midnight even if no JavaScript ran overnight.
+      // An explicit historical selection must remain pinned to its chosen day.
+      requestGate.invalidate();
+      selectedDateRef.current = currentDay;
+      calendarMonthRef.current = currentDay.slice(0, 7);
+      dailyCacheRef.current = null;
+      calendarCacheRef.current = null;
+      setSelectedDateState(currentDay);
+      setCalendarMonthState(currentDay.slice(0, 7));
+      setPoints([]);
+      setAttendanceEvents([]);
+      setKpis(null);
+      setHistoryWarning(null);
+      setCalendarDays([]);
+      setCalendarAvailability(undefined);
+      setCalendarError(null);
+      setCalendarWarning(null);
+      setError(null);
+      setKpiState(historyRequestedRef.current ? 'loading' : 'idle');
+      setCalendarState(historyRequestedRef.current ? 'loading' : 'ready');
+      if (historyRequestedRef.current) setConnectionState('recovering');
+    }
     const ticket = requestGate.begin(force);
     if (!ticket) return;
     const isCurrent = () => mountedRef.current && requestGate.isCurrent(ticket);
-    if (force || Date.now() - healthFetchedAtRef.current > 60_000) {
+    const clearRejectedAccess = (failure: unknown): boolean => {
+      if (!isCurrent() || !isHistoryAccessFailure(failure)) return false;
+      requestGate.invalidate(); // Sibling calendar/day responses may still be pending.
+      historyRequestedRef.current = false;
+      selectionLostRef.current = true;
+      selectedEmployeeKeyRef.current = null;
+      employeeRef.current = null;
+      employeesRef.current = [];
+      rosterCacheRef.current = null;
+      dailyCacheRef.current = null;
+      calendarCacheRef.current = null;
+      setEmployee(null);
+      setEmployees([]);
+      setPoints([]);
+      setAttendanceEvents([]);
+      setKpis(null);
+      setCalendarDays([]);
+      setCalendarAvailability(undefined);
+      setHistoryWarning(null);
+      setCalendarError(null);
+      setCalendarWarning(null);
+      setRosterError(null);
+      setShowingDirectory(true);
+      setKpiState('unavailable');
+      setCalendarState('unavailable');
+      setConnectionState('offline');
+      setError(failure instanceof Error ? failure.message : 'Tracking access was denied. Sign in again or ask your administrator to check access.');
+      return true;
+    };
+    if (historyRequestedRef.current && (force || Date.now() - healthFetchedAtRef.current > 60_000)) {
       healthFetchedAtRef.current = Date.now();
       void getFieldHealth().then((nextHealth) => {
         if (isCurrent()) setServerHealth(nextHealth);
@@ -160,10 +203,11 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     }
     try {
       const token = await getApiToken();
-      if (!token) throw new Error('admin_login_failed');
-      const bases = await getApiBaseUrlCandidates();
+      if (!token) throw new HistoryRequestError('Sign in again to view tracking.', 401);
+      const bases = await getPreferredApiBaseUrlCandidates();
       if (!bases.length) throw new Error('Backend is not configured.');
-      const base = bases[0]!;
+      const base = bases[0]!.replace(/\/+$/, '');
+      const fetchJsonFast = createHistoryReader(bases, isCurrent);
       const encodedCompanyId = companyId ? encodeURIComponent(companyId) : '';
       const companyQuery = allCompanies
         ? '?allCompanies=1'
@@ -182,6 +226,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
             }
             return rows;
           }).catch((failure) => {
+            if (isHistoryAccessFailure(failure)) throw failure;
             const message = failure instanceof Error ? failure.message : 'Assigned users could not be loaded.';
             if (cachedRoster?.key !== rosterKey) throw new Error('Roster unavailable: ' + message);
             if (isCurrent()) setRosterError('Roster refresh failed. Showing previously loaded users. ' + message);
@@ -216,6 +261,31 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
         Number(b.attendanceActive) - Number(a.attendanceActive) || a.name.localeCompare(b.name));
       employeesRef.current = incomingEmployees;
       if (isCurrent()) setEmployees(incomingEmployees);
+      if (historyRequestedRef.current && selectedEmployeeKeyRef.current
+        && !incomingEmployees.some(item => `${item.companyId}:${item.employeeId}` === selectedEmployeeKeyRef.current)) {
+        // Never substitute another person's evidence when the selected scope disappears.
+        selectionLostRef.current = true;
+        historyRequestedRef.current = false;
+        selectedEmployeeKeyRef.current = null;
+        employeeRef.current = null;
+        dailyCacheRef.current = null;
+        calendarCacheRef.current = null;
+        setShowingDirectory(true);
+        setEmployee(null);
+        setPoints([]);
+        setAttendanceEvents([]);
+        setKpis(null);
+        setCalendarDays([]);
+        setCalendarAvailability(undefined);
+        setHistoryWarning(null);
+        setCalendarError(null);
+        setCalendarWarning(null);
+        setKpiState('idle');
+        setCalendarState('ready');
+        setConnectionState('waiting');
+        setError('The selected employee is no longer in this workspace roster. Choose an employee to continue.');
+        return;
+      }
       if (!incomingEmployees.length) {
         employeeRef.current = null;
         selectedEmployeeKeyRef.current = null;
@@ -232,8 +302,13 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
           setKpiState('idle');
           setCalendarState('ready');
           setConnectionState('waiting');
-          setError(null);
+          if (!selectionLostRef.current) setError(null);
         }
+        return;
+      }
+      if (!historyRequestedRef.current) {
+        setConnectionState('live');
+        if (!selectionLostRef.current) setError(null);
         return;
       }
       const selected = (selectedEmployeeKeyRef.current
@@ -286,6 +361,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       await Promise.allSettled([
         calendarRequest.then((calendar) => {
           if (!selectionIsCurrent()) return;
+          if (!isTrackingCalendar(calendar)) throw new HistoryRequestError('Calendar response is invalid. Use Refresh to retry.', 502);
           // A cache hit must retain its original age, or polling could keep it fresh forever.
           if (calendar !== cachedCalendar?.value) calendarCacheRef.current = { key: calendarKey, fetchedAt: Date.now(), value: calendar };
           setCalendarDays(calendar.days);
@@ -296,6 +372,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
             ? 'Partial calendar: monthly totals cover only the loaded points.' : null);
         }).catch((failure) => {
           if (!selectionIsCurrent()) return;
+          if (clearRejectedAccess(failure)) return;
           setCalendarState('unavailable');
           setCalendarError(failure instanceof Error ? failure.message : 'Calendar could not be loaded.');
         }),
@@ -317,12 +394,14 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
           setError(null);
         }).catch((failure) => {
           if (!selectionIsCurrent()) return;
+          if (clearRejectedAccess(failure)) return;
           setConnectionState('offline');
           setError(failure instanceof Error ? failure.message : 'Daily route could not be loaded.');
           setKpiState('unavailable');
         }),
       ]);
     } catch (failure) {
+      if (clearRejectedAccess(failure)) return;
       const message = failure instanceof Error ? failure.message : 'field_history_failed';
       if (isCurrent()) {
         setConnectionState('offline');
@@ -343,7 +422,10 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     employeeRef.current = null;
     employeesRef.current = [];
     selectedEmployeeKeyRef.current = null;
+    selectionLostRef.current = false;
+    historyRequestedRef.current = loadInitialHistory;
     const initialRefresh = setTimeout(() => {
+      setShowingDirectory(!loadInitialHistory);
       setEmployees([]);
       setRosterError(null);
       setEmployee(null);
@@ -374,7 +456,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       clearTimeout(initialRefresh);
       stopPolling();
     };
-  }, [refresh, requestGate]);
+  }, [refresh, requestGate, loadInitialHistory]);
 
   useEffect(() => {
     if (!isFocused) { requestGate.invalidate(); return; }
@@ -387,9 +469,13 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
       && (!selectedCompanyId || item.companyId === selectedCompanyId));
     if (!selected) return;
     requestGate.invalidate();
+    historyRequestedRef.current = true;
+    selectionLostRef.current = false;
+    setShowingDirectory(false);
     selectedEmployeeKeyRef.current = `${selected.companyId}:${selected.employeeId}`;
     employeeRef.current = selected;
     const nextToday = localDateKey();
+    followsTodayRef.current = true;
     selectedDateRef.current = nextToday;
     calendarMonthRef.current = nextToday.slice(0, 7);
     if (mountedRef.current) {
@@ -412,8 +498,19 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     void refresh();
   }, [refresh, requestGate]);
 
+  const showDirectory = useCallback(() => {
+    requestGate.invalidate();
+    historyRequestedRef.current = false;
+    setShowingDirectory(true);
+    setConnectionState('connecting');
+    setError(null);
+    void refresh();
+  }, [refresh, requestGate]);
+
   const selectDate = useCallback((date: string) => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date === selectedDateRef.current) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    followsTodayRef.current = date === localDateKey();
+    if (date === selectedDateRef.current) return;
     requestGate.invalidate();
     selectedDateRef.current = date;
     if (date.slice(0, 7) !== calendarMonthRef.current) {
@@ -441,6 +538,7 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     requestGate.invalidate();
     calendarMonthRef.current = month;
     const nextDate = month === localDateKey().slice(0, 7) ? localDateKey() : `${month}-01`;
+    followsTodayRef.current = nextDate === localDateKey();
     selectedDateRef.current = nextDate;
     setCalendarMonthState(month);
     setError(null);
@@ -462,7 +560,11 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
   // Today remains the live/last-known view while attendance is open. A delayed
   // GPS feed must be shown as delayed/offline, not mislabeled as route history.
   const viewingLive = selectedDate === today && Boolean(employee?.attendanceActive);
-  const latest = [...points].reverse().find((point) => point.routeEligible || point.rejectionReason === 'stationary_noise') ?? null;
+  let latest: RoutePoint | null = null;
+  for (let index = points.length - 1; index >= 0; index--) {
+    const point = points[index]!;
+    if (point.routeEligible || point.rejectionReason === 'stationary_noise') { latest = point; break; }
+  }
   return {
     employee,
     employees,
@@ -480,6 +582,8 @@ export function useLiveRoute(companyId?: string | null, allCompanies = false) {
     kpiState,
     refresh,
     selectEmployee,
+    showingDirectory,
+    showDirectory,
     selectedDate,
     selectDate,
     calendarMonth,

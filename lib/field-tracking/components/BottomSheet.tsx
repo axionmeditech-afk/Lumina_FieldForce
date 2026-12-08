@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Animated,
   PanResponder,
@@ -20,7 +20,11 @@ export function BottomSheet({
   rightLabel,
   children,
   actions,
-  initiallyExpanded = false
+  initiallyExpanded = false,
+  compact = false,
+  expanded: controlledExpanded,
+  onExpandedChange,
+  availableHeight,
 }: {
   collapsedHeight?: number;
   expandedRatio?: number;
@@ -30,17 +34,26 @@ export function BottomSheet({
   children: ReactNode;
   actions?: ReactNode;
   initiallyExpanded?: boolean;
+  compact?: boolean;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
+  availableHeight?: number;
 }) {
   const { height } = useWindowDimensions();
-  const expandedHeight = Math.max(collapsedHeight + 180, Math.round(height * expandedRatio));
+  const expandedHeight = Math.min(availableHeight ?? height, Math.max(collapsedHeight + 180, Math.round(height * expandedRatio)));
   const collapsedOffset = Math.max(0, expandedHeight - collapsedHeight);
   const [translateY] = useState(() => new Animated.Value(initiallyExpanded ? 0 : collapsedOffset));
-  const [expanded, setExpanded] = useState(initiallyExpanded);
+  const [internalExpanded, setExpanded] = useState(initiallyExpanded);
+  const expanded = controlledExpanded ?? internalExpanded;
   const [headerHeight, setHeaderHeight] = useState(0);
   const [actionsHeight, setActionsHeight] = useState(0);
 
   const snapTo = useCallback((nextExpanded: boolean) => {
     setExpanded(nextExpanded);
+    onExpandedChange?.(nextExpanded);
+    // Controlled changes animate in the effect; a drag settling at the same
+    // state still needs to spring back to its existing snap point here.
+    if (controlledExpanded !== undefined && nextExpanded !== controlledExpanded) return;
     Animated.spring(translateY, {
       toValue: nextExpanded ? 0 : collapsedOffset,
       useNativeDriver: true,
@@ -48,7 +61,14 @@ export function BottomSheet({
       stiffness: 220,
       mass: 0.9
     }).start();
-  }, [collapsedOffset, translateY]);
+  }, [collapsedOffset, translateY, onExpandedChange, controlledExpanded]);
+
+  useEffect(() => {
+    Animated.spring(translateY, {
+      toValue: expanded ? 0 : collapsedOffset, useNativeDriver: true,
+      damping: 24, stiffness: 220, mass: 0.9,
+    }).start();
+  }, [expanded, collapsedOffset, translateY]);
 
   const settle = useCallback((gesture: PanResponderGestureState, current: number) => {
     if (gesture.vy < -0.55) return snapTo(true);
@@ -81,19 +101,20 @@ export function BottomSheet({
 
   const onHeaderLayout = (event: LayoutChangeEvent) => setHeaderHeight(event.nativeEvent.layout.height);
   const onActionsLayout = (event: LayoutChangeEvent) => setActionsHeight(event.nativeEvent.layout.height);
-  const contentMaxHeight = Math.max(100, expandedHeight - headerHeight - actionsHeight - 38);
+  const contentMaxHeight = Math.max(0, expandedHeight - headerHeight - actionsHeight - (compact ? 64 : 38));
 
   return (
-    <Animated.View style={[styles.sheet, { height: expandedHeight, transform: [{ translateY }] }]}> 
-      <Pressable accessibilityRole="button" accessibilityLabel={expanded ? 'Collapse details' : 'Expand details'} onPress={() => snapTo(!expanded)} style={styles.handleWrap} {...panResponder.panHandlers}>
+    <Animated.View style={[styles.sheet, compact && styles.compactSheet, { height: expandedHeight, transform: [{ translateY }] }]}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded }} accessibilityLabel={expanded ? 'Collapse details' : 'Expand details'} onPress={() => snapTo(!expanded)} style={[styles.handleWrap, compact && styles.compactHandle]} {...panResponder.panHandlers}>
         <View style={styles.handle} />
+        {compact ? <Text style={styles.handleLabel}>{expanded ? 'Show map' : 'More details'}</Text> : null}
       </Pressable>
       <View style={styles.header} onLayout={onHeaderLayout} {...panResponder.panHandlers}>
         <View style={{ flex: 1 }}>
-          <Text style={styles.title} numberOfLines={1}>{title}</Text>
+          <Text style={[styles.title, compact && styles.compactTitle]} numberOfLines={1}>{title}</Text>
           {subtitle ? <Text style={styles.subtitle} numberOfLines={2}>{subtitle}</Text> : null}
         </View>
-        {rightLabel ? <View style={styles.statusPill}><Text style={styles.rightLabel}>{rightLabel}</Text></View> : null}
+        {rightLabel ? <View style={[styles.statusPill, compact && styles.compactStatus]}><Text style={[styles.rightLabel, compact && styles.compactStatusText]}>{rightLabel}</Text></View> : null}
       </View>
       {actions ? <View style={styles.actions} onLayout={onActionsLayout}>{actions}</View> : null}
       <View style={styles.divider} />
@@ -110,6 +131,12 @@ export function BottomSheet({
 }
 
 const styles = StyleSheet.create({
+  compactSheet: { borderTopLeftRadius: 20, borderTopRightRadius: 20, elevation: 5, shadowOpacity: 0.06 },
+  compactHandle: { minHeight: 44, flexDirection: 'row', gap: 10, paddingTop: 0, paddingBottom: 0 },
+  handleLabel: { color: '#64748B', fontSize: 11, fontWeight: '600' },
+  compactTitle: { fontSize: 16, lineHeight: 20, fontWeight: '700' },
+  compactStatus: { backgroundColor: '#F1F3F5', maxWidth: '48%' },
+  compactStatusText: { color: '#475569', textTransform: 'none', letterSpacing: 0, fontWeight: '600' },
   sheet: {
     position: 'absolute',
     left: 0,

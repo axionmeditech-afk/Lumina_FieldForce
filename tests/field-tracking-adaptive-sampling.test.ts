@@ -36,6 +36,18 @@ test('weak fixes are retained as sparse diagnostics, never high-frequency route 
   assert.equal(diagnostic.reason, 'degraded_anchor');
 });
 
+test('a future legacy anchor cannot suppress stationary or poor-accuracy evidence after clock recovery', () => {
+  const now = Date.parse('2026-11-23T06:00:05Z');
+  const future = { ...basePoint, capturedAt: '2030-01-01T00:00:00Z' };
+  for (const accuracy of [10, 140]) {
+    const next = location(new Date(now).toISOString(), basePoint.latitude, 0, accuracy);
+    assert.equal(deriveAdaptiveSamplingDecision(next, future, now).retain, true);
+  }
+  // A late batch must not treat a valid newer anchor as corrupt.
+  const older = location('2026-11-23T05:59:55Z', basePoint.latitude, 0);
+  assert.equal(deriveAdaptiveSamplingDecision(older, basePoint, now).retain, false);
+});
+
 test('twelve-hour stationary soak remains auditable without flooding the outbox', () => {
   let last = basePoint;
   let retained = 0;

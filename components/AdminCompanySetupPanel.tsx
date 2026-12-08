@@ -92,6 +92,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
   const [locating, setLocating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
+  const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [loadingEdit, setLoadingEdit] = useState(false);
   const [editReady, setEditReady] = useState(true);
   const [formError, setFormError] = useState('');
@@ -429,14 +430,15 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
 
   return (
     <View style={[styles.panel, { borderColor: colors.border, backgroundColor: colors.backgroundElevated }]}>
-      <View style={styles.headerRow}>
-        <View style={styles.headerIcon}>
-          <Ionicons name="business-outline" size={20} color={colors.primary} />
-        </View>
+      <Pressable accessibilityRole="button" accessibilityLabel="Show workspaces" accessibilityState={{ expanded: workspaceListOpen }}
+        onPress={() => setWorkspaceListOpen(current => !current)} style={[styles.headerRow, { minHeight: 44 }]}>
+        <Ionicons name="business-outline" size={20} color={colors.textSecondary} />
         <View style={styles.headerCopy}>
           <Text style={[styles.title, { color: colors.text }]}>Workspaces</Text>
         </View>
-      </View>
+        <Text style={{ color: colors.textSecondary }}>{loadingCompanies ? '…' : companies.length}</Text>
+        <Ionicons name={workspaceListOpen ? 'chevron-up' : 'chevron-down'} size={18} color={colors.textSecondary} />
+      </Pressable>
 
       <Pressable accessibilityRole="button" disabled={saving} onPress={() => { if (formOpen) { editSequence.current++; setLoadingEdit(false); setSearching(false); setLocating(false); setFormOpen(false); } else { setFormOpen(true); } }} style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.primary}}>{formOpen ? 'Close form' : name || editingCompanyId ? 'Resume workspace draft' : 'Add workspace'}</Text></Pressable>
       {formError ? <Text accessibilityRole="alert" style={{color:colors.danger}}>{formError}</Text> : null}
@@ -596,6 +598,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
       </> : null}
       </> : null}
 
+      {workspaceListOpen ? <>
       <View style={styles.companyListHeader}>
         <Text style={[styles.listTitle, { color: colors.text }]}>Existing Workspaces</Text>
         <Pressable disabled={loadingCompanies} onPress={() => void loadCompanies()}>
@@ -628,6 +631,7 @@ export function AdminCompanySetupPanel({ onSaved }: AdminCompanySetupPanelProps 
           </Pressable>
         </View>
       ))}
+      </> : null}
     </View>
   );
 }
@@ -636,8 +640,8 @@ const styles = StyleSheet.create({
   panel: {
     borderRadius: 14,
     borderWidth: 1,
-    padding: 18,
-    gap: 14,
+    padding: 14,
+    gap: 8,
   },
   headerRow: {
     flexDirection: "row",

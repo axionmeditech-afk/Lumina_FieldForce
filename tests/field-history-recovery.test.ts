@@ -3,7 +3,7 @@ import test from "node:test";
 import { registerFieldTrackingRoutes } from "../server/routes/field-tracking.routes";
 import { limitHistoryRows } from "../server/services/history-completeness";
 
-function harness() {
+function harness(pointRows?: any[], attendanceRows?: any[], contextRows?: any[]) {
   const handlers = new Map<string, any>();
   const calls: { sql: string; params: any[] }[] = [];
   let failIdentity = false;
@@ -27,11 +27,11 @@ function harness() {
       if (sql.includes("GROUP BY date")) return [[{ date: "2026-12-01", pointCount: 150000 }]];
       if (sql.includes("SELECT DISTINCT")) return [[]];
       if (sql.includes("SELECT COUNT(*)")) return [[{ total: 2 }]];
-      if (sql.includes("FROM lff_tracking_points")) return [[
+      if (sql.includes("FROM lff_tracking_points")) return [pointRows ?? [
         { session_id: "old-session", sequence_no: 1, latitude: 23, longitude: 72, accuracy: 8, speed: 2, captured_at: "2026-12-01T04:00:00Z", route_eligible: 1 },
         { session_id: "new-session", sequence_no: 1, latitude: 24, longitude: 73, accuracy: 8, speed: 2, captured_at: "2026-12-01T05:00:00Z", route_eligible: 1 },
       ]];
-      if (sql.includes("FROM lff_attendance")) return [[{ type: "checkin", captured_at: "2026-12-01T04:00:00Z" }]];
+      if (sql.includes("FROM lff_attendance")) return [sql.includes('LIMIT 2001') ? contextRows ?? attendanceRows ?? [] : attendanceRows ?? [{ type: "checkin", captured_at: "2026-12-01T04:00:00Z" }]];
       if (sql.includes("FROM lff_place_assignments")) return [[]];
       throw Error("Unexpected route query");
     },
@@ -56,6 +56,71 @@ function harness() {
     },
   };
 }
+
+test('overnight history clips neighboring attendance evidence without changing actual daily events',async()=>{
+  const checkin={type:'checkin',captured_at:'2026-11-30T15:30:00Z'};
+  const checkout={type:'checkout',captured_at:'2026-12-01T00:30:00Z'};
+  const h=harness([],[checkout],[checkin,checkout]);
+  const {body,status}=await h.request('daily','manager','office',{attendanceCoverage:'2'});
+  assert.equal(status,200);assert.equal(h.calls.length,4);
+  assert.deepEqual(body.attendance,[{type:'checkout',capturedAt:checkout.captured_at.replace('Z','.000Z')}]);
+  assert.equal(body.attendanceContext.complete,true);assert.equal(body.kpis.gapDiagnosticsIncludeOvernight,true);
+  assert.equal(body.kpis.gapDiagnostics.length,1);
+  assert.equal(body.kpis.gapDiagnostics[0].from,'2026-11-30T18:30:00.000Z');
+  assert.equal(body.kpis.gapDiagnostics[0].to,'2026-12-01T00:30:00.000Z');
+  assert.equal(body.kpis.gapDiagnostics[0].minutes,360);
+  const query=h.calls.find(call=>call.sql.includes('LIMIT 2001'))!;
+  assert.deepEqual(query.params.slice(-2).map(date=>date.toISOString()),['2026-11-29T18:30:00.000Z','2026-12-02T18:30:00.000Z']);
+  assert.equal(body.points.length,0);
+});
+
+test('truncated overnight context cannot masquerade as complete attendance evidence',async()=>{
+  const h=harness([],[{type:'checkout',captured_at:'2026-12-01T00:30:00Z'}],
+    Array.from({length:2001},()=>({type:'checkin',captured_at:'2026-11-30T15:30:00Z'})));
+  const {body}=await h.request('daily','manager','office',{attendanceCoverage:'2'});
+  assert.deepEqual(body.attendanceContext,{complete:false,events:[]});
+  assert.equal(body.attendance.length,1);assert.equal(body.kpis.gapDiagnosticsIncludeOvernight,false);
+  assert.equal(body.kpis.gapDiagnostics.length,0);
+});
+
+test('daily endpoint reports a closed zero-point attendance window without another query or invented route',async()=>{
+  const h=harness([],[{type:'checkin',captured_at:'2026-12-01T04:00:00Z'},{type:'checkout',captured_at:'2026-12-01T05:00:00Z'}]);
+  const result=await h.request('daily','manager','office',{attendanceCoverage:'1'});assert.equal(result.status,200);assert.equal(h.calls.length,3);
+  assert.equal(result.body.points.length,0);assert.equal(result.body.kpis.gapDiagnostics[0].kind,'attendance_no_fixes');
+  assert.equal(result.body.kpis.gapDiagnostics[0].minutes,60);
+  assert.equal(result.body.kpis.gapDiagnosticsIncludeAttendance,true);
+  const legacy=await h.request('daily');assert.equal(legacy.body.kpis.gapDiagnostics.length,0);
+  assert.equal(legacy.body.kpis.gapDiagnosticsIncludeAttendance,false,'older clients must not receive unfamiliar attendance-boundary gaps');
+});
+
+test('daily endpoint exposes gap filtering evidence without adding queries or drawing rejected fixes', async () => {
+  const row = {session_id:'one',latitude:23,longitude:72,speed:0,accuracy:10,route_eligible:1};
+  const h=harness([
+    {...row,sequence_no:1,captured_at:'2026-12-01T04:00:00Z'},
+    {...row,sequence_no:2,captured_at:'2026-12-01T04:03:00Z',accuracy:120,route_eligible:0,rejection_reason:'weak_accuracy'},
+    {...row,sequence_no:3,captured_at:'2026-12-01T04:10:00Z'},
+  ]);
+  const result=await h.request('daily');assert.equal(result.status,200);
+  assert.equal(result.body.points.length,2);assert.equal(h.calls.length,3);
+  assert.equal(result.body.kpis.gapDiagnostics[0].excludedFixes,1);
+  assert.deepEqual(result.body.kpis.gapDiagnostics[0].reasons,['Poor accuracy']);
+  assert.doesNotMatch(JSON.stringify(result.body.kpis.gapDiagnostics),/latitude|longitude/);
+});
+
+test('legacy invalid anchors stay diagnostic evidence but cannot draw a route or inflate activity',async()=>{
+  const row={session_id:'one',latitude:23,longitude:72,speed:0,accuracy:10,route_eligible:1};
+  const h=harness([
+    {...row,sequence_no:1,captured_at:'2026-12-01T04:00:00Z'},
+    {...row,sequence_no:2,captured_at:'2026-12-01T04:05:00Z',latitude:95},
+    {...row,sequence_no:3,captured_at:'2026-12-01T04:06:00Z',accuracy:200,route_eligible:0,rejection_reason:'stationary_noise'},
+    {...row,sequence_no:4,captured_at:'2026-12-01T04:10:00Z'},
+  ]);
+  const {body}=await h.request('daily');
+  assert.equal(body.points.length,2);assert.equal(body.kpis.acceptedPoints,2);
+  assert.equal(body.kpis.distanceMetres,0);
+  assert.equal(body.kpis.gapDiagnostics[0].minutes,10);
+  assert.equal(body.kpis.gapDiagnostics[0].excludedFixes,2);
+});
 test("daily and calendar recover historical routes, attendance and visits within the authorized workspace", async () => {
   const h = harness();
   const daily = await h.request("daily");

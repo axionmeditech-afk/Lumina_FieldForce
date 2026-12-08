@@ -14,6 +14,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { LocationObject } from "expo-location";
 import { useAuth } from "@/contexts/AuthContext";
 import { useAppTheme } from "@/contexts/ThemeContext";
+import { AttendanceLocationDetails } from "@/components/AttendanceLocationDetails";
 import { AppCanvas } from "@/components/AppCanvas";
 import { DrawerToggleButton } from "@/components/DrawerToggleButton";
 import { evaluateAutoCheckoutExit, evaluateGeofenceStatus, formatDistance } from "@/lib/geofence";
@@ -26,6 +27,7 @@ import {
   getGeofencesForUser,
   getSettings,
   isCheckedIn,
+  getCurrentUser,
   setCheckedIn,
   STORAGE_KEYS,
   subscribeStorageUpdates,
@@ -54,6 +56,9 @@ import { toMumbaiDateKey, formatMumbaiDateKey, getMumbaiDateKeyByOffset } from "
 import { reconcileAttendanceGeofence, startAttendanceGeofence, stopAttendanceGeofence } from "@/lib/attendance-background";
 import { prepareFieldTrackingForCheckIn, restoreFieldTrackingForActiveAttendance, startFieldTrackingForCheckIn, stopFieldTrackingForCheckOut } from "@/lib/field-tracking/attendance-lifecycle";
 import { getActiveSession as getPreviewSession, getLastPoint as getPreviewPoint, getActiveSession as getActiveTrackingSession, getState as getTrackingState } from "@/lib/field-tracking/tracking/database";
+import { readCaptureDiagnostics } from '@/lib/field-tracking/tracking/capture-diagnostics';
+import { captureEvidenceHealth } from '@/lib/field-tracking/tracking/capture-health';
+import { fieldTrackingConfig } from '@/lib/field-tracking/config';
 import { getFieldCheckInEligibility, type FieldCheckInEligibility } from "@/lib/field-tracking/api";
 import { getClientSecurityStatus } from "@/lib/security-client";
 import { canReviewAttendanceSignIns, isSalesRole } from "@/lib/role-access";
@@ -1004,32 +1009,36 @@ function AttendanceScreenContent() {
   const canReviewSignIns = canReviewAttendanceSignIns(user?.role);
   const isFocused = useIsFocused();
   useEffect(() => {
-    if (!checkedInState || !isFocused || !user?.id) return;
+    if (!checkedInState || !isFocused || !appActive || !user?.id) return;
     let cancelled = false;
     const inspect = async () => {
       if (attendanceSubmissionInProgressRef.current || trackingRetrying) return;
-      const [policy, session, runtime, trackerError] = await Promise.all([
+      const [policy, session, runtime, trackerError, diagnosticJson] = await Promise.all([
         getTrackingState(`tracking_policy:${user.id}`),
         getActiveTrackingSession(user.id),
         getTrackingState('tracking_runtime_state'),
         getTrackingState('last_tracker_error'),
+        getTrackingState('capture_diagnostics'),
       ]);
       if (cancelled) return;
       if (policy !== '1') {
         setTrackingStartError(null);
         return;
       }
+      const evidence = session ? captureEvidenceHealth(readCaptureDiagnostics(diagnosticJson, session.id), Date.now(), fieldTrackingConfig.trackingGapCriticalMs) : null;
+      const waitingTooLong = session && Date.now() - Date.parse(session.startedAt) > fieldTrackingConfig.trackingGapCriticalMs;
       const failure = !session
         ? 'Live tracking is not running.'
         : runtime === 'permission_blocked' || runtime === 'gps_degraded'
           ? trackerError || 'Location tracking needs attention.'
-          : null;
+          : evidence && !evidence.healthy && (evidence.kind !== 'waiting' || waitingTooLong)
+            ? evidence.detail : null;
       setTrackingStartError(failure);
     };
     void inspect().catch(console.warn);
     const timer = setInterval(() => void inspect().catch(console.warn), 20_000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [checkedInState, isFocused, trackingRetrying, user?.id]);
+  }, [appActive, checkedInState, isFocused, trackingRetrying, user?.id]);
   const activeUserId = user?.id || "";
   const activeUserName = user?.name || "";
   const activeCompanyId = company?.id || "";
@@ -1386,7 +1395,8 @@ function AttendanceScreenContent() {
         const queuedPayload = await enqueueAttendanceAction("checkout", payload);
         const record = await attendanceCheckOut(queuedPayload);
         await addAttendance(record);
-        await setCheckedIn(false);
+        if ((await getCurrentUser())?.id !== activeUserId || (activeAttendanceRef.current && activeAttendanceRef.current.id !== active.id)) return;
+        await setCheckedIn(false, activeUserId);
         await removeQueuedAttendanceAction("checkout", requestId);
         await notifyAutoCheckoutSynced({ detectedAt: queuedPayload.capturedAtClient }).catch(() => undefined);
         activeAttendanceRef.current = null;
@@ -1394,7 +1404,7 @@ function AttendanceScreenContent() {
         setCheckedInState(false);
         clearForegroundAutoCheckout("Auto-checkout completed after leaving office geofence.");
         await stopAttendanceGeofence().catch(console.warn);
-        await stopFieldTrackingForCheckOut(active.userId).catch((error) =>
+        await stopFieldTrackingForCheckOut(activeUserId, active.id).catch((error) =>
           console.warn("Unable to stop field tracking after foreground auto-checkout", error),
         );
         void reconcileAttendanceGeofence().catch(console.warn);
@@ -1843,6 +1853,7 @@ function AttendanceScreenContent() {
       if (type === "checkin" && checkedInState) return;
 
       attendanceSubmissionInProgressRef.current = type;
+      const expectedAttendance = type === "checkout" ? activeAttendanceRef.current : null;
       if (!options?.silent) setActionLoading(true);
       try {
         const isAuto = options?.isAuto === true;
@@ -1969,6 +1980,7 @@ function AttendanceScreenContent() {
         lastSubmitRequestIdRef.current = thisRequestId;
         const payload = {
           requestId: thisRequestId,
+          ...(expectedAttendance ? { activeAttendanceId: expectedAttendance.id } : {}),
           userId: user.id,
           userName: user.name,
           latitude: postCaptureLocation.coords.latitude,
@@ -2020,11 +2032,13 @@ function AttendanceScreenContent() {
         };
 
         await addAttendance(approvalAwareRecord);
+        if ((await getCurrentUser())?.id !== user.id) return;
+        if (expectedAttendance && activeAttendanceRef.current && activeAttendanceRef.current.id !== expectedAttendance.id) return;
         if (type === "checkin") {
           activeAttendanceRef.current = record;
           setActiveCheckinTimestamp(record.timestamp);
         }
-        await setCheckedIn(type === "checkin");
+        await setCheckedIn(type === "checkin", user.id);
         setCheckedInState(type === "checkin");
         void refreshLocalShiftReminders().catch(console.warn);
         if (type === "checkout") {
@@ -2033,7 +2047,7 @@ function AttendanceScreenContent() {
           setActiveCheckinTimestamp(null);
           clearForegroundAutoCheckout(null);
           await stopAttendanceGeofence().catch(console.warn);
-          await stopFieldTrackingForCheckOut(user.id).catch((error) =>
+          await stopFieldTrackingForCheckOut(user.id, expectedAttendance?.id).catch((error) =>
             console.warn("Unable to stop field tracking after checkout", error),
           );
           void reconcileAttendanceGeofence().catch(console.warn);
@@ -2539,18 +2553,23 @@ function AttendanceScreenContent() {
         contentContainerStyle={[styles.scrollContent, { paddingTop: insets.top + 16 }]}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.navToggleWrap}>
+        <View style={styles.attendanceHeading}>
           <DrawerToggleButton />
+          <View style={styles.headingCopy}>
+            <Text style={[styles.headingEyebrow, { color: colors.primary }]}>WORKDAY</Text>
+            <Text style={[styles.title, { color: colors.text }]}>Attendance</Text>
+          </View>
+          <View style={[styles.headingIcon, { backgroundColor: colors.primary + "12" }]}>
+            <Ionicons name="shield-checkmark-outline" size={21} color={colors.primary} />
+          </View>
         </View>
-
-        <Text style={[styles.title, { color: colors.text }]}>Secure Attendance</Text>
         <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
           {isFieldVisitRemoteCheckIn
             ? `${fieldCheckInEligibility?.visitCount || 1} field visit(s) today · check in from your current location`
             : fixedEmployeeVisitWindowMessage
               ? fixedEmployeeVisitWindowMessage
               : isOfficeGeofenceAttendance
-              ? `${company?.name || "Company"} office check-in within ${OFFICE_ATTENDANCE_RADIUS_METERS}m of assigned location`
+              ? `${company?.name || "Company"} · Check in within ${OFFICE_ATTENDANCE_RADIUS_METERS}m of your office`
             : `${company?.name || "Company"} secure geofenced attendance`}
         </Text>
 
@@ -2809,22 +2828,20 @@ function AttendanceScreenContent() {
                 ? "Check in to start your shift. Start visit directions from Visits."
                 : isOfficeGeofenceAttendance
                   ? employeeDistanceLabel
-                    ? `Office distance: ${employeeDistanceLabel}. Last GPS: ${lastStoredLocationLabel ?? "saving..."}.`
+                    ? `Office distance: ${employeeDistanceLabel}. Location is checked again when you submit.`
                     : geofences.length > 0
                       ? lastStoredLocationLabel
-                        ? `Assigned office: ${geofences[0].name}. Last GPS: ${lastStoredLocationLabel}. Waiting for live GPS.`
+                        ? `Assigned office: ${geofences[0].name}. Waiting for current location.`
                         : `Assigned office: ${geofences[0].name}. Waiting for live GPS.`
                     : lastStoredLocationLabel
-                      ? `Last GPS: ${lastStoredLocationLabel}. Waiting for assigned office location.`
+                      ? "Waiting for assigned office location."
                       : "Waiting for assigned office location and live GPS."
                 : "Your location is verified for attendance after device authentication."}
             </Text>
           </View>
           {gpsLoading ? <ActivityIndicator size="small" color={colors.primary} /> : null}
         </View>
-        {gpsEvidence ? (
-          <Text style={[styles.gpsEvidenceText, { color: colors.textSecondary }]}>{gpsEvidence}</Text>
-        ) : null}
+        <AttendanceLocationDetails key={`${user?.id}:${company?.id || ''}`} evidence={gpsEvidence} savedLocation={lastStoredLocationLabel} />
         {checkedInState && autoCheckoutStatus ? (
           <View style={[styles.autoCheckoutStatus, { borderColor: colors.borderLight, backgroundColor: colors.surfaceSecondary }]}>
             <Ionicons name="navigate-circle-outline" size={16} color={colors.primary} />
@@ -2838,7 +2855,7 @@ function AttendanceScreenContent() {
             onPress={() => {
               if (!user || !activeAttendanceRef.current) return;
               setTrackingRetrying(true);
-              void restoreFieldTrackingForActiveAttendance(user, activeAttendanceRef.current)
+              void restoreFieldTrackingForActiveAttendance(user, activeAttendanceRef.current, { restartNative: true })
                 .then(() => setTrackingStartError(null))
                 .catch((error) => setTrackingStartError(error instanceof Error ? error.message : "Tracking could not restart."))
                 .finally(() => setTrackingRetrying(false));
@@ -2896,12 +2913,14 @@ function AttendanceScreenContent() {
 
         <View style={styles.statRow}>
           <View style={[styles.statCard, { backgroundColor: colors.backgroundElevated, borderColor: colors.border }]}>
+            <Ionicons name="time-outline" size={18} color={colors.primary} />
             <Text style={[styles.statValue, { color: colors.text }]}>{workingHours}</Text>
-            <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Today&apos;s Hours</Text>
+            <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Today&apos;s hours</Text>
           </View>
           <View style={[styles.statCard, { backgroundColor: colors.backgroundElevated, borderColor: colors.border }]}>
+            <Ionicons name="business-outline" size={18} color={colors.secondary} />
             <Text style={[styles.statValue, { color: colors.text }]}>{zoneName}</Text>
-            <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Live Zone</Text>
+            <Text style={[styles.statLabel, { color: colors.textSecondary }]}>Office zone</Text>
           </View>
         </View>
 
@@ -3085,7 +3104,7 @@ function AttendanceScreenContent() {
           {records.length === 0 ? (
             <View style={styles.emptyLog}>
               <Ionicons name="time-outline" size={20} color={colors.textTertiary} />
-              <Text style={[styles.emptyLogText, { color: colors.textSecondary }]}>No records yet today</Text>
+              <Text style={[styles.emptyLogText, { color: colors.textSecondary }]}>{selectedDate === toMumbaiDateKey(new Date()) ? "No records yet today" : "No records for this date"}</Text>
             </View>
           ) : (
             records.slice(0, 8).map((entry, idx) => {
@@ -3222,7 +3241,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   dateNavLabel: {
-    fontSize: 16,
+    flexShrink: 1,
+    textAlign: "center",
+    fontSize: 14,
     fontWeight: "700",
   },
   datePickerCard: {
@@ -3416,12 +3437,13 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   scrollContent: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
+    paddingBottom: 32,
   },
-  navToggleWrap: {
-    alignSelf: "flex-start",
-    marginBottom: 10,
-  },
+  attendanceHeading: { flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 8 },
+  headingCopy: { flex: 1, minWidth: 0 },
+  headingEyebrow: { fontSize: 10, fontFamily: "Inter_600SemiBold", letterSpacing: 1 },
+  headingIcon: { width: 42, height: 42, borderRadius: 13, alignItems: "center", justifyContent: "center" },
   title: {
     fontSize: 21,
     fontFamily: "Inter_700Bold",
@@ -3636,11 +3658,13 @@ const styles = StyleSheet.create({
   },
   statRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 10,
     marginBottom: 14,
   },
   statCard: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: 140,
     borderWidth: 1,
     borderRadius: 14,
     padding: 12,
@@ -3737,12 +3761,13 @@ const styles = StyleSheet.create({
   },
   actionButton: {
     borderRadius: 18,
-    minHeight: 64,
+    minHeight: 52,
+    paddingVertical: 12,
     alignItems: "center",
     justifyContent: "center",
     flexDirection: "row",
     gap: 10,
-    boxShadow: "0px 16px 30px rgba(0,0,0,0.18)",
+    marginBottom: 12,
   },
   actionText: {
     color: "#fff",

@@ -133,6 +133,9 @@ export type LiveEmployee = {
 };
 
 export type FieldSessionKpis = {
+  gapDiagnosticsIncludeAttendance?: boolean;
+  gapDiagnosticsIncludeOvernight?: boolean;
+  gapDiagnostics?: import('./gap-diagnostics').TrackingGapDiagnostic[];
   sessionCount?: number;
   sessionId: string;
   employeeId: string;
@@ -193,6 +196,7 @@ export type FieldTrackingCalendar = {
 };
 
 export type FieldTrackingDaily = {
+  attendanceContext?: { events: { type: string; capturedAt: string }[]; complete: boolean };
   revision?: string;
   routeUnchanged?: boolean;
   coverage?: HistoryCoverage;

@@ -1,16 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
+import { useFocusEffect } from 'expo-router';
 import { trackingGaps } from '../route-gaps';
-import { trackingRuntimeWarning } from '../live-health';
-import { StyleSheet, Text, View, Pressable, ActivityIndicator, FlatList, TextInput } from 'react-native';
+import { describeGapEvidence, gapIntervalLabel, isTrackingGapDiagnostics, type TrackingGapDiagnostic } from '../gap-diagnostics';
+import { deriveLiveTrackingStatus, trackingRuntimeWarning } from '../live-health';
+import { BackHandler, StyleSheet, Text, View, Pressable, ActivityIndicator, FlatList, TextInput } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { RouteMap } from '../components/RouteMap';
 import { StatusDot } from '../components/Primitives';
 import { BottomSheet } from '../components/BottomSheet';
 import { useLiveRoute } from './useLiveRoute';
+import { HistoricalDiagnostics } from './HistoricalDiagnostics';
 import { formatDistance, formatDuration } from '../geo';
 import type { Coordinate, FieldSessionKpis, FieldTrackingDaySummary, HaltRecord } from '../types';
 import { useAuth } from '@/contexts/AuthContext';
+import { useVisibleClock } from '@/lib/use-visible-clock';
+import { toMumbaiDateKey } from '@/lib/ist-time';
 
 const EMPTY_ROUTE: Coordinate[] = [];
 
@@ -20,27 +25,43 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
     employee, employees, points, attendanceEvents, connectionState, error, serverHealth, kpis, kpiState,
     refresh, selectEmployee, selectedDate, selectDate, calendarMonth, selectMonth,
     calendarDays, calendarAvailability, calendarState, viewingLive, historyWarning, calendarError, calendarWarning, rosterError,
-  } = useLiveRoute(company?.id ?? user?.companyId ?? null, user?.role === 'admin');
-  const [selectingEmployee, setSelectingEmployee] = useState(true);
-  const [currentTime, setCurrentTime] = useState(() => Date.now());
-  React.useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+    showingDirectory: selectingEmployee, showDirectory,
+  } = useLiveRoute(company?.id ?? user?.companyId ?? null, user?.role === 'admin', false);
+  const currentTime = useVisibleClock();
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [sheetExpanded, setSheetExpanded] = useState(false);
+  const [mapHeight, setMapHeight] = useState<number>();
+  useFocusEffect(useCallback(() => {
+    if (selectingEmployee) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (calendarOpen) setCalendarOpen(false);
+      else if (sheetExpanded) setSheetExpanded(false);
+      else showDirectory();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [calendarOpen, selectingEmployee, sheetExpanded, showDirectory]));
+  const today = toMumbaiDateKey(currentTime);
+  const yesterday = toMumbaiDateKey(currentTime - 86_400_000);
+  const status = employee ? deriveLiveTrackingStatus({ ...employee, now: currentTime }) : 'offline';
   const runtimeWarning = trackingRuntimeWarning(employee?.runtimeState, employee?.runtimeError);
-  const live = !historyWarning && connectionState === 'live' && viewingLive && employee?.status === 'live';
-  const currentTrackingLabel = runtimeWarning || (employee?.status === 'live'
-    ? 'live'
-    : employee?.status === 'delayed' ? 'GPS delayed'
-      : employee?.status === 'stale' ? 'GPS offline'
-        : employee?.status === 'waiting' ? 'waiting for GPS' : 'offline');
-  const currentTrackingSubtitle = runtimeWarning || (employee?.status === 'live'
-    ? 'Live field tracking'
-    : employee?.status === 'delayed' ? 'Live tracking · GPS delayed'
-      : employee?.status === 'stale' ? 'Last known location · GPS offline'
-        : employee?.status === 'waiting' ? 'Checked in · waiting for first GPS' : 'Location tracking offline');
+  const live = !historyWarning && connectionState === 'live' && viewingLive && employee?.trackingEnabled && status === 'live';
+  const currentTrackingLabel = !employee?.attendanceActive ? 'Not checked in' : !employee.trackingEnabled ? 'Tracking off' : runtimeWarning || (status === 'live'
+    ? 'Reporting'
+    : status === 'delayed' ? 'GPS delayed'
+      : status === 'stale' ? 'GPS offline'
+        : status === 'waiting' ? 'waiting for GPS' : 'offline');
+  const currentTrackingSubtitle = !employee?.trackingEnabled ? 'Tracking off by admin' : runtimeWarning || (status === 'live'
+    ? 'Tracker reporting'
+    : status === 'delayed' ? 'Live tracking · GPS delayed'
+      : status === 'stale' ? 'Last known location · GPS offline'
+        : status === 'waiting' ? 'Checked in · waiting for first GPS' : 'Location tracking offline');
+  const heartbeatAge = employee?.heartbeatAt ? Math.max(0, (currentTime - Date.parse(employee.heartbeatAt)) / 1000) : null;
+  const fixAge = employee?.deviceCapturedAt ? Math.max(0, (currentTime - Date.parse(employee.deviceCapturedAt)) / 1000) : null;
   const selectedDateLabel = formatSelectedDate(selectedDate);
-  const gpsGaps = useMemo(() => trackingGaps(points), [points]);
+  const storedGapDiagnostics = kpis?.gapDiagnostics;
+  const gpsGaps = useMemo(() => isTrackingGapDiagnostics(storedGapDiagnostics) ? storedGapDiagnostics : trackingGaps(points), [storedGapDiagnostics, points]);
+  const hasRouteEvidence = Boolean(kpis && kpis.acceptedPoints > 0);
   const trackingDiagnosis = !employee?.attendanceActive
     ? 'Not checked in. Select a past date to review its route.'
     : !employee.trackingEnabled
@@ -49,11 +70,11 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
       ? `${runtimeWarning}. Open tracking setup on the phone to review and retry. A heartbeat alone does not confirm GPS capture.`
     : !employee.trackingActive
       ? 'No tracking session: tracker did not start, or the device is unavailable.'
-      : (employee.heartbeatGapSeconds ?? Infinity) > 300
+      : (heartbeatAge ?? Infinity) > 300
         ? 'App/background task is not reporting. Check device permissions, battery restrictions or connection.'
         : employee.pendingPoints > 0
           ? 'Phone has GPS points waiting to upload. Check network or server sync.'
-          : (employee.locationGapSeconds ?? Infinity) > 300
+          : (fixAge ?? Infinity) > 300
             ? 'App is reporting, but no recent GPS fix was captured.'
             : !employee.receivedAt
               ? 'Tracker started, but no route point has reached the server yet.'
@@ -69,20 +90,45 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
       endedAt: activity.endedAt,
       durationSeconds: activity.endedAt
         ? Math.max(0, (new Date(activity.endedAt).getTime() - new Date(activity.startedAt).getTime()) / 1000)
-        : Math.max(0, (currentTime - new Date(activity.startedAt).getTime()) / 1000),
+        : undefined,
       label: `${activity.start.latitude.toFixed(5)}, ${activity.start.longitude.toFixed(5)}`,
-    })), [kpis?.activity, currentTime]);
+    })), [kpis?.activity]);
 
   if (selectingEmployee) {
     return <EmployeePicker employees={employees} currentTime={currentTime} connectionState={connectionState} error={error || rosterError} onOpenMenu={onOpenMenu} onRefresh={() => void refresh(true)} onSelect={(employeeId, companyId) => {
+      setCalendarOpen(false);
+      setSheetExpanded(false);
       selectEmployee(employeeId, companyId);
-      setSelectingEmployee(false);
     }} />;
   }
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
-      <View style={styles.screen}>
+      <View style={styles.detailHeader}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Back to team tracking" onPress={showDirectory} style={styles.detailIcon}>
+          <Ionicons name="arrow-back" size={22} color="#172033" />
+        </Pressable>
+        <View style={styles.detailHeading}>
+          <Text style={styles.detailName} numberOfLines={1}>{employee?.name ?? 'Employee route'}</Text>
+          <Text style={styles.detailSubtitle}>{viewingLive ? currentTrackingSubtitle : 'Recorded route · IST'}</Text>
+        </View>
+        <Pressable accessibilityRole="button" accessibilityLabel="Refresh employee route" onPress={() => void refresh(true)} style={styles.detailIcon}>
+          <Ionicons name="refresh-outline" size={21} color="#172033" />
+        </Pressable>
+      </View>
+      <View style={styles.dateBar}>
+        {[{ label: 'Today', date: today }, { label: 'Yesterday', date: yesterday }].map(item => (
+          <Pressable key={item.label} accessibilityRole="button" accessibilityState={{ selected: selectedDate === item.date }}
+            onPress={() => { setCalendarOpen(false); selectDate(item.date); }} style={[styles.dateTab, selectedDate === item.date && styles.dateTabSelected]}>
+            <Text style={[styles.dateTabText, selectedDate === item.date && styles.dateTabTextSelected]}>{item.label}</Text>
+          </Pressable>
+        ))}
+        <Pressable accessibilityRole="button" accessibilityLabel="Choose route date" accessibilityState={{ expanded: calendarOpen }}
+          onPress={() => { setCalendarOpen(!calendarOpen); setSheetExpanded(true); }} style={[styles.dateTab, calendarOpen && styles.dateTabSelected]}>
+          <Ionicons name="calendar-outline" size={16} color="#475569" /><Text style={styles.dateTabText}>Date</Text>
+        </Pressable>
+      </View>
+      <View style={styles.screen} onLayout={event => setMapHeight(event.nativeEvent.layout.height)}>
         <RouteMap
           points={points}
           matchedRoute={EMPTY_ROUTE}
@@ -99,41 +145,27 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
           showTrackingGaps
         />
 
-        <View style={styles.topBar} pointerEvents="box-none">
-          <View style={styles.mapPill}>
-            <View style={styles.brandDot} />
-            <View style={{ flex: 1 }}>
-              <Text style={styles.mapPillTitle}>{employee?.name ?? 'Operations map'}</Text>
-              <Text style={styles.mapPillSubtitle}>{viewingLive ? currentTrackingSubtitle : `Route history · ${selectedDateLabel}`}</Text>
-            </View>
-            <Pressable onPress={() => setSelectingEmployee(true)} style={styles.changeButton}>
-              <Text style={styles.changeButtonText}>Change</Text>
-            </Pressable>
-          </View>
-        </View>
-
-        <View style={styles.mapInfoRow} pointerEvents="box-none">
-          <View style={styles.infoPill}>
-            <StatusDot tone={live ? 'live' : connectionState === 'offline' ? 'danger' : 'warning'} />
-            <Text style={styles.infoPillText}>{connectionState === 'offline' ? 'Refresh failed' : kpiState === 'loading' ? 'Loading route' : historyWarning ? 'Partial data' : viewingLive ? currentTrackingLabel : 'history'}</Text>
-          </View>
-          <Pressable onPress={() => void refresh(true)} style={({ pressed }) => [styles.infoPill, pressed && { opacity: 0.82 }]}>
-            <Text style={styles.infoPillMuted}>Refresh</Text>
-          </Pressable>
-        </View>
-
         <BottomSheet
-          title={employee?.name ?? 'No active employee'}
-          subtitle={employee ? (viewingLive ? currentTrackingSubtitle : selectedDateLabel) : 'Waiting for field history.'}
-          rightLabel={connectionState === 'offline' ? 'Refresh failed' : kpiState === 'loading' ? 'Loading' : historyWarning ? 'Partial data' : live ? 'Live' : viewingLive ? currentTrackingLabel : 'History'}
-          collapsedHeight={220}
-          expandedRatio={0.84}
+          title={selectedDateLabel}
+          subtitle={historyWarning ? 'Partial route · totals may be incomplete' : kpiState === 'ready' && !hasRouteEvidence ? 'No captured route for this day' : 'Recorded movement · IST'}
+          rightLabel={connectionState === 'offline' ? 'Refresh failed' : kpiState === 'loading' ? 'Loading' : historyWarning ? 'Partial data' : live ? 'Reporting' : viewingLive ? currentTrackingLabel : 'History'}
+          collapsedHeight={260}
+          expandedRatio={0.73}
+          compact
+          availableHeight={mapHeight}
+          expanded={sheetExpanded}
+          onExpandedChange={setSheetExpanded}
+          actions={<View style={styles.summaryRow}>
+            <SummaryMetric label="Distance" value={hasRouteEvidence && kpis ? formatDistance(kpis.distanceMetres) : '—'} />
+            <SummaryMetric label="Moving" value={hasRouteEvidence && kpis ? formatDuration(kpis.movingSeconds) : '—'} />
+            <SummaryMetric label="Stops" value={hasRouteEvidence && kpis ? String(kpis.haltCount) : '—'} />
+          </View>}
         >
           {rosterError ? <Text accessibilityRole="alert" style={styles.noteText}>{rosterError}</Text> : null}
           {error ? <Text accessibilityRole="alert" style={styles.noteText}>
             {kpis ? 'Could not refresh this day. Showing the last loaded route and totals. ' : 'Could not load this day. '}{error} Use Refresh to retry.
           </Text> : null}
-          <SectionCard title="Daily route calendar">
+          {calendarOpen ? <SectionCard title="Choose a date">
             {calendarError ? <Text accessibilityRole="alert" style={styles.noteText}>
               {(calendarAvailability?.length || calendarDays.length) ? 'Calendar refresh failed. Showing previously loaded days. ' : 'Calendar unavailable. '}{calendarError} Use Refresh to retry.
             </Text> : null}
@@ -149,15 +181,15 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
                 acceptedPoints: kpis.acceptedPoints, lastCapturedAt: kpis.lastCapturedAt } : undefined}
               state={calendarState}
               partial={Boolean(calendarWarning)}
-              onSelectDate={selectDate}
+              onSelectDate={(date) => { selectDate(date); setCalendarOpen(false); }}
               onChangeMonth={selectMonth}
             />
-          </SectionCard>
+          </SectionCard> : null}
 
-          <SectionCard title="Check-in / checkout">
+          <SectionCard title="Attendance">
             {attendanceEvents.length ? attendanceEvents.map((event, index) => (
               <Text key={`${event.type}:${event.capturedAt}:${index}`} style={styles.noteText}>
-                {event.type === 'checkin' ? 'Check-in' : 'Checkout'} · {new Date(event.capturedAt).toLocaleTimeString()}
+                {event.type === 'checkin' ? 'Check-in' : 'Checkout'} · {formatActivityTime(event.capturedAt)} IST
               </Text>
             )) : <Text style={styles.noteText}>{kpiState === 'loading' ? 'Loading attendance…' : kpiState !== 'ready' ? 'Attendance could not be loaded.' : 'No attendance event recorded for this day.'}</Text>}
           </SectionCard>
@@ -169,34 +201,40 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
                 ? kpiState === 'loading' ? 'Loading route…' : kpiState !== 'ready' ? 'Route data could not be loaded.' : 'No verified route points for this day. This does not prove the employee stayed in one place.'
                 : gpsGaps.length === 0
                   ? 'No gaps over 5 minutes between the loaded verified route points.'
-                  : `${gpsGaps.length} GPS gap${gpsGaps.length === 1 ? '' : 's'} over 5 minutes. Missing sections are not drawn as travelled routes.`}
+                  : `${gpsGaps.length} unverified route interval${gpsGaps.length === 1 ? '' : 's'} over 5 minutes. Missing sections are not drawn as travelled routes.`}
             </Text>
-            {gpsGaps.slice(0, 5).map((gap) => (
-              <Text key={`${gap.from}:${gap.to}`} style={styles.noteText}>
-                {new Date(gap.from).toLocaleTimeString()} – {new Date(gap.to).toLocaleTimeString()} · {gap.minutes} min missing
-              </Text>
-            ))}
+            <GapList key={`${employee?.companyId}:${employee?.employeeId}:${selectedDate}`} gaps={gpsGaps} />
+            <Text style={styles.noteText}>{kpis?.gapDiagnosticsIncludeOvernight
+              ? 'Includes overnight shifts within 24 hours of this day. Open or ambiguous attendance remains unverified.'
+              : kpis?.gapDiagnosticsIncludeAttendance
+              ? 'Start/end checks use recorded same-day check-in and checkout pairs. Missing or cross-day attendance bounds remain unverified.'
+              : 'Before the first and after the last point remain unverified; this response only diagnoses intervals between route points.'}</Text>
           </SectionCard>
 
-          <SectionCard title={`${historyWarning ? "Partial field totals" : "Field performance"} · ${selectedDateLabel}`}>
-            {kpis ? <FieldPerformanceKpis kpis={kpis} dateLabel={selectedDateLabel} /> : (
-              <LiveKpiPreview employee={employee} loading={kpiState === 'loading'} unavailable={kpiState === 'unavailable'} />
+          <SectionCard title={historyWarning ? "Partial day details" : "Day details"}>
+            {kpis ? <FieldPerformanceKpis key={`${employee?.companyId}:${employee?.employeeId}:${selectedDate}`} kpis={kpis} dateLabel={selectedDateLabel} currentTime={currentTime} /> : (
+              <LiveKpiPreview employee={employee} loading={kpiState === 'loading'} unavailable={kpiState === 'unavailable'} viewingLive={viewingLive} currentTime={currentTime} />
             )}
           </SectionCard>
           
 
-          <SectionCard title="System health">
+          {employee ? <ExpandableSection key={`${user?.id}:${employee.companyId}:${employee.employeeId}:${selectedDate}`} title="Historical gap diagnostics">
+            <HistoricalDiagnostics employeeId={employee.employeeId} companyId={employee.companyId} date={selectedDate} gaps={gpsGaps}
+              routeState={kpiState !== 'ready' ? 'not loaded' : historyWarning ? 'partial or unverified' : 'loaded; see GPS coverage'} />
+          </ExpandableSection> : null}
+          <ExpandableSection title="Current device diagnostics">
+            <Text style={styles.noteText}>Latest device report; not historical evidence for the selected day.</Text>
             <Text style={styles.noteText}>{trackingDiagnosis}</Text>
             <View style={styles.healthRow}>
-              <HealthChip label="Phone GPS fix" value={employee?.deviceCapturedAt ? formatLastGpsAge(employee.deviceCapturedAt, currentTime) + ' ago' : 'None'} ready={employee?.locationGapSeconds != null && employee.locationGapSeconds <= 300} warning={Boolean(employee?.attendanceActive)} />
+              <HealthChip label="Phone GPS fix" value={employee?.deviceCapturedAt ? formatLastGpsAge(employee.deviceCapturedAt, currentTime) + ' ago' : 'None'} ready={fixAge != null && fixAge <= 300} warning={Boolean(employee?.attendanceActive)} />
               <HealthChip label="Server route point" value={employee?.receivedAt ? formatLastGpsAge(employee.receivedAt, currentTime) + ' ago' : 'None'} ready={Boolean(employee?.receivedAt && currentTime - Date.parse(employee.receivedAt) <= 300_000)} warning={Boolean(employee?.attendanceActive)} />
               <HealthChip label="API" value={serverHealth.apiReachable ? 'Ready' : 'Offline'} ready={serverHealth.apiReachable} />
               <HealthChip label="Live polling" value={connectionState} ready={connectionState === 'live'} warning={connectionState !== 'offline' && connectionState !== 'live'} />
               <HealthChip
                 label="Tracking engine"
                 value={employee?.runtimeState?.replace(/_/g, ' ') || 'Waiting'}
-                ready={employee?.status === 'live'}
-                warning={employee?.status === 'delayed' || employee?.status === 'waiting'}
+                ready={status === 'live'}
+                warning={status === 'delayed' || status === 'waiting'}
               />
               <HealthChip
                 label="Offline queue"
@@ -206,9 +244,9 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
               />
               <HealthChip
                 label="Heartbeat gap"
-                value={employee?.heartbeatGapSeconds == null ? 'Waiting' : employee.heartbeatGapSeconds <= 120 ? 'Healthy' : formatDuration(employee.heartbeatGapSeconds)}
-                ready={employee?.heartbeatGapSeconds != null && employee.heartbeatGapSeconds <= 120}
-                warning={employee?.heartbeatGapSeconds != null && employee.heartbeatGapSeconds > 120 && employee.heartbeatGapSeconds <= 300}
+                value={heartbeatAge == null ? 'Waiting' : heartbeatAge <= 120 ? 'Reporting' : formatDuration(heartbeatAge)}
+                ready={heartbeatAge != null && heartbeatAge <= 120}
+                warning={heartbeatAge != null && heartbeatAge > 120 && heartbeatAge <= 300}
               />
               <HealthChip
                 label="Sampling"
@@ -225,7 +263,7 @@ export function AdminScreen({ onOpenMenu }: { onOpenMenu: () => void }) {
               <HealthChip label="Routing API" value={serverHealth.routerReachable ? 'Ready' : 'Unavailable'} ready={serverHealth.routerReachable} />
               <HealthChip label="Geocoding API" value={serverHealth.geocoderReachable ? 'Ready' : 'Unavailable'} ready={serverHealth.geocoderReachable} />
             </View>
-          </SectionCard>
+          </ExpandableSection>
         </BottomSheet>
       </View>
     </SafeAreaView>
@@ -261,7 +299,6 @@ function EmployeePicker({
     <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
       <View style={styles.pickerScreen}>
         <View style={styles.pickerHeader}>
-          <View style={styles.pickerIcon}><Text style={styles.pickerIconText}>⌖</Text></View>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Open navigation menu"
@@ -270,8 +307,10 @@ function EmployeePicker({
           >
             <Ionicons name="menu" size={25} color="#152238" />
           </Pressable>
-          <Text style={styles.pickerTitle}>Choose employee</Text>
-          <Text style={styles.pickerSubtitle}>View today or choose a past date.</Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.pickerTitle}>Team tracking</Text>
+            <Text style={styles.pickerSubtitle}>Choose a person to view their route</Text>
+          </View>
         </View>
         <View style={styles.pickerStatusRow}>
           <StatusDot tone={connectionState === 'live' ? 'live' : connectionState === 'offline' ? 'danger' : 'warning'} />
@@ -289,6 +328,7 @@ function EmployeePicker({
           style={styles.employeeSearch}
         />
         <FlatList
+          style={styles.employeeList}
           data={visibleEmployees}
           extraData={currentTime}
           keyExtractor={(item) => `${item.companyId}:${item.employeeId}`}
@@ -315,23 +355,25 @@ function EmployeePicker({
 }
 
 function EmployeeRosterCard({ employee, currentTime, selected, onPress }: { employee: any; currentTime: number; selected: boolean; onPress: () => void }) {
-  const isLive = employee.status === 'live';
-  const isGpsOffline = employee.status === 'stale' || employee.status === 'offline';
+  const status = deriveLiveTrackingStatus({ ...employee, now: currentTime });
+  const expectsTracking = employee.attendanceActive && employee.trackingEnabled;
+  const isLive = expectsTracking && status === 'live';
+  const isGpsOffline = expectsTracking && (status === 'stale' || status === 'offline');
   const lastGpsAge = formatLastGpsAge(employee.capturedAt, currentTime);
   const lastHeartbeatAge = formatLastGpsAge(employee.heartbeatAt || employee.capturedAt, currentTime);
   const runtimeWarning = trackingRuntimeWarning(employee.runtimeState, employee.runtimeError);
-  const stateLabel = !employee.attendanceActive ? 'NOT CHECKED IN' : !employee.trackingEnabled ? 'TRACKING OFF' : runtimeWarning || (isLive ? 'LIVE' : employee.status === 'waiting' ? 'WAITING GPS' : employee.status === 'delayed' ? 'GPS DELAYED' : 'GPS OFFLINE');
+  const stateLabel = !employee.attendanceActive ? 'Not checked in' : !employee.trackingEnabled ? 'Tracking off' : runtimeWarning || (isLive ? 'Reporting' : status === 'waiting' ? 'Waiting for GPS' : status === 'delayed' ? 'GPS delayed' : 'GPS offline');
   const speed = employee.speed == null || employee.speed < 0 ? '—' : `${Math.round(employee.speed * 3.6)} km/h`;
   const accuracy = employee.accuracy == null ? 'GPS —' : `GPS ±${Math.round(employee.accuracy)} m`;
   const stateDetail = !employee.attendanceActive
-    ? 'Open to review any previous work day'
+    ? 'View route history'
     : isLive
     ? employee.runtimeState === 'stationary'
       ? `Tracker live · stationary · last GPS ${lastGpsAge} ago`
       : 'Tracking engine reporting now · tap to open'
-    : employee.status === 'waiting'
+    : status === 'waiting'
       ? 'Checked in · waiting for first GPS sync'
-      : employee.status === 'delayed'
+      : status === 'delayed'
         ? `Engine heartbeat ${lastHeartbeatAge} ago · last GPS ${lastGpsAge} ago`
         : `Engine heartbeat ${lastHeartbeatAge} ago · last GPS ${lastGpsAge} ago`;
   return (
@@ -342,7 +384,7 @@ function EmployeeRosterCard({ employee, currentTime, selected, onPress }: { empl
           <Text style={styles.rosterName} numberOfLines={1}>{employee.name}</Text>
           <View style={[styles.rosterState, isLive ? styles.rosterStateLive : isGpsOffline ? styles.rosterStateOffline : styles.rosterStateHistory]}><Text style={[styles.rosterStateText, isLive ? styles.rosterStateTextLive : isGpsOffline ? styles.rosterStateTextOffline : styles.rosterStateTextHistory]}>{stateLabel}</Text></View>
         </View>
-        <Text style={styles.rosterMeta} numberOfLines={1}>{accuracy} · {speed} · {employee.battery == null ? 'Battery —' : `${employee.battery}% battery`}</Text>
+        {employee.attendanceActive || employee.receivedAt ? <Text style={styles.rosterMeta} numberOfLines={1}>{accuracy} · {speed} · {employee.battery == null ? 'Battery —' : `${employee.battery}% battery`}</Text> : null}
         <Text style={styles.rosterMeta}>{stateDetail}</Text>
       </View>
     </Pressable>
@@ -427,7 +469,7 @@ function DailyCalendar({
               onPress={() => onSelectDate(cell.date)}
               style={({ pressed }) => [styles.calendarDay, selected && styles.calendarDaySelected, pressed && styles.calendarDayPressed]}
             >
-              <Text style={[styles.calendarDayNumber, selected && styles.calendarDayNumberSelected, !summary && !hasPoints && styles.calendarDayNumberEmpty]}>{cell.dayNumber}</Text>
+              <Text style={[styles.calendarDayNumber, !summary && !hasPoints && styles.calendarDayNumberEmpty, selected && styles.calendarDayNumberSelected]}>{cell.dayNumber}</Text>
               {summary || hasPoints ? <View style={[styles.calendarDot, selected && styles.calendarDotSelected]} /> : null}
             </Pressable>
           );
@@ -449,77 +491,64 @@ function DailyCalendar({
   );
 }
 
-function FieldPerformanceKpis({ kpis, dateLabel }: { kpis: FieldSessionKpis; dateLabel: string }) {
+function FieldPerformanceKpis({ kpis, dateLabel, currentTime }: { kpis: FieldSessionKpis; dateLabel: string; currentTime: number }) {
+  const [visibleActivities, setVisibleActivities] = useState(20);
   const nextVisit = kpis.nextVisit;
-  const statusTitle = nextVisit
-    ? nextVisit.status === 'arrived' ? `Arrived at ${nextVisit.name}` : `Heading to ${nextVisit.name}`
-    : 'No pending visit assigned';
-  const statusDetail = nextVisit
-    ? `${nextVisit.address || 'Assigned field visit'} · ${nextVisit.distanceMetres == null ? 'distance unavailable' : `${formatDistance(nextVisit.distanceMetres)} away`}`
-    : 'Live GPS, distance and halt metrics remain available for this field shift.';
-  const haltValue = kpis.activeHalt ? `${formatDuration(kpis.haltSeconds)} active` : kpis.haltCount ? formatDuration(kpis.haltSeconds) : 'None';
-
+  const haltValue = formatDuration(kpis.haltSeconds);
   return (
     <>
-      <View style={styles.activityHeader}>
-        <Text style={styles.activityHeaderTitle}>{statusTitle}</Text>
-        <Text style={styles.activityHeaderDetail}>{statusDetail}</Text>
-      </View>
-      <View style={styles.dayScopeBanner}>
-        <View style={styles.dayScopeDot} />
-        <View style={{ flex: 1 }}>
-          <Text style={styles.dayScopeTitle}>{dateLabel} only</Text>
-          <Text style={styles.dayScopeDetail}>Offline GPS gaps and rejected jumps are excluded from every metric.</Text>
-        </View>
-      </View>
-      <Text style={styles.activityTitle}>Verified day timeline</Text>
-      <View style={styles.activityTimeline}>
-        {kpis.activity.length ? kpis.activity.map((activity) => (
-          <ActivityRow key={activity.id} activity={activity} />
-        )) : <Text style={styles.activityEmpty}>Movement history will appear after verified GPS points are received.</Text>}
-      </View>
       <View style={styles.kpiGrid}>
         <KpiCard label="Tracked time" value={formatDuration(kpis.shiftSeconds)} />
         <KpiCard label="Moving time" value={formatDuration(kpis.movingSeconds)} />
         <KpiCard label="Travelled" value={formatDistance(kpis.distanceMetres)} />
         <KpiCard label="Avg. speed" value={kpis.averageMovingSpeedKmh == null ? '—' : `${Math.round(kpis.averageMovingSpeedKmh)} km/h`} />
-        <KpiCard label="Stopped time" value={haltValue} warning={kpis.activeHalt || kpis.haltSeconds >= 30 * 60} />
-        <KpiCard label="Verified halts" value={`${kpis.haltCount}`} warning={kpis.activeHalt} />
+        <KpiCard label="Stopped time" value={haltValue} />
+        <KpiCard label="Recorded stops" value={`${kpis.haltCount}`} />
         <KpiCard label="Visits" value={`${kpis.visitCompleted}/${kpis.visitTotal} done`} />
         <KpiCard label="GPS quality" value={kpis.gpsAccuracyMetres == null ? 'Waiting' : `±${Math.round(kpis.gpsAccuracyMetres)} m`} />
       </View>
-      <Text style={styles.kpiNote}>Last verified GPS: {formatAge(kpis.lastPointAgeSeconds)} · {kpis.acceptedPoints}/{kpis.totalPoints} points accepted.</Text>
+      <Text style={styles.kpiNote}>{dateLabel} · {kpis.acceptedPoints}/{kpis.totalPoints} points accepted. Gaps are excluded from route totals.</Text>
+      <Text style={styles.kpiNote}>Last captured point: {kpis.lastCapturedAt ? `${formatActivityTime(kpis.lastCapturedAt)} IST` : 'Not received'}</Text>
+      <ExpandableSection title={`Movement & stops · ${kpis.activity.length}`}>
+        <Text style={styles.noteText}>Captured movement only; GPS does not establish work performed.</Text>
+        {kpis.activity.slice(0, visibleActivities).map(activity => <ActivityRow key={activity.id} activity={activity} currentTime={currentTime} />)}
+        {!kpis.activity.length ? <Text style={styles.noteText}>No movement timeline available.</Text> : null}
+        {visibleActivities < kpis.activity.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show more movement and stops" onPress={() => setVisibleActivities(count => count + 20)} style={styles.moreButton}>
+          <Text style={styles.dateTabText}>Show next {Math.min(20, kpis.activity.length - visibleActivities)} · {kpis.activity.length - visibleActivities} remaining</Text>
+        </Pressable> : null}
+      </ExpandableSection>
+      {nextVisit ? <Text style={styles.kpiNote}>Assigned visit: {nextVisit.name} · {nextVisit.status}. {nextVisit.address || ''} · {nextVisit.distanceMetres == null ? 'Distance unavailable' : `${formatDistance(nextVisit.distanceMetres)} away`}</Text> : null}
     </>
   );
 }
 
-function LiveKpiPreview({ employee, loading, unavailable }: { employee: any; loading: boolean; unavailable: boolean }) {
-  const speed = employee?.speed == null || employee.speed < 0 ? '—' : `${Math.round(employee.speed * 3.6)} km/h`;
-  const accuracy = employee?.accuracy == null ? 'Waiting' : `±${Math.round(employee.accuracy)} m`;
+function LiveKpiPreview({ employee, loading, unavailable, viewingLive, currentTime }: { employee: any; loading: boolean; unavailable: boolean; viewingLive: boolean; currentTime: number }) {
+  const status = employee ? deriveLiveTrackingStatus({ ...employee, now: currentTime }) : 'offline';
+  const speed = !Number.isFinite(employee?.speed) || employee.speed < 0 ? '—' : `${Math.round(employee.speed * 3.6)} km/h`;
+  const accuracy = !Number.isFinite(employee?.accuracy) || employee.accuracy < 0 ? 'Not received' : `±${Math.round(employee.accuracy)} m`;
+  const gpsAge = formatLastGpsAge(employee?.capturedAt, currentTime);
+  const tracking = !employee?.attendanceActive ? 'Not checked in' : !employee.trackingEnabled ? 'Off by admin'
+    : trackingRuntimeWarning(employee.runtimeState, employee.runtimeError)
+      || (status === 'live' ? 'Reporting' : status === 'delayed' ? 'GPS delayed'
+        : status === 'offline' || status === 'stale' ? 'GPS offline' : 'Waiting for GPS');
   return (
     <>
       <View style={styles.previewSyncRow}>
         {loading ? <ActivityIndicator color="#1769D2" size="small" /> : null}
-        <Text style={styles.previewSyncText}>{unavailable ? 'Activity details will retry automatically.' : loading ? 'Loading field activity details...' : 'Select an employee to load field activity.'}</Text>
+        <Text style={styles.previewSyncText}>{unavailable ? 'Day details unavailable. Use Refresh to retry.' : loading ? 'Loading selected day…' : 'No day details loaded.'}</Text>
       </View>
-      <View style={styles.kpiGrid}>
-        <KpiCard label="Live speed" value={speed} />
+      {viewingLive ? <View style={styles.kpiGrid}>
+        <KpiCard label="Last speed" value={speed} />
         <KpiCard label="GPS quality" value={accuracy} />
-        <KpiCard label="Last GPS" value={employee ? 'Live' : 'Waiting'} />
-        <KpiCard label="Field state" value={employee ? 'Active' : '—'} />
-      </View>
+        <KpiCard label="Last GPS" value={gpsAge === 'not received' ? 'Not received' : `${gpsAge} ago`} />
+        <KpiCard label="Tracking" value={tracking} />
+      </View> : null}
     </>
   );
 }
 
-function ActivityRow({ activity }: { activity: FieldSessionKpis['activity'][number] }) {
+function ActivityRow({ activity, currentTime }: { activity: FieldSessionKpis['activity'][number]; currentTime: number }) {
   const isHalt = activity.type === 'halt';
-  const [currentTime, setCurrentTime] = useState(() => Date.now());
-  React.useEffect(() => {
-    if (activity.endedAt != null) return;
-    const timer = setInterval(() => setCurrentTime(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, [activity.endedAt]);
   const durationSeconds = activity.endedAt == null
     ? Math.max(0, (currentTime - new Date(activity.startedAt).getTime()) / 1000)
     : Math.max(0, (new Date(activity.endedAt).getTime() - new Date(activity.startedAt).getTime()) / 1000);
@@ -539,13 +568,6 @@ function KpiCard({ label, value, warning = false }: { label: string; value: stri
   return <View style={[styles.kpiCard, warning && styles.kpiCardWarning]}><Text style={styles.kpiLabel}>{label}</Text><Text style={[styles.kpiValue, warning && styles.kpiValueWarning]} numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.78}>{value}</Text></View>;
 }
 
-function formatAge(seconds: number | null): string {
-  if (seconds == null) return 'waiting';
-  if (seconds < 60) return `${seconds}s ago`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-  return `${Math.floor(seconds / 3600)}h ago`;
-}
-
 function formatSelectedDate(date: string): string {
   const parsed = new Date(`${date}T12:00:00`);
   if (!Number.isFinite(parsed.getTime())) return date;
@@ -557,7 +579,7 @@ function formatCoordinate(point: { latitude: number; longitude: number }): strin
 }
 
 function formatActivityTime(value: string): string {
-  return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Date(value).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
 }
 
 function HealthChip({ label, value, ready = false, warning = false }: { label: string; value: string; ready?: boolean; warning?: boolean }) {
@@ -566,27 +588,60 @@ function HealthChip({ label, value, ready = false, warning = false }: { label: s
   return <View style={[styles.healthChip, tone]}><Text style={styles.healthLabel}>{label}</Text><Text style={[styles.healthValue, textTone]}>{value}</Text></View>;
 }
 
+function SummaryMetric({ label, value }: { label: string; value: string }) {
+  return <View style={styles.summaryMetric}><Text style={styles.summaryValue}>{value}</Text><Text style={styles.summaryLabel}>{label}</Text></View>;
+}
+
+function GapList({ gaps }: { gaps: TrackingGapDiagnostic[] }) {
+  const [visible, setVisible] = useState(5);
+  return <>
+    {gaps.slice(0, visible).map(gap => <View key={`${gap.sessionId || ''}:${gap.from}:${gap.to}`}>
+      <Text style={styles.noteText}>{formatActivityTime(gap.from)} – {formatActivityTime(gap.to)} IST · {gap.minutes} min {gapIntervalLabel(gap)}</Text>
+      <Text style={styles.noteText}>{describeGapEvidence(gap)}</Text>
+    </View>)}
+    {visible < gaps.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show more GPS gaps" onPress={() => setVisible(count => count + 10)} style={styles.moreButton}>
+      <Text style={styles.dateTabText}>Show more · {gaps.length - visible} gaps remaining</Text>
+    </Pressable> : null}
+  </>;
+}
+
+function ExpandableSection({ title, children }: { title: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return <View style={styles.disclosure}>
+    <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} style={styles.disclosureButton}>
+      <Text style={styles.disclosureTitle}>{title}</Text><Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={18} color="#64748B" />
+    </Pressable>
+    {open ? children : null}
+  </View>;
+}
+
 function SectionCard({ title, children }: { title: string; children: React.ReactNode }) {
   return <View style={styles.sectionCard}><Text style={styles.sectionTitle}>{title}</Text>{children}</View>;
 }
 
 const styles = StyleSheet.create({
+  detailHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 4, gap: 6, backgroundColor: '#FFFFFF' },
+  detailIcon: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  detailHeading: { flex: 1, minWidth: 0 },
+  detailName: { fontSize: 16, fontWeight: '700', color: '#172033' },
+  detailSubtitle: { fontSize: 11, color: '#64748B', marginTop: 3 },
+  dateBar: { flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingBottom: 8, backgroundColor: '#FFFFFF' },
+  dateTab: { minHeight: 44, flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16, borderRadius: 10, backgroundColor: '#F4F5F6' },
+  dateTabSelected: { backgroundColor: '#E7F2EF' },
+  dateTabText: { fontSize: 12, fontWeight: '600', color: '#475569' },
+  dateTabTextSelected: { color: '#116B54' },
+  summaryRow: { flexDirection: 'row', paddingVertical: 8, borderRadius: 12, backgroundColor: '#F5F7F6' },
+  summaryMetric: { flex: 1, alignItems: 'center', paddingHorizontal: 4 },
+  summaryValue: { fontSize: 19, fontWeight: '700', color: '#172033' },
+  summaryLabel: { fontSize: 11, color: '#64748B', marginTop: 3 },
+  disclosure: { borderTopWidth: 1, borderTopColor: '#E8ECEF', marginTop: 12 },
+  disclosureButton: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  disclosureTitle: { flex: 1, fontSize: 13, fontWeight: '600', color: '#172033' },
+  moreButton: { minHeight: 44, justifyContent: 'center', alignItems: 'center' },
   safe: { flex: 1, backgroundColor: '#F6F6F7' },
   screen: { flex: 1, backgroundColor: '#F6F6F7' },
-  topBar: { position: 'absolute', top: 12, left: 14, right: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  mapPill: { flex: 1, minHeight: 58, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.97)', borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', gap: 10, elevation: 5 },
-  changeButton: { minHeight: 44, borderRadius: 12, paddingHorizontal: 10, justifyContent: 'center', backgroundColor: '#EAF1FF' },
-  changeButtonText: { color: '#1769D2', fontSize: 11, fontWeight: '800' },
-  brandDot: { width: 13, height: 13, borderRadius: 7, backgroundColor: '#4285F4' },
-  mapPillTitle: { color: '#111827', fontSize: 15, fontWeight: '700' },
-  mapPillSubtitle: { color: '#64748B', fontSize: 11, marginTop: 2 },
-  mapInfoRow: { position: 'absolute', top: 84, left: 14, right: 14, flexDirection: 'row', gap: 8 },
-  infoPill: { minHeight: 36, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.97)', borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8, elevation: 4 },
-  infoPillText: { color: '#111827', fontSize: 11, fontWeight: '700' },
-  infoPillMuted: { color: '#64748B', fontSize: 11, fontWeight: '700' },
-  sectionCard: { borderRadius: 18, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', padding: 16, marginBottom: 12 },
+  sectionCard: { borderRadius: 18, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', padding: 12, marginBottom: 0 },
   sectionTitle: { color: '#111827', fontSize: 13, fontWeight: '700', marginBottom: 12 },
-  rosterRows: { gap: 8 },
   rosterCard: { minHeight: 68, borderRadius: 14, borderWidth: 1, borderColor: '#DCE3EC', backgroundColor: '#F8FAFD', padding: 10, flexDirection: 'row', alignItems: 'center', gap: 10 },
   rosterCardSelected: { backgroundColor: '#EAF1FF', borderColor: '#9CBDF8' },
   rosterCardPressed: { opacity: 0.82 },
@@ -598,7 +653,7 @@ const styles = StyleSheet.create({
   rosterStateLive: { backgroundColor: '#E6F7EF' },
   rosterStateHistory: { backgroundColor: '#EEF2F7' },
   rosterStateOffline: { backgroundColor: '#FDECEC' },
-  rosterStateText: { fontSize: 9, fontWeight: '700' },
+  rosterStateText: { fontSize: 10, fontWeight: '600' },
   rosterStateTextLive: { color: '#16794D' },
   rosterStateTextHistory: { color: '#526176' },
   rosterStateTextOffline: { color: '#B42318' },
@@ -607,15 +662,15 @@ const styles = StyleSheet.create({
   rosterEmptyTitle: { color: '#111827', fontSize: 12, fontWeight: '800' },
   rosterEmptyBody: { color: '#64748B', fontSize: 10, lineHeight: 15, marginTop: 4 },
   calendarHeader: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
-  calendarArrow: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EEF4FF', borderWidth: 1, borderColor: '#D6E4FF' },
+  calendarArrow: { width: 44, height: 44, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EEF4FF', borderWidth: 1, borderColor: '#D6E4FF' },
   calendarHeadingWrap: { flex: 1, alignItems: 'center' },
   calendarHeading: { color: '#111827', fontSize: 14, fontWeight: '700' },
   calendarSubheading: { color: '#64748B', fontSize: 9, marginTop: 2 },
   weekdayRow: { flexDirection: 'row', marginBottom: 4 },
   weekdayLabel: { width: '14.285%', textAlign: 'center', color: '#94A3B8', fontSize: 9, fontWeight: '700' },
   calendarGrid: { flexDirection: 'row', flexWrap: 'wrap' },
-  calendarDay: { width: '14.285%', height: 42, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
-  calendarDaySelected: { backgroundColor: '#1769D2' },
+  calendarDay: { width: '14.285%', minHeight: 44, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  calendarDaySelected: { backgroundColor: '#116B54' },
   calendarDayPressed: { opacity: 0.72 },
   calendarDayNumber: { color: '#24344D', fontSize: 11, fontWeight: '800' },
   calendarDayNumberSelected: { color: '#FFFFFF' },
@@ -629,16 +684,6 @@ const styles = StyleSheet.create({
   selectedDayLabel: { color: '#64748B', fontSize: 8, fontWeight: '800', textTransform: 'uppercase' },
   selectedDayValue: { color: '#152238', fontSize: 11, fontWeight: '700', marginTop: 3 },
   calendarEmptyText: { color: '#64748B', fontSize: 10, lineHeight: 15, textAlign: 'center', marginTop: 12, paddingVertical: 8 },
-  activityHeader: { borderLeftWidth: 3, borderLeftColor: '#1769D2', paddingLeft: 11, marginBottom: 14 },
-  activityHeaderTitle: { color: '#111827', fontSize: 13, fontWeight: '700' },
-  activityHeaderDetail: { color: '#64748B', fontSize: 10, lineHeight: 15, marginTop: 3 },
-  dayScopeBanner: { minHeight: 54, flexDirection: 'row', alignItems: 'flex-start', gap: 9, borderRadius: 13, borderWidth: 1, borderColor: '#CFE2FF', backgroundColor: '#F2F7FF', paddingHorizontal: 11, paddingVertical: 9, marginBottom: 14 },
-  dayScopeDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#1769D2', marginTop: 3 },
-  dayScopeTitle: { color: '#173A70', fontSize: 10, fontWeight: '700' },
-  dayScopeDetail: { color: '#60728D', fontSize: 9, lineHeight: 13, marginTop: 2 },
-  activityTitle: { color: '#475569', fontSize: 10, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.55, marginBottom: 8 },
-  activityTimeline: { borderRadius: 14, borderWidth: 1, borderColor: '#DCE3EC', backgroundColor: '#F8FAFD', paddingHorizontal: 12, paddingVertical: 4 },
-  activityEmpty: { color: '#64748B', fontSize: 10, lineHeight: 15, paddingVertical: 12 },
   activityRow: { minHeight: 66, flexDirection: 'row', gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#E7ECF3' },
   activityMarker: { width: 10, height: 10, borderRadius: 5, marginTop: 4 },
   activityMarkerMove: { backgroundColor: '#1769D2' },
@@ -651,8 +696,8 @@ const styles = StyleSheet.create({
   kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
   kpiCard: { width: '48%', minHeight: 68, borderRadius: 14, backgroundColor: '#F8FAFD', borderWidth: 1, borderColor: '#DCE3EC', paddingHorizontal: 11, paddingVertical: 10, justifyContent: 'center' },
   kpiCardWarning: { backgroundColor: '#FFF8E8', borderColor: '#F2D79C' },
-  kpiLabel: { color: '#64748B', fontSize: 9, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.55 },
-  kpiValue: { color: '#111827', fontSize: 15, fontWeight: '700', marginTop: 5 },
+  kpiLabel: { color: '#64748B', fontSize: 11, fontWeight: '500' },
+  kpiValue: { color: '#111827', fontSize: 17, fontWeight: '700', marginTop: 4 },
   kpiValueWarning: { color: '#9A6200' },
   kpiNote: { color: '#64748B', fontSize: 10, lineHeight: 15, marginTop: 10 },
   healthRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
@@ -665,20 +710,19 @@ const styles = StyleSheet.create({
   healthValueReady: { color: '#16794D' },
   healthValueWarning: { color: '#9A6200' },
   healthValueDanger: { color: '#B42318' },
-  noteText: { color: '#64748B', fontSize: 11, lineHeight: 17, marginHorizontal: 16 },
+  noteText: { color: '#64748B', fontSize: 11, lineHeight: 17, marginHorizontal: 0 },
   pickerScreen: { flex: 1, backgroundColor: '#F6F6F7', paddingHorizontal: 18 },
-  pickerHeader: { paddingTop: 88, paddingBottom: 20, position: 'relative' },
-  pickerMenuButton: { position: 'absolute', top: 28, left: 0, width: 46, height: 46, borderRadius: 23, justifyContent: 'center', alignItems: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#DCE3EC', elevation: 3 },
+  pickerHeader: { paddingTop: 12, paddingBottom: 14, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  pickerMenuButton: { width: 44, height: 44, borderRadius: 10, justifyContent: 'center', alignItems: 'center' },
   pickerMenuButtonPressed: { opacity: 0.82 },
-  pickerIcon: { display: 'none' },
-  pickerIconText: { color: '#FFFFFF', fontSize: 23, fontWeight: '700' },
-  pickerTitle: { color: '#10233F', fontSize: 24, fontWeight: '700' },
-  pickerSubtitle: { color: '#64748B', fontSize: 13, lineHeight: 19, marginTop: 6 },
+  pickerTitle: { color: '#10233F', fontSize: 20, fontWeight: '700' },
+  pickerSubtitle: { color: '#64748B', fontSize: 12, lineHeight: 17, marginTop: 3 },
   pickerStatusRow: { minHeight: 46, borderRadius: 14, borderWidth: 1, borderColor: '#DCE3EC', backgroundColor: '#FFFFFF', paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
   pickerStatusText: { flex: 1, color: '#475569', fontSize: 11, fontWeight: '700' },
-  pickerRefresh: { minHeight: 30, justifyContent: 'center', paddingHorizontal: 9 },
+  pickerRefresh: { minHeight: 44, minWidth: 44, justifyContent: 'center', paddingHorizontal: 9 },
   pickerRefreshText: { color: '#1769D2', fontSize: 11, fontWeight: '800' },
   employeeSearch: { minHeight: 48, marginTop: 12, paddingHorizontal: 12, borderWidth: 1, borderColor: '#DCE3EC', borderRadius: 8, backgroundColor: '#FFFFFF', color: '#152238', fontSize: 16 },
-  pickerList: { paddingTop: 14, paddingBottom: 32, gap: 8 },
+  employeeList: { flex: 1, marginTop: 8 },
+  pickerList: { paddingBottom: 32, gap: 8 },
   loader: { marginTop: 32 }
 });

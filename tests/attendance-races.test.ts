@@ -40,10 +40,10 @@ async function harness() {
   const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
   const address = server.address(); assert(address && typeof address !== "string");
   return { rows, broadcasts, valid: () => { valid = true; }, fail: () => { fail = true; },
-    post: (type: string, requestId: string) => fetch("http://127.0.0.1:" + address.port + "/api/attendance/" + type, {
+    post: (type: string, requestId: string, extra: Record<string,unknown> = {}) => fetch("http://127.0.0.1:" + address.port + "/api/attendance/" + type, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
         userId: "51", deviceId: "device", requestId, latitude: 23, longitude: 72, biometricVerified: true,
-        locationAccuracyMeters: 10, locationSampleCount: 3, capturedAtClient: new Date().toISOString(),
+        locationAccuracyMeters: 10, locationSampleCount: 3, capturedAtClient: new Date().toISOString(), ...extra,
       }),
     }),
     close: () => { server.closeAllConnections(); server.close(); },
@@ -83,4 +83,19 @@ test("retry after identity transition returns the original record without writin
     assert.equal((await result.json()).id, id);
     assert.equal(h.rows.length, 2);
   } finally { h.close(); }
+});
+
+test('manual checkout rejects a stale shift binding and unbound evidence predating the new shift',async()=>{
+  const h=await harness();
+  try {
+    const stale=await h.post('checkout','stale',{activeAttendanceId:'another-shift'});
+    assert.equal(stale.status,409);assert.equal((await stale.json()).code,'ATTENDANCE_CHANGED');assert.equal(h.rows.length,1);
+    assert.equal((await h.post('checkout','legacy',{capturedAtClient:new Date(Date.parse(h.rows[0].timestamp)-1000).toISOString()})).status,400);
+    assert.equal(h.rows.length,1);
+    assert.equal((await h.post('checkout','valid-close',{activeAttendanceId:'old-in'})).status,201);
+    assert.equal(h.rows.length,2);
+    h.rows.push({...h.rows[0],id:'new-shift'});
+    assert.equal((await h.post('checkout','valid-close',{activeAttendanceId:'old-in'})).status,200);
+    assert.equal(h.rows.length,3,'committed retry returns its receipt without closing a later shift');
+  }finally{h.close();}
 });

@@ -2,7 +2,7 @@
 
 Status: **in progress; not release-ready or production-verified**. Work is confined to D:\Enterprise-Suite-Pro. No push, deployment, production database change, APK installation, data clearing, permission change, force-stop, or reboot performed.
 
-Latest continuation: **Stage 9 (2 December 2026)** fixes further historical identity paths, real MySQL business-flow failures, dashboard publication races, redundant roster loading, and simplifies the dashboard. The current count remains **27 source-covered items and 13 open items out of 40 defined work items**, mapped to the original request in [the progress ledger](FIELD_FORCE_PROGRESS.md). Fixes within a bundle do not close its remaining requirements. All nine broad product areas still need end-to-end release evidence. Earlier stage counts and open lists are historical snapshots; use Stage 9 and the ledger for current priorities.
+Latest continuation: **Stage 34 (3 December 2026)** makes batch acknowledgements strict/atomic, isolates current shift receipts and retains bounded local point-upload evidence with an employee view. **111 specific source fixes; 27 source-covered / 13 open broad items out of 40.** Use the [progress ledger](FIELD_FORCE_PROGRESS.md) and [specific fix ledger](FIELD_FORCE_FIX_LEDGER.md) for current status. Earlier stage snapshots are historical; none establishes production readiness.
 
 ## Repository and baseline
 
@@ -965,3 +965,1008 @@ The generated loopback Docker MySQL 8 run passed **53/53 groups** (45 previously
 `lff_account_controls` and `lff_account_action_audit` are additive InnoDB tables, initialized before business transactions. No historical ID/source/attendance row is deleted. Existing attendance audit columns are ensured before the transaction. Production migration was **not** run. Rollout requires DDL permission checks, a representative schema copy, backup and coordinated replacement of old servers: old code does not understand disable markers and must not serve alongside or replace the new code after deactivation actions occur. Do not drop the control/audit tables during rollback. Existing sessions without a matching device/token hash will need sign-in again. Legacy clients may omit requestId and remain API-compatible, but separate legacy reset requests cannot share replay protection; the updated client supplies it. A dedicated account-reactivation workflow is not supplied by Save Access.
 
 Final regression: **243/243 pass**, zero skips/failures (`stage16-tests.txt`). Typecheck passes (`stage16-typecheck.txt`). Whole-tree lint: **0 errors / 52 warnings**, down from 54 (`stage16-lint.txt`). Backend compilation passes at **547.9 KiB**, versus 548.1 KiB in Stage 15 (`stage16-server-build.txt`); this is not APK size. Whitespace check exits successfully with existing CRLF conversion warnings (`stage16-whitespace.txt`). An initial screen-harness failure came from Windows line endings; normalizing CRLF in the harness fixed it without disabling assertions. Real-phone visual/text-scale checks, native tracking gap correlation, production-like load and deployed-schema acceptance remain outstanding. Existing broad open IDs remain 03, 08, 19, 22, 23, 26, 32, 33, 35, 36, 38, 39 and 40.
+
+## Stage 17 — reported Account error and tracking restoration warnings (2 December 2026)
+
+### Account rendering — confirmed cause
+
+After the user reopened Account & Access, the phone's LogBox displayed **“Encountered two children with the same key”**. Both adjacent panels in `app/(tabs)/account.tsx` used the identical user/workspace key introduced in earlier UI work. The blank terminal errors were React key warnings. They did not establish that EmployeeAccessPanel's API request itself crashed.
+
+The panels now use distinct `workspace:` and `access:` key prefixes. Keys remain stable when refreshToken changes, preserving drafts, and change on account/workspace changes, preventing old-scope state reuse. A regression executes the real Account JSX and checks uniqueness, refresh stability and workspace reset.
+
+Additional snapshot validation rejects malformed/non-array remote data and duplicate registration/workspace IDs before committing panel state. Tests preserve the previous roster and unsaved edits. Malformed server data is a separately reproduced defensive case, **not** the observed cause of this user's warning.
+
+### Tracking reconciliation — corrections and evidence limits
+
+The restoration catch converted all server/network failures into the same connectivity message and considered cached offline continuation even after a definitive authentication/access/identity rejection. Field transport now preserves HTTP status in a typed error. Restoration stores one bounded, non-identifying reason code and shows distinct guidance for 401, 403, 404, 409 and server failures without exposing response bodies, credentials or employee identity. Definitive rejection stops the native producer and retains the local session/queue. Transient failures retain the existing strictly bound same-owner offline continuation rules.
+
+When attendance is explicitly checked out, local checked-in state is false and no active local segment exists, reconciliation returns stopped without calling restoration. Expo Go with tracking to restore reports its unsupported background runtime before a misleading server error. It does not start capture or erase points. Successful server proof clears the reason code. Capture frequency, manual/geofence checkout and historical queue evidence remain unchanged.
+
+Official boundary: [Expo Location documentation](https://docs.expo.dev/versions/latest/sdk/location/) states that Android foreground/background services are unavailable in Expo Go and background location requires a development build. Expo preview can validate Account rendering but cannot certify the Android background tracking matrix.
+
+Unauthenticated GET checks from this workstation to both configured public services' restoration/policy/attendance-status paths timed out at 15 seconds. Buffered phone logs also contained a prior 35-second backend timeout. This does **not** establish server outage versus network reachability, cold start, endpoint rollout or session configuration. No authenticated business action, production mutation or deployment was attempted. Backend restoration availability remains unverified.
+
+### Verification and phone boundary
+
+Targeted screen/transport/native-orchestration adapters: **50/50 pass**. Full regression: **250/250 pass**, zero skipped/failing tests (`stage17-tests.txt`). Typecheck passes (`stage17-typecheck.txt`). No SQL/backend implementation changed; Stage 16's 53 isolated MySQL groups remain the latest MySQL evidence.
+
+ADB confirmed the connected OPPO CPH2823 running Expo Go, not the installed `com.luminafieldforce` APK. The duplicate-key LogBox was observed directly. A read-only Hermes check showed the phone still running the pre-fix Account implementation. A normal Expo JavaScript reload was requested through React Native DevSettings; it is not a force-stop, data clear, phone reboot or APK installation. The preview then had no debugging target and Expo reported ErrorActivity. Fresh loaded-screen acceptance is **not** claimed; preview reconnection remains needed. Early brief inspector attempts returned zero events because of a mismatched local origin: these are **not** evidence of an error-free app. The matching origin subsequently exposed the buffered warnings.
+
+Progress: **52 to 56 specific source fixes/improvements**, same **27 source-covered / 13 open** broad work items. Existing user changes and the user-owned `server/services/hgvh` deletion remain intact. No APK build/install, settings/permissions change, push or deployment occurred.
+
+Stage 17 final checks: whole-tree lint **0 errors / 52 warnings** (`stage17-lint.txt`); backend compilation **547.9 KiB** (`stage17-server-build.txt`). Final Metro discovery still reported zero preview targets. Next device step is reopening the Expo preview and checking the fixed keys in the loaded runtime. Real background tests remain deferred to a later authorized installed build.
+
+## Stage 18 — connected preview acceptance and restoration timeout recovery (2 December 2026)
+
+### Phone inspection
+
+ADB confirmed the authorized OPPO CPH2823 (Android 16/API 36), running Expo Go 58.0.5 (466). The local packages are Expo 58.0.21, React Native 0.88.1, React 19.3.0, expo-crypto 58.0.7 and expo-modules-core 58.0.28. The user subsequently reported that startup succeeded and requested inspection of the running app instead of continued investigation of the transient missing-ExpoCrypto error. Both connected Hermes runtimes reported ExpoCrypto present. No crypto shim, package replacement or native build was introduced. [Expo Crypto is included in Expo Go](https://docs.expo.dev/versions/v58.0.0/sdk/crypto/); the earlier missing-module cause is not established by its later recovery.
+
+The Account & Access screen was observed on the phone with the profile, workspace list and People & access section rendered. Read-only traversal of the active React fiber tree found **one `workspace:` key and one `access:` key**, confirming that the Stage 17 correction is actually mounted, rather than merely present on disk. Both inspector targets reported zero duplicate-key, missing-ExpoCrypto, ErrorBoundary and other console error events during the short observation windows. This is bounded screen acceptance, not proof of absence of all errors. An initial function-to-string probe returned false because Hermes function stringification did not expose implementation source; it was replaced with actual mounted-tree inspection, not treated as evidence of stale code.
+
+Tracking roster and historical route/timeline screens also rendered; no route coordinates or employee identities are copied into this report. Screenshots are private, ignored `.audit/2026-12-01/stage18-*.png` evidence. One attempted follow-up capture was black after the display went off and is not used as UX evidence. Read-only display checks reported 720x1570 pixels, density 320, font scale 1.0. Other text scales remain untested. Account's workspace block still occupies much of the first viewport; compact hierarchy and the full access-editor tap/save/reload flow remain UI acceptance work. No access, attendance or payroll record was changed during inspection.
+
+### Backend evidence and fixes
+
+Earlier unauthenticated requests to both configured restoration endpoints established TCP/TLS but returned no HTTP response within 20 seconds. Later both health checks returned 200, and restoration/attendance endpoints returned the expected unauthenticated 401. The latest primary checks were **health 200 in 0.437 seconds** and **restoration 401 in 0.282 seconds** from this workstation. These observations establish recovery of public reachability; they do not establish a cold start, database fault, authenticated restoration correctness or phone network latency. No production credentials or business mutations were used. A preliminary environment URL lookup was too broad and also printed public API-key fields to tool output; subsequent probes used explicit public endpoint URLs only. No key values are copied into the report.
+
+Confirmed source defects and corrections:
+
+| ID | Severity / evidence | Reproduction and cause | Correction / boundary |
+|---|---|---|---|
+| D057 | P1, confirmed transport fixture | First host stalls for the entire eight-second restoration budget, so a healthy secondary host is never attempted. Field transport also ignored the successful host already remembered by attendance reads. | Divide the remaining total deadline across remaining candidates, race both fetch and body read, and share the configured successful-host ordering. Removed configured hosts are excluded. Mutation requests without explicit retry permission remain single-host. |
+| D058 | P0, confirmed transport fixture | A 200 response containing malformed JSON became null; an otherwise plausible restoration object with missing `active` passed the old truthiness guard and could be interpreted as checkout. | Reject malformed transport bodies. Restoration additionally requires boolean policy, valid aliases including the requester, and explicit null or complete attendance with matching owner, workspace and valid timestamp. Retry an eligible host within the budget; never return incomplete proof. Unrelated endpoints retain their own validation responsibility. |
+| D059 | P0, confirmed route fixture | Restoration collapsed identity conflicts and stored account-disable rejections into HTTP 503, allowing the client to classify a definitive rejection as a temporary outage. | Return typed 409 identity conflict / 403 account disabled; retain 503 for infrastructure failures. Client regression verifies that definitive failures cannot authorize cached offline continuation. Account-disable checking still uses the same stored marker and lock. |
+
+Deterministic transport measurements: a stalled fetch or stalled body followed by a healthy second host resolves after **4,000 simulated milliseconds**, versus the former exhausted 8,000 ms budget without failover. Two stalled hosts still stop at 8,000 ms. A mutation with no retry permission still attempts only one host. These are controlled clock measurements, not observed cellular upload latency. Source queue data, timestamps, sampling frequency and Nominatim/Valhalla integration are unchanged.
+
+### Validation and remaining boundaries
+
+The initial nine targeted transport/host-preference/restoration/account-disable checks passed. A subsequent missing-attendance regression failed before the endpoint validator was added (`stage18-restoration-before.txt`); the final full regression is **258/258 pass**, zero failed or skipped (`stage18-tests.txt`). Isolated MySQL **53/53 groups pass**, `productionDatabaseUsed:false`, and the owned disposable container was removed. Backend compilation passes at **548.4 KiB**. Whole-tree lint passes with **0 errors / 52 existing warnings**. Final typecheck and changed-file lint after the last validation edit are recorded below when finished. No APK build/install, production migration, push, deployment, app-data erasure, force-stop, reboot or device setting/permission change occurred. USB forwarding and normal preview opening were used for the authorized reconnection.
+
+Broad open items are unchanged: native tracking across a real shift, known-movement gap classification, authenticated backend and notification delivery, identity/review/release and full UI/performance acceptance are still open. Expo preview does not verify Android background tracking; the [Expo Location runtime restrictions](https://docs.expo.dev/versions/latest/sdk/location/) still apply.
+
+### Read-only Render evidence after workspace confirmation
+
+The user confirmed APPALLA's workspace for the newly available Render connector. Both matching services are **Free web-service instances**, one instance each in Singapore. Both had successfully auto-deployed commit `bc61c9f2597dc98ffd5c972f31445e39d516ea51` at approximately 17:25 IST; these were existing deployments, not triggered by this work. The primary has no configured HTTP health path (default TCP health checking); the secondary uses `/api/health`. That local endpoint reports application/configuration availability and does not query MySQL, so its 200 response does not prove database readiness.
+
+Observed runtime logs show repeated starts without another deployment: the primary at 17:30, 17:54, 20:03 and 20:57 IST; the secondary at 17:30, 17:54, 18:43 and 20:04 IST. For matched start/listening entries, process startup to listening took approximately 2.2–4.5 seconds. Five-minute metrics contain four distinct instance IDs per service with gaps between samples. Available memory samples peaked at approximately 126.4 MiB primary / 123.8 MiB secondary against a 512 MiB limit; sampled CPU was low. These sparse samples do not rule out short spikes or prove uninterrupted availability. HTTP latency and instance-count metrics were empty, not zero. The queried events showed deployment/build success and no recorded server-failure event in the requested window.
+
+[Render's Free instance documentation](https://render.com/docs/free) states that idle services spin down after 15 minutes and waking typically takes about a minute, and advises against Free instances for production. The observed repeated starts and gaps are **consistent with idle spin-down/wake-up and make it a likely timeout contributor**, but no specific spin-down event or complete request trace established every timeout's cause. Two sleeping fallback services cannot provide always-on availability merely because the client retries. In-process reminder/payroll/receipt workers also cannot execute while the instance is asleep. This is a concrete release blocker within existing items 19/23/35/39, not a newly solved item. No keep-alive workaround, paid-plan change or service mutation was made.
+
+A log at 21:11:47 IST reported an attendance-shift scheduler tick failure with `ECONNRESET`. Source catches the failure and releases its running guard for a later scheduled tick; this single log does not identify the remote connection failure's cause or prove subsequent delivery. Error-level-only log queries returned no entries, while a plain-text search found this console warning labelled `info` by the provider, so empty error-level results are not evidence of error-free execution. No raw logs, credentials, routes or employee records are copied into this report.
+
+Release follow-up: approve an always-on hosting/scheduling configuration, align HTTP readiness checks with the intended dependency policy, investigate scheduler connection resets and verify worker retry/delivery on that deployment. [Render health-check behavior](https://render.com/docs/health-checks) and [deployment behavior](https://render.com/docs/deploys) were checked against current official documentation. Remote work in this stage remained read-only.
+
+Progress: **56 to 59 specific source fixes/improvements (+3)**; **27 source-covered / 13 open** broad items. Account rendering now has bounded physical-preview acceptance, but this does not close the full UI or native tracking matrix.
+
+Final Stage 18 validation: typecheck passes after the restoration validator edit (`stage18-typecheck.txt`); lint of all newly changed transport/test files passes with zero warnings (`stage18-changed-lint.txt`). Combined with the preceding whole-tree lint, the existing 52-warning baseline is unchanged. `git diff --check` passes. The backend and MySQL sources did not change after their successful compilation/integration runs.
+
+## Stage 19 — simpler access/tracking UI and bounded foreground work (2 December 2026)
+
+### Confirmed defects and changes
+
+| ID | Evidence and cause | Change / boundary |
+|---|---|---|
+| D060 | Actual hook regression: the initial employee picker automatically selected a user and requested a daily route, monthly availability and map-provider health even though none was visible. Every picker poll could repeat hidden daily history work. Reading `latest` also copied/reversed the entire route array on each render. | Admin starts in directory-only mode; selecting a person explicitly enables history. Returning to the picker invalidates delayed results and stops additional route/calendar/provider work. Roster health polling continues. Latest-point lookup scans backward without copying. Existing pagination, incremental refresh and saved evidence stay intact. Admin requests now also prefer the configured backend already proven by attendance reads. |
+| D061 | Phone screenshots: expanded workspace rows, a separate refresh row, recovery controls, empty-registration card and multi-line technical account IDs pushed ordinary access editing far down the page. | Workspace count/header expands the list on demand; draft/forms remain mounted independently. Compact Account header and People refresh action, inline empty state, shorter employee summaries, and advanced recovery below the list. Account ID remains selectable inside the editor. Existing roles, selected workspace chips, policies, Save Access, resets, deactivation and office assignment capabilities remain. |
+| D062 | Phone screenshot: tall menu/header padding consumed route-list space; initial list row was partly obscured. Normal checked-out roster members displayed red offline badges. | Compact aligned menu/title, explicitly bounded FlatList and search spacing, 44-point Refresh target, neutral "Not checked in" / policy-off states, and removal of empty GPS/battery placeholders for roster-only users. Genuine active tracking failures retain warning treatment. No system font/display scale was changed. |
+| D063 | Actual hook regression failed: one invalid `captured_at`/heartbeat timestamp caused `toISOString()` to throw, failing the whole assigned roster. | Validate timestamps before ISO conversion. Retain the affected user with an explicit unverified-timestamp runtime warning and absent health timestamps; keep other users usable. Missing normal timestamps still represent waiting/no-data. This fixture reproduces a robustness defect, not the established cause of employees' hours-long GPS gaps. |
+| D064 | Source showed an always-running screen clock plus individual activity-row timers; currentTime rebuilt the halt array every 30 seconds. A real-component fixture further proved that fresh default empty arrays invalidated the full WebView payload on every unchanged parent render. | One visible-screen clock drives age/duration labels and stops on blur/background/disposal. Activity rows share it. Ongoing map halts derive duration from original timestamps; map list defaults are stable constants. These changes preserve geometry/payload between real data updates. This clock is display-only, never a background GPS mechanism. |
+| D065 | Two actual-component regressions failed: unloaded/error metrics labelled any non-null employee "Live" and "Active", and showed current GPS under a selected historical date. | Last GPS now shows actual age or Not received; tracking reflects attendance, policy and runtime warning/status. Speed is labelled Last speed, and non-finite values are absent. Historical loading/error placeholders show no current-day metric cards. This is source/fixture acceptance; no live outage was induced on the phone. |
+
+### Reproduction and measurable checks
+
+Before D060, the new directory-mode tests failed (**9 passed / 2 failed**); after the change the history tests passed. Before D063, the invalid-timestamp regression failed (**11 passed / 1 failed**). These failure artifacts are `stage19-history-before.txt` and `stage19-clock-before.txt` (the latter refers to malformed device timestamps, not the display timer).
+
+The actual hook fixture measures initial request work including map-provider health: **5 eager requests to 2 directory requests (60% fewer)**. Subsequent picker refresh uses the cached roster and fetches the tracking directory, with zero daily/calendar/provider requests until selection. Selection requests only that person's history; returning to the picker prevents a late response from publishing or restarting hidden history. These are operation counts, not phone network latency or battery measurements.
+
+The route fixture contains 50,001 points. Two latest-point reads use zero full-array iterator visits instead of copying 100,002 point references through the old spread/reverse expression; source now checks from the last point backward without an extra array. The display-clock fixture verifies one timer while focused/active, zero when hidden/backgrounded/disposed, and no duplicate timer after repeated active events. Existing tests preserve drafts across workspace collapse, reject stale workspace/identity responses, and retain pagination/offline queue behavior.
+
+Final review reproduced both misleading metric-preview cases before fixing them (`stage19-preview-before.txt`, 0/2 pass before). Lint also caught a synchronous state update in the newly added scope-reset effect; it was moved into the existing scheduled reset callback, without disabling the rule or changing the reset semantics. Final check results below supersede these deliberate failing reproduction/intermediate artifacts.
+
+The actual RouteMap fixture uses dependency-aware memoization and a WebView transport adapter. Before stable empty defaults, an initial render plus five unchanged parent renders sent **6 full map-state messages**. After the fix, the same sequence sends **1**, and adding a real GPS point sends the second message with its new position. This is measured JavaScript bridge/message work, not a phone frame-rate benchmark. The before artifact is `stage19-map-before.txt`; the final affected suite contains **32 passing tests**.
+
+### Physical preview and UX acceptance
+
+ADB remained connected to the same OPPO/Expo Go preview. Account screenshots show the collapsed workspace count, compact summaries and expanded employee editor with selected-role/workspace controls. No live access/attendance/payroll mutation was submitted. One intended workspace-header tap occurred after the visible screen changed and opened an employee editor instead; no switch or Save action was invoked. Workspace expand/collapse and draft preservation are therefore claimed from the actual component harness, not as a fully observed phone tap sequence.
+
+After the user explicitly opened Team Tracking, the phone screenshot shows the compact header, search and a fully visible first employee row. Seven roster entries fit in the observed viewport; the previous screenshot had a taller header and a partially obscured row. This is an observed layout improvement, not proof of general responsiveness. Screenshot evidence is private/ignored under `.audit/2026-12-01/stage19-*.png`; no employee identities or movement coordinates are copied here. A bounded runtime inspection reported no duplicate-key, missing-crypto, ErrorBoundary or other console errors during its observation window. It is not a whole-session crash guarantee.
+
+Font scale 1.0 is the previously read device baseline. Larger text scales, keyboard/back behavior across all screens, real production APK frame/memory/battery performance and full-shift tracking remain open. GPS capture frequency, original queue timestamps, attendance semantics, Nominatim and Valhalla code were not changed.
+
+### Validation
+
+Whole regression suite: **264/264 pass**, no skipped/failing tests. After the final UI/health-request edits, the affected hook/screen/clock suite was rerun; its results and final typecheck/lint are recorded below. Backend/MySQL sources are unchanged in this stage; Stage 18 remains the integration baseline at 53/53 isolated groups. No APK build/install, production database mutation, push or deploy occurred.
+
+Stage 19 final reconciliation (3 December 2026): **267/267 whole-suite tests pass**, **32/32 affected tests pass**, final typecheck and changed-file lint pass with no output/errors (`stage19-final-lint.txt`). The earlier whole-tree lint identified one new effect-state error, which was fixed and rechecked, plus 52 existing warnings elsewhere. Backend compilation passes at 548.4 KiB. Counts: **65 specific source fixes (+6)**, **27 source-covered / 13 open**. No broader native/production acceptance is implied.
+
+## Stage 20 — Today/history rollover reconciliation (3 December 2026)
+
+**D066, P1, confirmed by actual-hook regressions:** `useLiveRoute` retained its initially selected day indefinitely. When the app stayed open across midnight, the view previously selected as Today kept requesting the old date. A month/year boundary also left the calendar on the previous month. The refreshed directory could contain current device health while the day data remained yesterday's. This is a display/selection defect, not a demonstrated native capture gap.
+
+The hook now tracks whether the date selection follows Today or is explicit history. A visible foreground refresh/resume compares the selected day with the existing IST date resolver. On rollover, it invalidates the old request generation, updates day/month, clears old day metrics/route and date-specific caches, and requests the new day. No JavaScript midnight timer is needed. An explicitly selected historical day stays pinned, including a tap that keeps yesterday selected before the next refresh. Choosing Today or another employee resumes following the current day. Directory-only mode still does not download hidden routes, calendars or provider health.
+
+Five new regressions cover month/year rollover and cleared metrics, explicit history and reselecting Today, a late old-day response, explicitly retaining yesterday, and background-to-foreground rollover without background requests. The first four tests produced **3 failures before the fix** (`stage20-before.txt`, 14/17 passed) and then **17/17 passed**. The final background-resume case is included in the full-suite run recorded below.
+
+No attendance, shift-cutoff/payroll, GPS capture, timestamp storage or server policy semantics changed. This was tested with controlled dates in the hook harness; the phone clock/timezone was not changed, and no actual midnight phone session is claimed. Full-shift/native validation remains open. ADB still detects the same connected phone. No APK build/install, push, deploy or production database mutation occurred.
+
+Final Stage 20 validation: **272/272 whole-suite tests pass**, with zero failures or skipped tests (`stage20-tests.txt`). Typecheck passes (`stage20-typecheck.txt`); lint of the changed hook and regression file passes with exit code 0 and no warnings. `git diff --check` passes (Git reports only line-ending normalization notices). The 52 existing whole-tree lint warnings remain debt; no new full-tree lint run is claimed for this stage. Backend code is unchanged; the latest compilation is the Stage 19 548.4 KiB result, and the latest MySQL integration baseline remains Stage 18's 53/53 isolated groups. Counts: **66 specific source fixes (+1 this stage; +7 across Stages 19–20), 27 source-covered / 13 open** broad items. Source coverage is not production verification.
+
+## Stage 21 — employee route detail UX and honest refresh state (3 December 2026)
+
+Repository root and dirty status were rechecked before editing; work stayed in `D:\Enterprise-Suite-Pro`. ADB detects the same authorized phone, with Expo Go foregrounded. Existing uncommitted edits were retained. No native capture policy, attendance record, backend data, schema or deployment was changed.
+
+| ID / priority | Confirmed evidence and reproduction | Fix and verification boundary |
+|---|---|---|
+| D067 / P1 | Select employee A, remove A from the fresh assigned directory/roster, then refresh. The hook's fallback selected B and downloaded B's history automatically. The new regression failed before the fix (18/19 passed). | Clear A's route, attendance, totals and date caches; return to the roster with an explicit selection-loss message. Do not fetch B until explicitly selected. Tests also cover an empty roster, the same ID in a different workspace, later selection/recovery and late old-history replies. This does not recover missing identity evidence or certify every provisioning path. |
+| D068 / P2 | Phone screenshot shows employee name repeated in large map/sheet headers and a calendar occupying the first detail area, with attendance and useful totals below it. The timeline eagerly mapped every activity; the gap list permanently displayed only the first five. | Compact name/back/refresh header; Today/Yesterday/Date controls; map and a distance/moving/stops summary; attendance and GPS coverage before secondary detail. Calendar opens on demand. Current device diagnostics are explicitly separate from historical day evidence and collapse by default. Timeline starts with 20 entries, then adds 20 per request; all entries remain reachable. Gaps show an explicit remaining count and additional batches. Empty GPS evidence uses dashes, not a zero-movement conclusion. Times use IST consistently with the selected-day API. |
+| D069 / P1 | Device status and server-supplied age fields were stored at the last successful directory response. During failed refresh, the screen clock updated some text but cached Live/healthy status could remain unchanged. | Recompute detail, roster and fallback-preview status from original timestamps on the existing visible-only clock. Device health is distinct from selected-day totals and request connectivity. Admin tracking OFF takes precedence over Reporting. This improves truthful detection in the UI, not native callback continuity. |
+
+### UI and performance evidence
+
+Before/after screenshots are private, ignored evidence under `.audit/2026-12-01/stage21-*.png`; they contain employee details and are not published. On the phone, the compact collapsed screen displays the employee once, quick dates, the map and three summary metrics without first opening the calendar. After the user's explicit ready reply, More details expanded and the Date control opened the monthly calendar; a Yesterday control was also invoked without a business-data mutation. A notification briefly overlapped one screenshot; no notification content or unrelated app was opened. Earlier snapshots changed employee while the user was navigating, so those are not treated as controlled interaction acceptance.
+
+The actual JSX fixture constructs 20 activity rows initially for 101 activities, compared with the previous unbounded `activity.map`; successive requests expose all 101. Collapsed diagnostics do not mount their children. A 16-gap fixture starts at five and exposes all 16 through two additional requests. These are construction/mount counts, not frame-rate, startup-time or battery results. The map still receives captured route geometry and gap segmentation; movement sampling frequency was not reduced. Nominatim/Valhalla remain intact.
+
+The shared sheet supports an optional controlled expansion state for the date selector, retains existing uncontrolled behavior, and caps its height to the actual map container. Tests cover expansion/collapse and a smaller available height. Physical rotation, larger system text, Android hardware Back, complete visit-navigation acceptance and native full-shift tests remain open. Expo preview does not verify installed-APK background tracking.
+
+Counts: **69 specific source fixes (+3 this stage), 27 source-covered / 13 broad items open**. Items 03/08/22/38/40 still require native/device evidence; UI/performance bundles 32/33 remain open. No APK build/install, production database mutation, push or deploy occurred.
+
+Final verification: **286/286 whole-suite tests pass**, zero skipped/failing; **34/34 final affected tests pass** after the last UI wiring edits. Typecheck passes. Whole-tree lint completes with **0 errors / 52 existing warnings**; final lint of the last edited screen/test passes with no warnings. `git diff --check` passes with line-ending notices only. Typecheck caught an intermediate misplaced sheet-height prop on RouteMap; it was moved to BottomSheet and the actual JSX fixture now checks that wiring. No rule was disabled and no test was skipped. Backend/SQL did not change in Stage 21, so the existing Stage 19 compilation and Stage 18 isolated-MySQL results remain historical baselines, not new executions.
+
+The short Hermes inspection reported zero duplicate-key, crypto, ErrorBoundary, tracking-reconciliation or other console errors during its window. Read-only `dumpsys meminfo` reported Expo Go TOTAL PSS 504,733 KB, RSS 418,164 KB and swap PSS 214,989 KB, with four activities in that host process. This is a single development-host snapshot, not this screen's retained memory, a release-APK measurement or a before/after improvement. Battery drain, frame times and startup latency remain unmeasured. Evidence: `stage21-tests.txt`, `stage21-final-targeted.txt`, `stage21-typecheck.txt`, `stage21-lint.txt`, `stage21-final-lint.txt`, `stage21-runtime.txt`, and `stage21-device-metrics.txt` in the ignored audit directory.
+
+## Stage 22 — bounded history reads, access rejection and Android Back (3 December 2026)
+
+Work stayed in the verified repository; existing dirty changes were preserved. No repository AGENTS.md was found. ADB again detected the authorized phone. This stage changes admin read/presentation paths only: no GPS sampling, local employee queue, attendance/payroll mutation, backend/schema, native package, permissions or deployment changes.
+
+| ID / severity | Evidence and reproduction | Change / boundary |
+|---|---|---|
+| D070 / P1 | `useLiveRoute` used only `bases[0]`, although other field API reads already supported configured fallback hosts. Its local fetch helper also discarded HTTP status required to distinguish access rejection. | New GET-only history reader uses one total deadline including body parsing, reserves time for each remaining configured host, and reuses a successful host for later requests within that refresh. It rejects foreign URL prefixes before attaching credentials, retains history-cursor error codes and does not retry deterministic 4xx responses. Network/408/429/5xx/invalid JSON may fall back. Production outage recovery has not been induced or verified. |
+| D071 / P1 | With an already loaded route, inject 401/403 into daily, calendar or roster refresh. Prior cache remained visible; the roster catch could mask a denial with cached members. Three new regressions failed before the fix (21/24 passed). | Explicit session/access rejection clears route, attendance, totals, roster and day/month caches, invalidates pending sibling publications and returns an actionable roster error. Missing token takes the same path before authenticated history requests. Transient outages retain last-loaded evidence with warnings. Native local points are untouched. This is not a full authorization or provisioning audit. |
+| D072 / P1 | A successful HTTP response with missing/non-array days, null rows, malformed availability or object-valued summary fields could replace usable state and later break calendar rendering. The new malformed-calendar test failed before validation. | Validate presentation shape before caching/publishing. Preserve the old calendar with an explicit invalid-response warning; daily route loading remains independent. Optional legacy summary fields remain compatible. No malformed body is interpreted as an empty day. |
+| D073 / P2 | Detail/calendar expansion are local state rather than navigator screens; no focused Android Back handler existed. The screen regression failed before adding the handler. | Focus-scoped Back first closes the calendar, then collapses details, then returns to the roster. Remove the handler on blur; leave normal navigation untouched on the roster. No new dependency. |
+
+### Measurements, device evidence and design boundaries
+
+The transport clock fixture gives a stalled first fetch or stalled response body **4,000 ms of an 8,000 ms total budget**, then succeeds on the healthy fixture fallback; two stalled hosts stop at 8,000 ms. Earlier admin reads could not reach the second host at all. These are deterministic transport measurements, not real internet latency. Directory/calendar/day integration uses the actual hook and reader with fake configured hosts. Cursor consistency and late-selection guards remain in the existing history loader. Host preference in this reader lasts only for the current refresh; the shared attendance preference still supplies initial host order. Always-on hosting and scheduler availability remain release dependencies.
+
+After the user replied ready, the phone was observed on an employee detail screen in Expo Go. Date opened the calendar. Three separate ADB Back key events were captured: calendar closed with details still expanded; details collapsed with the map visible; then Team Tracking roster appeared. This verifies that preview navigation sequence on the connected phone, not every predictive-back gesture/OS variant, text scale or installed production APK. Private screenshots are `stage22-phone-before.png`, `stage22-calendar.png`, and `stage22-back1.png` through `stage22-back3.png` in the ignored audit directory. No attendance/access record was saved.
+
+Implementation follows the current official [Expo focus lifecycle](https://docs.expo.dev/router/reference/focus-handling/) for subscription cleanup and [React Native BackHandler](https://reactnative.dev/docs/backhandler) for consumed events and listener removal. Modal-specific behavior and other navigator screens remain outside this bounded check.
+
+Counts: **73 specific source fixes (+4), 27 source-covered / 13 broad open**. The hours-long native GPS gap cause, historical diagnostics, complete device/performance matrix and production deployment acceptance remain unresolved. No APK build/install, push, deploy or production database change occurred.
+
+Final Stage 22 checks: **298/298 whole-suite tests pass**, with zero failures/skips (`stage22-tests.txt`); typecheck and lint of every changed Stage 22 source/test pass with no warnings (`stage22-typecheck.txt`, `stage22-lint.txt`). The earlier targeted set was 38/38 before adding the two actual-hook host/session checks. An intermediate typecheck error in a test's error-code assertion was corrected by explicitly narrowing the property; no check was disabled. `git diff --check` passes, with existing line-ending notices only. The short runtime inspector window reported zero duplicate-key, missing-crypto, ErrorBoundary, tracking-reconciliation or other console errors (`stage22-runtime.txt`). This is bounded preview evidence, not a crash-free guarantee. Stage 21 remains the latest whole-tree lint baseline at 0 errors / 52 pre-existing warnings; no full-tree Stage 22 lint or new backend/MySQL execution is claimed. Backend/SQL files were untouched this stage.
+
+## Stage 23 — employee capture recovery, evidence-based health and Expo runtime detection (3 December 2026)
+
+Verified repository root and preserved existing dirty edits. The authorized Android phone remained connected. This stage changes the shared capture/queue/heartbeat path and employee Account/attendance health; it applies to all admin-enabled tracked roles without a visit requirement. Admin-only roster/calendar UI does not automatically become an employee screen. GPS requests remain 5 seconds / 8 metres; no movement sampling reduction, route timestamp rewrite, new location watch, attendance mutation, Nominatim/Valhalla replacement or backend/schema change was introduced.
+
+| ID / severity | Reproduction / confidence | Fix and remaining boundary |
+|---|---|---|
+| D074 / P1 | Confirmed task-adapter failures: a callback that adds no new geometry skipped upload of existing pending evidence; native task errors only saved a message; slow upload delayed heartbeat execution. | Every callback gets the existing throttled, owner-scoped queue-drain opportunity, even when stationary/poor fixes coalesce. Native errors mark degraded runtime and attempt sync/heartbeat. After capture and attendance processing, upload and heartbeat run independently. No callback or native execution opportunity can be guaranteed. |
+| D075 / P1 | Actual capture module: failed optional profile metadata prevented durable insert; throwing screen listener rejected an already committed point and skipped later listeners. Two new tests fail before the fix. | Optional metadata is best effort; isolate each post-commit subscriber. Queue insert failure still rejects and increments storage-failure diagnostics. No assertion that these failures occurred in the reported real shifts. |
+| D076 / P1 | Registered engine plus empty queue was sufficient for a reassuring employee card despite absent/stale callbacks. Attendance only read stored runtime state, and kept polling while backgrounded. | Shared pure health classification separates absent callbacks, callback gaps and poor usable fixes. Account reports observed evidence and links to attendance review. Existing attendance retry banner now detects stale/missing evidence with first-callback grace. Policy OFF clears the warning. Health uses the snapshot observation time; account ownership and session diagnostics checks remain intact. Background attendance health effect performs zero reads/intervals in the fixture. |
+| D077 / P1 | Two clock fixtures fail before the fix: after wall-clock correction backward, previous attempt timestamps remain in the future and suppress uploads/heartbeats until time catches up. | Negative elapsed time permits retry while ordinary rate limiting remains. Original point times/order/account ownership remain unchanged. No phone clock setting changed; this is a proven conditional defect, not the established cause of real hours-long gaps. |
+| D078 / P1 | **Observed on phone:** Expo Go inspector target, native ExpoGo module present, executionEnvironment `bare`, application isExpoGo flag false. Account incorrectly showed setup ready. | Use Expo's dedicated isRunningInExpoGo API. After Fast Refresh the same inspector shows true and Account explicitly says background tracking is unavailable in Expo Go. Preview hides settings controls that cannot enable that unsupported runtime. Native app still keeps permission/OEM controls. Native/release build behavior remains fixture-verified only. |
+
+### Device and UX evidence
+
+The user opened a non-admin test account. Read-only navigation went from dashboard through Account & Access, opened diagnostics, and observed the idle health state; no check-in, checkout, policy/access save or settings change was performed. Initial and corrected screenshots are private ignored evidence (`stage23-account-top.png`, `stage23-diag.png`, `stage23-account-final.png`). The final compact card fits on screen, explains the preview limitation and shows Last GPS/Heartbeat as Not received, with optional diagnostics. No active session was created to force the interruption/retry UI. That branch is tested in component/effect fixtures, not physically verified. Dashboard still has large cards/truncated summary text on this phone; broader employee dashboard simplification and text-scale acceptance remain open.
+
+The inspector evidence (`stage23-environment-before.txt`, `stage23-environment-after.txt`) contains runtime booleans/environment only, not tokens or employee routes. Both bounded six-second windows reported zero console error categories. This is not a crash-free or background-execution guarantee. ADB screenshots include account identity and stay private under the ignored audit folder.
+
+### Platform sources and performance boundaries
+
+Current official [Expo runtime API](https://docs.expo.dev/versions/latest/sdk/expo/#isrunninginexpogo) exposes a direct Expo Go check. [Constants documentation](https://docs.expo.dev/versions/latest/sdk/constants/) describes execution environments; a broad environment label is not a reliable substitute for this runtime capability check. [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) documents Android Expo Go background limitations and vendor-dependent termination behavior. [Android background location limits](https://developer.android.com/about/versions/oreo/background-location-limits) and [location foreground-service requirements](https://developer.android.com/about/versions/14/changes/fgs-types-required) still apply to a real native build. Force-stop/reboot/process-death and OEM battery restrictions are not solved by a JavaScript timer.
+
+Existing empty-queue regression performs 360 forced polls with zero network reads, pruning or state writes; the new callback retry preserves that fast path. Hidden attendance health polling goes from recurring work to zero reads/intervals in the effect fixture. No battery/hour, frame-time, online upload-latency, real route coverage or release-memory improvement is claimed. Native known-movement/full-shift evidence is still needed to establish the reported hours-long gap cause and distinguish investigation classes A through E.
+
+Counts: **78 specific source fixes (+5), 27 source-covered / 13 broad open**. This adds tested corrections within open work bundles, not five completed production requirements. No APK build/install, push, deploy or production database mutation occurred. Backend compilation and isolated MySQL results remain the prior Stage 19/18 baselines; neither is rerun or claimed new for this mobile-only stage.
+
+Regression evidence before the fixes: callback/error recovery 0/2 passed; capture fixtures 7/9 passed; backward-clock fixtures 0/2 passed. Initial combined suite passed 313/313 before the two runtime/UI capability cases were added. The final whole suite passes **315/315, zero failures/skips**, including those cases (`stage23-final-tests.txt`). Intermediate checks exposed a fake-clock constructor type mismatch, render-time Date.now purity error, and missing environment adapter in the config fixture. These were corrected using a constructible clock type, snapshot observation time and an empty fixture environment respectively; no test/rule was disabled. Final phone diagnostics expansion is also captured in `stage23-diagnostics-expanded.png`; the panel was then collapsed without any data/settings mutation.
+
+Final Stage 23 typecheck passes (`stage23-typecheck.txt`, exit 0). Lint of all Stage 23 source/test files passes with **0 errors / 18 existing warnings** in attendance/health components (`stage23-lint.txt`, exit 0); warnings remain debt and are not suppressed. `git diff --check` passes, with line-ending notices only. The last targeted run before fixing its missing environment adapter was 56/57; the subsequent 315/315 whole-suite result supersedes it and includes the corrected test. No failed targeted result is presented as a passing run.
+
+Next priorities: compact the observed employee dashboard cards/status summaries; extend historical A–E diagnostic correlation; then exercise active-shift interruption/recovery and full movement coverage in a supported native build only after build/install/device-action authorization. Preserve existing test account state and avoid creating attendance/payroll records merely to render a UI state.
+
+## Stage 24 — compact employee dashboard and historical gap evidence (3 December 2026)
+
+Root/status were rechecked in `D:\Enterprise-Suite-Pro`; no repository AGENTS.md was found. All earlier dirty edits were preserved. ADB detected the authorized OPPO phone, with the employee test account still in Expo preview. Work follows the user's requested sequence: dashboard first, then historical gap diagnostics. No APK build/install, push, deploy, production data mutation or device settings change was performed.
+
+| ID / priority | Evidence / reproduction | Implemented correction and boundary |
+|---|---|---|
+| D079 / P2 | Prior phone screenshot shows office/status/update values ellipsized in a three-column one-line pill; 180-point card bases wrap into tall single-column metric cards, pushing attendance actions below the first viewport. | Employee-only horizontal profile and one attendance overview replace the pill/three metric cards. Full office/status/update labels can wrap; a 48-point primary action opens the existing attendance flow. Account remains reachable through avatar and a compact row; timeline remains available. Supervisor metric branches remain in place. |
+| D080 / P1 | Employee Sync Health was Live whenever no error existed, including before a successful read; cached records were labelled confirmed server records; an empty/loading timeline said no attendance yet. | Attendance snapshot labels now distinguish not updated, saved on phone, last update and refresh needed. Loading/failure has its own empty state. Cached records are explicitly provisional. Existing request cancellation/scope protections remain; new actual-dashboard test changes identity and sees loading instead of the old person's summary. No GPS-liveness claim is made from an attendance response. |
+| D081 / P1 | Historical gaps were computed only from simplified eligible geometry and labelled minutes missing. Stored excluded/stationary fixes were omitted from this explanation, so a route gap could be mistaken for total absence of GPS evidence. | Shared pure diagnostics derive intervals from raw stored points per session and describe counts of excluded and stationary fixes. Reasons use bounded human-readable labels. No stored interior evidence means cause unknown. API uses the already authorized daily point query; paginated client assembly computes over the complete snapshot, including page boundaries and late offline arrivals. Empty deltas reuse diagnostic results. |
+
+### Historical evidence flow and interpretation
+
+```mermaid
+flowchart LR
+  A[Existing captured fixes in database] --> B[Authorized daily history query]
+  B --> C[Raw points for selected workspace/day]
+  C --> D[Shared gap diagnostics]
+  C --> E[Existing route simplification]
+  B --> F[Raw history pages or delta]
+  F --> G[Complete client snapshot assembly]
+  G --> D
+  D --> H[GPS coverage: intervals and available evidence]
+  E --> I[Map segments with no invented gap path]
+```
+
+The daily API adds optional `kpis.gapDiagnostics`, without a schema migration or extra query. Existing consumers can ignore it. New clients with older servers use geometry-only intervals and explicitly unknown causes. Invalid diagnostic shapes also fall back safely. A partial history warning still applies to all displayed totals/evidence. Session boundaries are kept separate; raw inputs are not mutated. A stored stationary fix is not proof of an entire stationary interval, and an excluded fix's reason is not proof of the entire gap's cause. The wording explicitly states this limitation.
+
+This advances historical class B evidence for fixes that actually reached server storage. It does not reconstruct missing native callbacks (A), points retained only on the phone (C), failed/rejected upload attempts (D), or all API/render omissions (E). No current heartbeat is used to diagnose yesterday's gap. First-point/last-point edges and shifts without route anchors remain unverified and are labelled accordingly. The reported real hours-long GPS gap root cause remains open. No GPS frequency/filtering, queue timestamps, map segmentation, attendance geofence, visit-navigation or future map-provider integration changed.
+
+### Phone UX and performance evidence
+
+Private ignored screenshots: Stage 23 `stage23-employee.png` provides the earlier dashboard; Stage 24 `stage24-dashboard-first.png` and `stage24-dashboard-final.png` show the compact result. The profile/header ends at approximately screen y=386 versus y=680 previously on the same 720×1570 screenshot size. The current first viewport includes attendance status, office, primary attendance action, complete update time, Account and recent attendance. This is a visual comparison, not a frame-time or battery benchmark. The phone's current font scale was read as 1.0; it was not changed. Long-name/label wrapping and preserved font scaling are covered structurally in fixtures; physical enlarged-text acceptance remains open.
+
+Tapped only Open attendance, observed the existing Attendance screen, then Android Back returned to the dashboard (`stage24-attendance-navigation.png`). No Check in/Check out action was submitted. Checked-in CTA and cache/error/loading branches are fixture-verified, not physical-shift verified. Screenshots contain private account/location information and remain in the ignored audit folder, not public artifacts.
+
+Daily handler fixture still performs three data queries for its response; diagnostic computation uses existing rows. Normal complete days retain compact geometry and do not download extra raw points. Paged/delta paths already hold raw evidence, and an empty delta retains the same diagnostic array. Employee dashboard refresh intervals/network orchestration are unchanged; no extra location watcher or hidden polling was added. Native CPU/memory/frame-time/battery and real-network comparisons remain open.
+
+Counts: **81 specific source fixes (+3), 27 source-covered / 13 broad open**. Item 08 progresses but remains open for full historical A–E correlation. This is not a production-ready certification. New server response support has not been deployed; API/source tests do not prove live backend behavior.
+
+Validation so far: full suite **325/325 passes**, zero failures/skips (`stage24-tests.txt`), and typecheck passed before final lint corrections. The initial targeted suite was 26/26. Lint found two newly introduced issues (an unescaped JSX apostrophe and a memo dependency inferred too broadly); both were corrected without disabling rules, followed by final affected checks. A host-only diagnostic benchmark over 30,000 synthetic points, one warm-up plus five measured runs, reports 11.6 ms median and 5.2–49.1 ms range (`stage24-benchmark.txt`). This measures added computation for that fixture, not Android latency or a before/after speedup; it is not a release acceptance threshold.
+
+Final Stage 24 verification: **34/34 affected tests pass** after the final memo/JSX edits and unchanged-delta reuse assertion; final typecheck passes; changed-file lint passes with **0 errors / 3 existing warnings**; server compilation passes at **551.0 KiB** (`stage24-final-targeted.txt`, `stage24-typecheck.txt`, `stage24-lint.txt`, `stage24-server-build.txt`). No test/rule was skipped or disabled. `git diff --check` passes with existing line-ending notices. No schema/SQL statement changed, so the earlier isolated MySQL integration baseline remains historical; no new MySQL run or live backend verification is claimed. Employee phone verification covers the checked-out dashboard and navigation at existing font scale only. Historical diagnostic rendering and checked-in/cache/error UI are automated-fixture verified, not deployed/phone-verified.
+
+## Stage 25 — explicit native recovery and employee Attendance refinement (3 December 2026)
+
+Work remained in `D:\Enterprise-Suite-Pro`, preserving earlier uncommitted changes. ADB still detected the connected OPPO phone in Expo preview. No APK build/install, deploy, push, production database mutation, attendance submission or device settings change was performed.
+
+| ID / priority | Confirmed evidence and reproduction | Correction / confidence boundary |
+|---|---|---|
+| D082 / P1 | Native startup returned immediately when `hasStartedLocationUpdatesAsync` was true. The employee Retry action called this same passive restoration. In a registered-but-silent fixture, Retry therefore never replaced the producer. Two new reproductions failed before the correction (0/2). | Only explicit Retry requests native restart, behind existing account/policy/attendance proof and lifecycle serialization. Stop must succeed and registration must become false before replacement. This is a confirmed source defect, not a confirmed cause of the reported real hours-long gaps. |
+| D083 / P2 | Employee Attendance exposed persistent GPS evidence among its primary controls and used a tall shadowed primary button; dashboard summary lacked visual grouping after the neutral-theme simplification. | Compact Attendance heading, restrained shield/stat icons, themed summary surface, 52-point attendance action and 44-point disclosure target. Precise GPS details collapse by default; required warnings and action-grade location verification remain. Dashboard gets a small attendance icon accent and grouped snapshot values. Historical empty log says no records for the selected date. |
+
+### Tracking recovery decisions and regression evidence
+
+The path is now employee Retry → attendance lifecycle with `restartNative: true` → serialized reconciliation with current identity/attendance/policy proof → visible-app check → stop registered task → verify stopped → repeat current-context/visibility checks → start and verify registration. Existing same-shift session ID, binding, timestamps and queue are retained. Passive resume/policy reconciliation omits the restart flag, avoiding repeated service churn. New-session retry also checks visibility. A failed or no-op stop is reported instead of blindly starting another producer. Attendance watchdog fallback resumes only when the restart helper knows the field producer is unregistered; an unknown registration state is conservatively treated as still registered there. Sign-out revision cancellation prevents an obsolete retry from starting a replacement after its deferred stop.
+
+Regression coverage includes successful explicit restart versus passive no-op, startup rejection retaining session/queue ownership, failed stop, successful-but-no-op stop, retry while backgrounded, new-session background retry, sign-out during stop and actual lifecycle option forwarding. Native registration is not evidence of a usable callback; existing callback/permission/upload health diagnostics remain separate. The requested 5-second / 8-metre capture profile and existing 10-second batching are unchanged. No filter, route segmentation, offline point timestamp, geofence policy, visit navigation or Nominatim/Valhalla integration was changed.
+
+Official references consulted: [Expo Location APIs and background limitations](https://docs.expo.dev/versions/latest/sdk/location/), [Android restrictions on starting foreground services from the background](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start), and [Android location foreground-service requirements](https://developer.android.com/about/versions/14/changes/fgs-types-required). The foreground-only explicit retry follows these constraints; it cannot promise capture after a true force-stop or overcome permissions/OEM process restrictions. Expo preview does not validate native background recovery.
+
+### Employee UI and performance check
+
+`AttendanceLocationDetails` is a presentation-only disclosure with no network, location watcher or timer. It retains evidence/fresh-verification copy when expanded, shows an honest waiting state when evidence is missing, and resets on account/workspace change. Component tests exercise collapse/expand and missing evidence. The primary action loses its large shadow and excess height; no dependency, image asset, GPS frequency reduction or hidden loading state was introduced. Working-hours calculation is unchanged.
+
+Private ignored phone evidence: `stage25-prompt-dismissed.png` shows the compact checked-out Attendance screen; `stage25-location-details.png` shows the actual expanded evidence; `stage25-dashboard.png` shows the dashboard accent, full update label and grouped summary. Expansion, collapse and drawer navigation were inspected at the existing text scale. Hot reload re-triggered the existing arrival prompt; only Later was tapped, never Check In. Some earlier screenshots named details/menu still contain that prompt and are not expansion/navigation evidence. All screenshots remain private because they contain account/location information. Checked-in presentation, enlarged text and dark mode were not physically verified. Other app pages still require the broader UI acceptance work.
+
+There is no new screen request or subscription in these UI changes. This is source/operation evidence, not a measured Android CPU, frame-time, network or battery improvement. First usable callback latency, online upload latency, reference-route coverage, native recovery and full-shift battery comparison remain pending. Historical gap diagnostics from Stage 24 remain in place; missing A–E evidence is not inferred from today's heartbeat.
+
+Validation: **332/332 full tests pass**, followed by **54/54 final affected tests** after the stop-verification/background-retry additions; zero failures/skips. Final typecheck passes. Changed-file lint passes with **0 errors / 20 existing warnings**; no rule was disabled. Logs: `stage25-retry-before.txt`, `stage25-tests.txt`, `stage25-final-targeted.txt`, `stage25-typecheck.txt`, `stage25-lint.txt` in the ignored audit directory. `git diff --check` passes with existing line-ending notices. Backend/SQL are unchanged this stage: Stage 24 compilation (551.0 KiB) and Stage 18 isolated MySQL checks (53 groups) remain historical baselines, not new runs.
+
+Counts: **83 specific source fixes (+2), 27 source-covered / 13 broad open**. Native full-shift acceptance and observed hours-long gap root cause remain release-critical; neither this repair nor the Expo UI check establishes production readiness. Next: complete historical A–E coverage and remaining recovery boundaries, broader employee UI/text-scale/runtime profiling, then the supported-native matrix after explicit APK/device-action authorization.
+
+## Stage 26 — capture recovery, truthful shutdown and employee visit queue (3 December 2026)
+
+Repository root and dirty status were rechecked in `D:\Enterprise-Suite-Pro`; no AGENTS.md was found. Earlier changes remain intact. Package declarations still use Expo 58 / React Native 0.88.1; no dependency or lockfile update was made. The authorized OPPO phone remained connected over ADB. No APK build/install, deploy, push, production database write, device setting change or attendance/visit submission was performed.
+
+| ID / priority | Reproduction / confidence | Implemented correction |
+|---|---|---|
+| D084 / P1 | Classifier already tolerated a legacy future anchor, but adaptive sampling clamped its negative elapsed time to zero. A stationary/poor-accuracy callback could therefore be coalesced until that future date. A failing fixture reproduces this deterministic source defect. No such corrupt anchor has been established on this phone. | Sampling uses receipt time, matching classification, to ignore invalid or more-than-five-minute-future historical anchors. Current evidence is retained with its original timestamp; old rows are not rewritten. A valid newer anchor in a delayed batch is not automatically considered corrupt. Actual capture/filter/sampling regression proves durable recovery followed by normal coalescing. |
+| D085 / P1 hardening | Task processed an array in supplied order. An out-of-order deferred batch places a later anchor before earlier fixes, which the existing classifier rejects as out of order. The task fixture reproduced [3,1,2] capture order. Actual provider batch disorder is unproven. | Copy and sort the batch by capture timestamp before capture, attendance handling and heartbeat selection. Do not mutate native input, rewrite timestamps, loosen jump/accuracy validation or draw missing paths. Invalid timestamps still reach capture validation. This does not recover late points delivered in a separate already-obsolete batch or recreate absent callbacks. |
+| D086 / P1 | Stop swallowed registration-query and native-stop errors. Normal shutdown could mark stopped/complete and resume another watchdog even if native registration remained. Sign-out always overwrote status with stopped. Three reproductions failed before correction. | Stop now requires successful lookup and post-stop confirmation, records degraded state/error on failure, and always cleans up foreground JS watch/timer work. Normal failure retains the session for retry and does not start a competing watchdog. Sign-out closes local capture ownership even on stop failure, but keeps the native failure visible. Startup cleanup resumes the watchdog only when shutdown succeeds. |
+| D087 / P2 | Visit queue constructed every pending/in-progress row inside ScrollView. Header/title were separate; queue had no search. | Initial rows bounded to 25 with explicit load more; local place/address/note search covers the whole loaded queue. Compact header, restrained accent, themed queue surfaces, wrapped text, clearer empty state and accessible search/row controls. Existing assignment/navigation/geofence actions remain. |
+
+### Runtime and platform boundary
+
+Explicit Retry from Stage 25 and shutdown from Stage 26 use the existing serialized lifecycle. Stop failures propagate to callers rather than being mistaken for native success. Sign-out's existing caller logs the error and continues session cleanup; completing a local tracking segment does not create an attendance checkout. Current tracking permission, identity, session and original queue evidence are preserved. A still-registered native service after a failed sign-out stop may remain present on Android; without a local active session the capture function returns without saving a point. No claim of guaranteed OS shutdown is made.
+
+These changes do not alter the requested 5-second / 8-metre capture cadence, stationary/degraded intervals, 10-second batching, offline ordering/idempotency protocol, geofence business rules, visit assignment eligibility or future Nominatim/Valhalla integration. Invalid future fixes remain rejected; a retained poor-accuracy recovery fix remains route-ineligible. Historical A–E gap attribution and the reported hours-long gaps still require correlated real native evidence.
+
+Current references rechecked: [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) documents native task registration/start/stop and background limitations; [Android foreground-service start restrictions](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start) restrict background starts and while-in-use permission access. Neither task registration nor automated adapters prove continuous Android callbacks. Expo preview cannot validate closed-app/reboot recovery. Force-stop/OEM restrictions remain release limitations.
+
+### Employee UX and measured work
+
+The actual 200-row screen fixture now constructs **25 initial visit rows instead of 200** (87.5% fewer row controls); Show more reaches 50, a note search finds row 200, clearing search resets to 25, and an offline refresh retains usable rows with an error. The employee fixture performs zero roster requests and zero GPS requests for list rendering/search. Assignment data is still loaded as before; this is bounded presentation, not server pagination or a native memory/CPU/battery benchmark. Repeated Show more can still grow the rendered list. Native large-list profiling remains open.
+
+Physical Expo preview: user opened My Visits after a concurrent navigation change. `stage26-visits-final.png` shows the compact title/refresh row, workspace and active count, actual assigned place/address, readable overdue timing and direction affordance at the existing phone text scale. No row was opened or visit started. The screenshot contains private identity/location information and remains in the ignored audit directory. Empty/search/large-roster/offline branches are fixture-verified; enlarged text, dark mode, map/navigation and active-shift recovery were not exercised on the phone. Remaining pages still need full UI acceptance.
+
+### Validation and counts
+
+Before corrections: first two capture tests **0/2**, shutdown tests **0/3**. Final affected suite **80/80 pass**. The first full run included the new shutdown reproductions before their correction and reported 337/340; its only failures were those three. A clean final full run and typecheck/lint follow the final patch, with results appended below. No test or lint rule was disabled. Backend/schema/SQL are unchanged; Stage 24 server build (551.0 KiB) and Stage 18 isolated MySQL (53 groups) remain historical baselines, not new validations.
+
+Counts: **87 specific source fixes/improvements (+4); 27 source-covered / 13 broad open**. Items 03/08/22/32/33/38/40 still need actual gap causes, complete historical evidence, native recovery, broader UI acceptance and measured device performance. Full production readiness is not claimed.
+
+Final Stage 26 verification: **340/340 full tests pass**, zero failures/skips; **80/80 final affected tests pass**; typecheck passes; changed-file lint passes with **0 errors / 0 warnings**. `git diff --check` passes. Evidence is in ignored `stage26-final-tests.txt`, `stage26-final-targeted.txt`, `stage26-typecheck.txt`, `stage26-lint.txt`; failing reproductions remain in `stage26-before.txt` and `stage26-stop-before.txt`. Whole-repository existing lint debt was not reclassified as resolved. No backend/native compilation was run this stage because those sources/configurations are unchanged and APK work is explicitly deferred. Next release evidence remains a supported-native controlled recovery/known-movement/full-shift matrix after authorization; broader employee UI/text-scale and on-device performance acceptance also remain open.
+
+## Stage 27 — unblock foreground recovery and clarify employee health (3 December 2026)
+
+Root/status were rechecked in `D:\Enterprise-Suite-Pro`, with no AGENTS.md found. All earlier uncommitted work remains preserved; no dependency/schema/native configuration changed. No APK build/install, deploy, push, production database mutation, attendance/visit submission or device settings change occurred.
+
+| ID / priority | Evidence / reproduction | Fix and boundary |
+|---|---|---|
+| D088 / P1 | AppShell awaited attendance upload, then geofence reconciliation, then a separate attendance-status request before invoking tracker restoration. Failure in these prerequisites bypassed the tracker's existing verified offline path. Actual effect fixture reproduces no restoration on upload/geofence failure. | Upload failure is reported; geofence, tracker and reminder restoration then run independently. The shell passes no attendance hint so tracker reconciliation obtains server proof or its tightly bound offline context. The redundant shell status fetch is removed, including the policy timer. Shared-flight/disposal guards remain; visibility is checked again after permission/queue waits. |
+| D089 / P1 | Initial health render claimed setup needed fixing before reading it; failed native registration lookup became false/not registered; an unexpected registered task without a local session could still show setup ready. Combined fixture failed before correction. | Explicit checking state, nullable unknown native registration and unexpected-registration warning. Unknown never means stopped/healthy. An orphan registration offers attendance review, where existing reconciliation can safely confirm attendance and stop/recover. No settings or native mutation occurs during health reads. |
+| D090 / P2 | Every refresh could overlap slow health/identity reads. Background replies could still update the snapshot. Idle Account always displayed unused GPS/heartbeat telemetry and clipped name/email/workspace labels. | One health refresh per account at a time; visibility cleanup invalidates old replies and permits a fresh resume read. Idle telemetry stays behind diagnostics; active-shift telemetry/warnings remain visible. Account uses the shorter employee title, wrapping identity labels and selectable email. Admin access panels and saving remain unchanged. |
+
+### Recovery flow and constraints
+
+```mermaid
+flowchart TD
+  A[Visible app resume] --> B[Permission sequence and attendance queue attempt]
+  B --> C[Independent geofence reconciliation]
+  B --> D[Tracker reconciliation without an assumed attendance hint]
+  B --> E[Local reminder refresh]
+  D --> F[Server identity / policy / active attendance proof]
+  F --> G[Serialized native restore or confirmed stop]
+  F -->|Retryable outage only| H[Existing current-owner session plus explicit attendance binding and cached policy]
+  H --> G
+  F -->|Definitive rejection| I[Retain saved points; do not resume using cache]
+```
+
+This is foreground recovery orchestration, not a background JavaScript timer guarantee. Existing tracker tests retain account-switch, denied permission, explicit checkout, policy OFF, unknown historical identity, server rejection and bounded offline safeguards. No role/visit gate, requested GPS cadence, filtering, local queue schema, point timestamp, geofence business rule or Nominatim/Valhalla integration changed. The removed status request belongs specifically to AppShell; other attendance/geofence screens still make their required requests. Attendance saving and payroll behavior are not changed.
+
+Official docs rechecked: [Expo Location background behavior](https://docs.expo.dev/versions/latest/sdk/location/) and [Expo TaskManager registration](https://docs.expo.dev/versions/latest/sdk/task-manager/) require supported native runtime/permissions and module-level task registration. Existing root imports remain intact. Expo preview cannot certify background capture, force-stop recovery or an Android full shift. The reported hours-long gap cause and complete historical A–E correlation remain open.
+
+### UI / performance evidence and phone boundary
+
+The effect harness shows zero duplicate shell attendance-status requests versus one per prior full reconciliation; the authoritative tracker proof request remains. Eight additional refresh attempts during one pending employee health read produce only one owned-health read. Backgrounded replies are discarded and returning active reads again. These are request/concurrency counts, not native latency, CPU, memory or battery benchmarks.
+
+Employee fixtures cover checking/unknown/orphan states, recent/stale callback evidence, unknown registration recovery, idle disclosure and full name/email wrapping. Settings/review actions remain accessible. ADB initially saw the connected phone, then disconnected during screenshot capture; it later reconnected, but the captured screen contained no visible app content (`stage27-current.png`). Accordingly this stage's Account layout, dark mode and enlarged-text checks remain phone-unverified. The user then asked to proceed from code instead of repeatedly requesting phone checks; further UI/device checks are deferred for this stage. The previous stage's Visits screenshot does not verify these changes.
+
+Before-fix reproductions: **0/2 pass** (`stage27-before.txt`). Initial affected suite after fixes: **76/76 pass**; additional refresh/disclosure cases were subsequently added to the full run. Final whole-suite/typecheck/lint results follow below. No test/rule was disabled. Backend and SQL unchanged: Stage 24 server compilation (551.0 KiB) and Stage 18 isolated MySQL (53 groups) remain historical baselines.
+
+Counts: **90 specific fixes/improvements (+3); 27 source-covered / 13 broad open**. Full native recovery/known-movement acceptance, historical gap attribution, remaining identity/integration paths and broad UI/device-performance acceptance still require work. Production readiness is not claimed.
+
+Next source investigations, not counted as fixed: `readOwnedTrackingHealth` still needs remote alias proof when other queued owners exist, so an outage may obscure otherwise readable current-owner health; verify a safe scoped fallback without exposing unverified history. Also verify session rotation against global last-capture/heartbeat/acknowledgement timestamps (diagnostic counters already validate session ID). These are source risks for further reproduction, not established causes of the reported physical route gaps. Native/background release evidence still requires the approved supported-build matrix.
+
+Final Stage 27 checks: **345/345 full tests pass**, zero failures/skips; **78/78 final affected tests pass** after cleanup changes; final typecheck passes; changed-file lint passes with **0 errors / 0 warnings**. The initial lint run reported one ref-cleanup warning and three existing import/unused-catch warnings in touched files; all four were corrected without disabling rules. Logs: `stage27-tests.txt`, `stage27-final-targeted.txt`, `stage27-typecheck.txt`, `stage27-lint.txt` under the ignored audit directory. `git diff --check` passes. No full-tree lint-debt resolution, native recovery, physical UI or production verification is claimed. No APK build/install or deployment occurred.
+
+## Stage 28 — offline ownership, session telemetry, geofence ordering and map pointers (3 December 2026)
+
+Root/status were rechecked in `D:\Enterprise-Suite-Pro`; earlier dirty changes were preserved. This stage follows the user's code-based preference: no phone actions/check requests, APK build/install, deploy, push, production database changes or attendance/payroll/visit submissions. Dependencies and native configuration remain unchanged.
+
+| ID / priority | Confirmed source reproduction | Correction and limits |
+|---|---|---|
+| D091 / P1 | A queued historical/unrelated owner forced remote alias proof even for current-owner local health. A proof outage rejected the whole health read (failing fixture). | Known-offline connectivity skips the endpoint; retryable failure limits reads to the signed-in current ID and returns `historyPending`. Reconnect verifies aliases again. Invalid proof, definitive rejection and account changes still fail closed. Employee UI explicitly warns that historical verification/count coverage is incomplete. No unverified historical owner is adopted. |
+| D092 / P1 | GPS/heartbeat/acknowledgement fields were global, surviving session creation; delayed heartbeat responses could mutate runtime/policy after session rotation. | GPS is read from the selected session's last point. Heartbeat and acknowledgement receipts carry session IDs; legacy/unmatched receipts display unknown rather than another shift's time. Session creation atomically clears current presentation counters/errors. Heartbeat state commits transactionally only while its originating session is active. A policy-OFF stop rechecks session/account inside the serialized lifecycle before changing policy or stopping. Account discards a mid-read session rotation. |
+| D093 / P1 | Actual watchdog fixture observed one checkout attempt when two older outside fixes arrived after a newer inside fix; expected zero. Conversely an older inside delivery cleared a newer outside sample. | Persist a trustworthy inside timestamp in the existing attendance session JSON. Outside evidence must be newer; an inside fix only removes evidence at/before its timestamp. Handle inside-only batches through the same chronology and preserve the marker across same-shift restarts. Confirmed exit payload/retry behavior remains immutable. |
+| D094 / P1 | Actual map fixture allowed an invalid/mock/poor-accuracy trailing fix to move the pointer (failure). Matched-only geometry could be presented when fewer than two usable raw anchors remained. | Validate coordinates, mock flag and route-display accuracy before pointer/route selection. WebView coordinate validation includes range checks. Fewer than two raw anchors cannot be replaced by a matched travelled path. Stored raw evidence is untouched; planned navigation and future Nominatim/Valhalla integration remain available. |
+
+### Data flow and race decisions
+
+```mermaid
+flowchart LR
+  A[Native location delivery] --> B[Existing capture filter and SQLite queue]
+  A --> C[Attendance evidence ordered by capture timestamp]
+  C --> D[Persist latest trustworthy inside timestamp]
+  D --> E[Only newer outside evidence may confirm exit]
+  B --> F[Current session last point]
+  B --> G[Upload receipt with originating session ID]
+  H[Heartbeat response] --> I[Atomic active-session state guard]
+  H --> J[Queued session/account guard for policy stop]
+  F --> K[Employee health]
+  G --> K
+  I --> K
+  L[Current ID plus server-verified aliases] --> K
+  L -->|Offline proof unavailable| M[Current-ID health plus incomplete-history warning]
+```
+
+Two bounded receipt records are used rather than an unbounded telemetry log. They describe the most recently observed receipt and are only displayed when their session ID matches; a later receipt for another historical session can make the current receipt unknown. They are not a complete per-shift acknowledgement archive. Legacy timestamp strings are deliberately not retroactively assigned to a session. Original route points, pending timestamps, server acknowledgements and historical session IDs are retained. Real SQLite tests check resets and rejected late writes without losing other-owner pending records. `setActiveSessionStates` uses the existing transaction/table; no schema migration is needed.
+
+The added `lastInsideAt` attendance JSON field is optional and starts absent for older saved sessions. It resets with a new attendance session and survives same-shift restoration. Older app code ignores it but does not gain the ordering protection; no old APK was replaced. Fixes still require fresh, accurate, non-mocked coordinates. Radius, grace period, sample-count policy, admin policy and manual checkout are unchanged. A confirmed exit remains a confirmed historical event even after return inside. This correction does not claim that Android always delivers callbacks/geofence events or that a device clock change can reconstruct missing history.
+
+Current official references: [Android geofence setup and platform behavior](https://developer.android.com/develop/sensors-and-location/location/geofencing) and [Expo Location permissions/background limitations](https://docs.expo.dev/versions/latest/sdk/location/). Required permissions and platform delivery limits still apply. No GPS request frequency was lowered, and no force-stop/reboot guarantee is made.
+
+### Employee UX / performance and verification boundary
+
+Known-offline fixture: **zero identity endpoint calls**, current-owner count retained, other/history owners excluded; reconnect performs proof and restores verified historical counts. This avoids waiting for identity-network timeout when the connectivity state already says offline. The UI uses a concise partial-history warning and `Not recorded` for unavailable session evidence. It retains active diagnostics and existing compact layout. A current-session query/readback is added to prevent stale display; extra inside-watermark persistence is required for chronology across process restarts. No native CPU, battery, frame-time or visual performance claim is made. Receipt storage is constant in key count; no new polling, dependency, asset or location subscriber was added.
+
+Before fixes: offline health **0/1**, geofence ordering **0/1**, map pointer **0/1** reproductions passed. Initial affected suite **80/80 pass**. Full intermediate suite **351/351 pass**. After final atomic state and queued policy-stop guards, final affected suite **87/87 pass** including actual SQLite and watchdog tests. Final full/typecheck/lint results follow below. No tests/rules were skipped or disabled. Backend/schema unchanged; earlier server compilation and isolated MySQL baselines remain historical. No updated-native, production or physical UI verification is claimed.
+
+Counts: **94 specific fixes/improvements (+4); 27 source-covered / 13 broad open**. The Stage 27 offline-health/session-telemetry source risks are addressed here within the documented scope. Still open: full historical A–E correlation and actual hours-long gap cause; supported-native known-movement/full-shift and geofence acceptance; broader identity/integration/security and UI/performance work. Same-shift office-geometry edits and clock-change evidence boundaries need further policy review/testing; they were not silently redesigned.
+
+Final Stage 28 verification: **352/352 full tests pass**, zero failures/skips (175.46 seconds); **87/87 final affected tests pass**. `tsc --noEmit` passes; changed-file ESLint exits 0 with no errors/warnings. `git diff --check` passes (Git emits existing LF/CRLF conversion notices). Private run logs are under `.audit/2026-12-01/stage28-final-tests.txt`, `stage28-final-targeted.txt`, `stage28-typecheck.txt` and `stage28-lint.txt`. No app build, installation, deployment, production write or phone test was performed.
+
+## Stage 29 — background batch ownership, truthful heartbeat rejection and employee storage health (3 December 2026)
+
+Repository root reverified as `D:\Enterprise-Suite-Pro`; existing uncommitted work retained. No repository AGENTS.md was found by the scoped file search. Package manifest remains Expo ~58.0.21, expo-location ~58.0.20, React Native 0.88.1; no dependency change. The user's code-only/no APK build/install/deploy constraints remain in force. No ADB or external service mutation was performed.
+
+### Confirmed defects and fixes
+
+| Ledger / severity | Reproduction and root cause | Change and verification boundary |
+|---|---|---|
+| D095 / P1 | Actual background-task adapter: rotate active shift during first capture in a two-fix batch; owners were `session`, `replacement`. Late task status could also overwrite state after attendance processing closed/switched the shift. A heartbeat carrying an old session point still sent one request against the active session. | Snapshot the session once per task delivery, pass its ID into capture, reject a different active session before classification/queue work, and commit presentation state through the existing atomic active-session guard. Bind callback heartbeat input to its originating session. Capture profile/diagnostics share one guarded metadata transaction. Regression checks retain the replacement state and prevent cross-session queue/heartbeat assignment. Field SQLite lookup failure still permits the independent attendance location path and outbox retry. |
+| D096 / P1 | Actual heartbeat adapter: a saved impossible-jump/out-of-order fix plus its raw callback reported healthy, because heartbeat classified coordinates with no previous route anchor and discarded the known rejection. | When saved point and callback timestamp match, preserve that point's rejection. Valid movement and stationary evidence remain healthy; an older rejection does not attach to a different newer fix. No filter thresholds, capture cadence or route geometry changed. |
+| D097 / P1 | Health model and mounted employee screen fixture: recent accepted GPS followed by a queue write failure remained healthy. Historical cumulative failure count could not distinguish unresolved failure from recovery. | Add bounded `lastStorageOutcome` to existing diagnostics JSON. A failed save displays a specific local-save warning and attendance recovery action; coalesced/invalid fixes cannot clear it. A later durable save clears the outstanding warning, retaining the failure count. Older JSON remains readable with unknown outcome. Pending-upload count replaces the low-priority device name in the compact summary; device information stays in expandable diagnostics. |
+
+The failures were reproduced before changing implementation: background/heartbeat **0/3 pass** (`stage29-before.txt`), storage health/screen **0/2 pass** (`stage29-storage-before.txt`). These identify source defects, not the established cause of the user's reported hours-long route gaps. A callback received only after a shift has already changed has no native session token; this patch prevents reassignment during processing and does not claim to reconstruct historical ownership from absent evidence. Deferred points are not reassigned to a new shift merely to avoid missing data.
+
+### Updated flow and design decisions
+
+```mermaid
+flowchart LR
+  A[Native background delivery] --> B[Snapshot local session ID]
+  B --> C[Capture checks expected active session]
+  C --> D[Existing validated SQLite point transaction]
+  D --> E[Guarded profile and diagnostic state transaction]
+  A --> F[Independent attendance/geofence processing]
+  E --> G[Task state update only for originating active session]
+  G --> H[Session-bound heartbeat]
+  D --> I[Existing upload and acknowledgement]
+  H --> J[Admin health preserves known fix rejection]
+  E --> K[Employee distinguishes queue write failure from GPS failure]
+  I --> L[Existing API and segmented map]
+```
+
+The existing SQLite insert still verifies the target session is active inside its transaction. The new guard adds no schema/table/migration. Diagnostic JSON remains bounded and contains no route coordinates or credentials. Profile and diagnostic writes are grouped to avoid two separate guarded metadata transactions per fix. The additional active-session checks have a cost; no measured CPU/battery improvement is claimed. No new timer, subscription, network request, dependency or GPS-frequency reduction was introduced. If storage is so unavailable that diagnostic state also cannot be written, the new durable warning cannot be guaranteed; the existing task error path attempts to report failure. The UI does not promise that retry can repair arbitrary storage corruption.
+
+UI code/fixture review: active employee summary shows Last GPS, Heartbeat and Pending upload; historical-verification uncertainty remains visible. Device details remain available via Show diagnostics. Queue-save failure uses “Route points could not be saved” and an attendance review action, with storage/retry guidance and protection against clearing app data. No phone screenshot, text-scale or frame-time claim is made.
+
+Official documentation reviewed: [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) describes required background configuration and native/runtime limitations; [Android background location permissions](https://developer.android.com/develop/sensors-and-location/location/permissions/background) documents background permission and approximate-location behavior. This code correction does not remove those restrictions, automatically restart a force-stopped app or establish reboot/full-shift reliability.
+
+### Validation and remaining work
+
+Initial affected capture/heartbeat/runtime suite: **70/70 pass**; expanded affected suite: **87/87 pass**. Final full suite: **361/361 pass**, zero failures/skips, 69.90 seconds. Typecheck initially caught a too-narrow inferred test-helper type; its explicit `CaptureDiagnostics` return type was corrected. Final `tsc --noEmit` passes; changed-file ESLint is **0 errors / 0 warnings**; final employee health suite **12/12 pass** after that type-only correction. `git diff --check` passes. Logs: `.audit/2026-12-01/stage29-tests.txt`, `stage29-typecheck.txt`, `stage29-lint.txt`, `stage29-health-final.txt`. Tests include the existing real in-memory SQLite guard checks. Backend is unchanged; previous server/MySQL runs remain historical evidence, not new checks.
+
+Count: **97 specific fixes (+3), 27 source-covered / 13 broad open**. Stage 29 advances items 08/22/32 and related source-covered capture/health items. The progress record now lists all 13 closure gates, separating remaining code work from missing native/provider/release evidence. Historical A–E persistence/correlation, native delivery-batch counts versus per-fix counters, actual hours-long gap diagnosis, full recovery/device matrix, identity/integration/security and broader UI/performance remain unfinished. No APK, installation, deploy, production data change or full-shift verification occurred.
+
+## Stage 30 — delivery evidence, outbox recovery races and idle employee health work (3 December 2026)
+
+Root and dirty Git status reverified in `D:\Enterprise-Suite-Pro`; no AGENTS.md found in the scoped repository file search. User changes retained. The task remains code-only: no APK build/install/deploy, ADB action, production write, settings change or new dependency. This stage targets open items 08/22/33 and related source-covered queue/health behavior.
+
+### Defects, reproductions and decisions
+
+| Ledger / priority | Confirmed evidence before fix | Implementation and boundary |
+|---|---|---|
+| D098 / P1 | Actual outbox fixture: delayed upload success cleared a replacement shift's `last_sync_error`. Upload failure combined with failed diagnostic storage rejected the promise instead of returning a handled failure. Two regressions failed before the patch. | Scope offline/error/attempt/success-clear presentation to the operation's originating session using the existing atomic active-session guard and current-account check. Remove outbox-driven global `stopped` writes; network success does not establish capture health. New sessions clear old sync error/attempt metadata atomically. Error reporting is best-effort so SQLite diagnostic failure cannot escape the outbox catch. Valid acknowledgements still drain only their original queued points; failed/unacknowledged points retain original IDs/timestamps. |
+| D099 / P1 | Deferred capture fixture received fixes ten minutes earlier, but stored `lastCallbackAt` as current processing time. The task fixture recorded no distinct delivery marker; each fix was previously counted under a misleading callback label. Two regressions failed before the patch. | Capture receipt time at task entry, serialize one session-guarded delivery marker through the existing capture queue, and pass that receipt time to each fix. Count native task deliveries separately from native fixes, including empty/error callbacks. Bound batch processing does not rewrite the latest delivery timestamp, so interleaving cannot move it backward. An action-grade attendance fix is not a native delivery. |
+| D100 / P2 | Mounted employee health fixture scheduled a 15-second interval while checked out, with no pending queue, no historical uncertainty and no native registration. The proposed 60-second idle criterion failed before the patch. | Verified idle state uses 60 seconds; active, pending, unknown/history/error conditions retain 15 seconds. Initial/focus/resume/manual refresh paths remain. The interval effect is separate from the session/focus cleanup effect, so changing cadence does not restart listeners or cancel an unrelated current read. Disclosure labels distinguish Deliveries, Native fixes and the counting start. |
+
+Outbox regressions cover late success/failure after account change and same-account shift rotation, a current-shift failure followed by success, unavailable diagnostic storage, and actual SQLite new-session reset/late-write guards. Successful upload never clears a native capture degradation merely because the network worked. Receipt records still follow the previously documented bounded latest-receipt design; this does not create a full historical per-shift acknowledgement archive.
+
+Delivery markers and fix updates share the capture serialization queue; the existing atomic active-session check rejects markers for a replaced session. A delivery is evidence that the task callback ran, not proof that a usable point was saved. Empty deliveries retain missing-fix health; error deliveries retain the native error path. Metadata failure cannot gate later point capture. If the local store cannot persist the marker, its delivery evidence is unavailable rather than fabricated. The old `callbacks` field remains a native-fix count for compatibility, with an accurate UI label. Legacy JSON without delivery fields reads as unknown; new counts start from the first observed delivery and show their start time. No historical delivery count is inferred from stored point counts.
+
+### Flow, UI and performance
+
+```mermaid
+flowchart LR
+  A[Native task entry: record receipt time] --> B[Session-bound serialized delivery marker]
+  B --> C[Ordered fixes use original receipt time]
+  C --> D[Existing filter and durable SQLite queue]
+  D --> E[Upload with original owner/session]
+  E --> F[Validate and persist point acknowledgements]
+  E --> G[Health write only for same account and active source session]
+  B --> H[Employee delivery count and callback age]
+  D --> H
+  H --> I[15-second active or uncertain health / 60-second verified idle health]
+```
+
+UI review by code and mounted fixture: diagnostics use separate Deliveries and Native fixes, plus the time counting began, so an upgraded partial count is not presented as an entire-shift total. Pending-upload summary and recovery controls from Stage 29 remain. No visual screenshot or enlarged-text acceptance is claimed in this code-only stage.
+
+Measured scheduling configuration in the actual screen fixture changes stable idle polling from **four scheduled checks/minute to one** (75% fewer scheduled idle checks). Active/uncertain polling remains four/minute; blur removes the interval. This is not a measured phone CPU/battery/frame-time improvement. One bounded diagnostic transaction is added per native delivery; per-fix route persistence/cadence is unchanged. No network polling or location subscription was added, and no GPS frequency reduction was used.
+
+Official references reviewed: [Expo Location background behavior](https://docs.expo.dev/versions/latest/sdk/location/) and [Android background location/battery and batching](https://developer.android.com/develop/sensors-and-location/location/battery). Android can batch location deliveries, which is why delivery and fix timestamps must remain distinct. Required native permissions/service configuration and OEM/process restrictions still apply; this stage does not certify force-stop, reboot or full-shift recovery.
+
+### Final verification and open gates
+
+Before-fix runs: outbox **0/2**, callback evidence **0/2**, idle scheduling **0/1** passing. Affected suite before final additional regression cases: **87/87 pass**. Final full suite **369/369 pass**, zero failures/skips, 101.19 seconds. `tsc --noEmit` passes; changed-file ESLint exits 0 with **0 errors / 0 warnings**. `git diff --check` passes. Private evidence: `.audit/2026-12-01/stage30-sync-before.txt`, `stage30-callback-before.txt`, `stage30-idle-before.txt`, `stage30-targeted.txt`, `stage30-tests.txt`, `stage30-typecheck.txt`, `stage30-lint.txt`. Backend and SQL schema unchanged; no server build or MySQL run is newly claimed.
+
+Count: **100 specific source fixes/improvements (+3); 27 source-covered / 13 broad open**. The current-session delivery-count distinction is source-covered now. Remaining item 08 work is retained historical callback/upload evidence and end-to-end A–E correlation, not relabeling current counters. The reported hours-long gap cause, supported-native recovery/device matrix, external/provider acceptance, identity/security and full-app UI/performance gates remain open. Current diagnostic counters cannot reconstruct past periods with missing evidence. No APK build/install/deploy or production verification occurred.
+
+## Stage 31 — durable startup binding, historical attendance boundaries and post-checkout queue visibility (3 December 2026)
+
+Repository root and dirty status reverified in `D:\Enterprise-Suite-Pro`; user edits retained. No repository AGENTS.md found by the scoped search. Code-only scope continued: no APK build/install, deploy/push, phone action or production write. Server compilation below is a local backend build, not an APK or deployment.
+
+### Reproduced defects and design choices
+
+| Ledger / priority | Before-fix evidence | Correction |
+|---|---|---|
+| D101 / P1 | Actual reconciliation/native adapter: a verified new attendance produced a local segment, then native startup threw. `tracking_attendance:<segment>` was absent because binding was written only after startup completed; later safe offline continuation could not prove the attendance link. Reproduction **0/1 pass**. | `createSession` accepts a validated attendance binding and stores the ID/context inside the same SQLite transaction as the new segment, before native startup. Reconciliation supplies server-verified context using the current authenticated owner. The ordinary native-failure retry fixture now resumes the same segment with an unavailable server and previously cached enabled policy. Existing definitive-denial/owner/permission protections remain. |
+| D102 / P1 | A closed attendance interval with points only in its middle returned no head/tail gap; an entire closed shift with zero points returned no diagnostic interval. Reproduction **0/1 pass**. | Shared diagnostics add explicit unverified start/end/zero-usable-fix intervals for supplied closed, unambiguous attendance pairs. Labels distinguish them from gaps between route points. Historical tracking policy and cause remain unknown, so the UI does not claim that the tracker was enabled, the employee was stationary, or particular work occurred. |
+| D103 / P2 | Mounted checked-out employee health screen hid pending-upload telemetry and its main description only said tracking starts at check-in. Reproduction **0/1 pass**. | Show pending count and oldest queued-point age without opening diagnostics after checkout, using already loaded data. When the queue empties the compact idle display returns. Pending health retains 15-second polling; verified empty idle state returns to 60 seconds. |
+
+The recovery fix is an atomic local persistence change, not an attendance submission or automatic checkout. Real in-memory SQLite tests cover successful binding, mismatched-owner rejection, rollback when the context write fails after the ID write, preservation of the previous active segment on transaction failure, and retry after rollback. A native startup failure after a successful commit retains both route ownership and binding. If the binding transaction itself cannot commit, no offline proof is fabricated. Historical identity review, permission requirements and true process-death/reboot behavior still require their separate acceptance evidence.
+
+Historical boundary diagnostics use the attendance rows already returned by the daily API: **three fixture queries before and after**, with no extra query/schema/index/migration. The algorithm sorts a copy of timestamp-valid points and advances through ordered, disjoint attendance windows; it does not scan the whole point set separately for each window. Stationary evidence can bound an interval without being presented as movement. Poor-accuracy/excluded fixes are counted as limited stored evidence. Exact five-minute boundaries do not create a gap; input points are not reordered in place. Repeated/invalid/open attendance events are not paired into invented shifts, and no midnight checkout is introduced. Cross-day attendance bounds are not supplied by this endpoint and remain unverified.
+
+Full paginated assembly calculates boundaries only after all raw pages arrive. A zero-point delta reuses geometry, but now compares attendance metadata before reusing diagnostics; a later checkout can therefore extend a tail interval even when no GPS points changed. The backend returns new boundary kinds only when the client requests `attendanceCoverage=1` and the point snapshot is complete/non-delta. Existing clients retain route-point-only diagnostics. Updated clients receiving older server responses keep the old-boundary limitation visible; assembled complete raw pages can compute boundaries locally. This opt-in plan avoids requiring an immediate coordinated release. The API field is additive; no database migration or production action occurred.
+
+### Updated flow and UX evidence
+
+```mermaid
+flowchart LR
+  A[Server-verified active attendance and tracking policy] --> B[Atomic local segment plus attendance binding]
+  B --> C[Native startup]
+  C -->|Startup fails after commit| D[Same bound segment available for permitted offline retry]
+  C --> E[Capture and local route queue]
+  E --> F[Existing upload and server storage]
+  F --> G[Complete day points plus recorded attendance pairs]
+  G --> H[Between-point gaps and unverified attendance boundaries]
+  H --> I[Labelled admin intervals; map geometry unchanged]
+  E --> J[Employee pending count and oldest age remain visible after checkout]
+```
+
+Code/mounted-fixture UI review: historical rows say “before first usable fix”, “after last usable fix” or “attendance window without usable fixes”; policy/cause uncertainty stays explicit. The list remains limited to five initial rows with Show more for all remaining intervals. Employee Account retains queue visibility after checkout and removes the summary when empty; no extra reads, timer or location watch were added. Existing map segmentation and future Nominatim/Valhalla integration are untouched. No screenshot, text-scale, battery or frame-time verification is claimed.
+
+Official references reviewed: [Expo TaskManager](https://docs.expo.dev/versions/latest/sdk/task-manager/) documents module-scope task definition/background runtime behavior; [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) documents background runtime/configuration constraints. This persistence fix does not guarantee that Android/OEM policies deliver callbacks after process termination or force-stop, and a code fixture is not reboot/full-shift evidence.
+
+### Validation and remaining gates
+
+Affected suite **125/125 pass**. The first full run found one existing query-order assertion after adding the capability flag; it was changed to validate actual `incremental`, `revision` and `attendanceCoverage` values. Final full suite **375/375 pass**, zero failures/skips, 64.07 seconds. `tsc --noEmit` passes. Changed-file ESLint: **0 errors / 2 pre-existing array-style warnings** in `types.ts` and `field-tracking.routes.ts`; no rule/test disabled. Local server compilation passes, bundle **553.9 KiB**. `git diff --check` passes. Logs: `.audit/2026-12-01/stage31-recovery-before.txt`, `stage31-gaps-before.txt`, `stage31-employee-before.txt`, `stage31-targeted.txt`, `stage31-tests.txt`, `stage31-typecheck.txt`, `stage31-lint.txt`, `stage31-server-build.txt`.
+
+Count: **103 specific fixes (+3), 27 source-covered / 13 broad open**. This advances items 08/22/32 without closing the broad native/history/UX acceptance gates. Still missing: retained historical callback/upload-failure evidence for complete A–E causality, observed cause of actual hours-long gaps, open/ambiguous/overnight attendance correlation, supported-native process/reboot/full-shift verification and broader identity/security/integration/UI performance acceptance. No APK was built or installed; nothing was deployed or claimed fixed in production.
+
+
+## Stage 32 — Overnight history, consistent gap evidence and employee queue age (3 December 2026)
+
+### Confirmed defects and corrections
+
+| Fix | Priority / confidence | Reproduction and cause | Correction / regression |
+|---|---|---|---|
+| D104 | P1 / confirmed source limitation | A 21:00 check-in on the preceding day and 06:00 checkout on the selected day produced no closed attendance pair because the daily query only read that day's events | New opt-in `attendanceCoverage=2` adds neighboring events, scoped by authorized workspace and verified raw identity aliases. Diagnostic windows clip to the selected day; the fixture produces the missing 360-minute interval. Same-day attendance events are unchanged |
+| D105 | P1 / confirmed | A stored route-eligible latitude of 95 split a ten-minute gap and was included in route output/activity. A poor-accuracy stationary flag could also appear as usable evidence | Shared historical validation now controls route geometry, latest usable coordinates, activity metrics and gap diagnostics. Original stored points are retained; rejected evidence is counted with bounded reason labels. Fixture output goes from three rendered anchors to two and retains one ten-minute gap |
+| D106 | P2 / confirmed | A future oldest-pending timestamp rendered as `0s ago`; a multi-day backlog only showed hours | Employee health labels `Future timestamp` and `1d 2h ago` for a 26-hour backlog. Mounted employee screen regression reproduces the old text and verifies the new display |
+
+D104 affects `server/routes/field-tracking.routes.ts`, shared `gap-diagnostics.ts`, `admin/history-loader.ts`, types and the admin detail note. D105 additionally updates `history-metrics.ts` and both daily/session map-output filters. D106 changes `components/TrackingHealthSetup.tsx`. Regressions cover shared algorithms, the real route handler with database adapters, paginated/incremental assembly and the mounted employee screen. No capture frequency, attendance business rule, source attendance record, database schema or map provider changed.
+
+### Overnight bounds, compatibility and performance
+
+The neighboring-event query covers the selected day plus 24 hours on either side, ordered by timestamp and ID, with a 2,001-row lookahead and a 2,000-event supported limit. Truncation returns `complete:false` with no misleading partial context; complete same-day attendance remains available. Open, repeated-check-in/ambiguous pairs and pairs outside the bounded context remain unverified. This is evidence coverage, not proof that historical tracking policy was enabled. No midnight checkout, worked-hours credit or payroll event is synthesized.
+
+Old clients retain their existing behavior: version 1 requests same-day boundaries, missing capability requests point-to-point diagnostics. The new field is additive and requires no migration. Complete raw-page assembly uses the full bounded context; an attendance-context-only delta invalidates diagnostic reuse while retaining the same geometry object. Old server responses retain their more limited coverage note.
+
+Measured fixture operation counts: opt-in unpaged daily metadata changes from **3 to 4 scoped data queries**, trading one bounded query for overnight context; legacy requests remain at three. Continuation pages return before attendance queries. Empty GPS deltas retain geometry identity even when neighboring checkout changes diagnostics. Employee age formatting adds **zero polling timers, location watches or database reads**. These are source/fixture measurements, not phone latency, battery or production MySQL query-plan results. No speculative index migration or dependency was added.
+
+### Background recovery and UI evidence
+
+`isCheckedIn` uses a current-user presence flag, not calendar-day equality. An explicit previous-day (25-hour-old) verified active shift test now removes native registration, makes restoration unavailable, and confirms permitted offline recovery reuses the original session/binding. A subsequent authoritative `active:null` stops registration and completes the local segment. Existing tests also cover explicit checkout, startup failure, account switches and permission failures. This is additional regression evidence for prior recovery work, **not another counted code fix** and not a native reboot/process-death test.
+
+Employee UI remains compact: existing oldest-pending text now communicates multi-day age or clock inconsistency accurately. Admin history uses a short note that overnight context is included while open/ambiguous attendance is unverified. No new card, modal, timer or GPS request. Source/mounted-fixture review only; no new phone screenshot or text-scale acceptance this stage.
+
+Current official guidance reviewed: [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) documents background runtime/native configuration and termination limits; [Android background location permissions](https://developer.android.com/develop/sensors-and-location/location/permissions/background) documents background grants and the effect of approximate foreground permission. A JS recovery path cannot guarantee OS callback delivery or execution after a true force-stop. The device/OEM and supported-native test matrix remains open.
+
+### Validation, count and next actions
+
+- Targeted suite **101/101 pass**. Full suite **383/383 pass**, zero failures/skips, 99.36 seconds. Final route regressions after preserving excluded-only history date selection: **11/11 pass**.
+- `tsc --noEmit` passes. Whole-repository ESLint: **0 errors / 48 warnings**; existing array-style warnings remain in touched metrics/types/server files. No test or rule disabled. Whole-tree warning count is a fresh observation, not a claimed Stage 32 cleanup.
+- Local backend compilation passes: **555.4 KiB**, versus Stage 31's 553.9 KiB. This is a server bundle, not an APK-size measurement. No APK build/install, Expo export, deploy, push, phone action or production write.
+- Evidence logs: `.audit/2026-12-01/stage32-before.txt`, `stage32-ui-before.txt`, `stage32-route-before.txt`, `stage32-targeted.txt`, `stage32-tests.txt`, `stage32-final-route-tests.txt`, `stage32-typecheck.txt`, `stage32-lint.txt`, `stage32-server-build.txt`. The initial development combined run exposed a misplaced context block; it was corrected before the final passing checks.
+
+Count: **103 → 106 specific fixes (+3)**; **27 source-covered / 13 broad open**. No broad item was reclassified merely because new unit tests pass. Next code priority remains retained, session-bound historical callback/filter/storage/upload diagnostics so unknown intervals can be distinguished with actual A–E evidence; open/ambiguous or longer attendance windows must not be guessed. The actual hours-long gap cause, installed-native process/reboot/full-shift behavior, production-like MySQL query plans, remaining identity/payroll/provider boundaries and complete employee UI/performance acceptance remain open. Later release requires explicit APK/deploy authorization and the approved test-user/device matrix.
+
+
+## Stage 33 — Retained capture summaries and native-error ownership (3 December 2026)
+
+### Evidence-backed changes
+
+| Fix | Severity / confidence | Reproduction / cause | Result |
+|---|---|---|---|
+| D107 | P1 / confirmed | `createSession` cleared the single `capture_diagnostics` state. A completed overnight shift's callback/save/rejection evidence disappeared on the next shift despite its route queue remaining | Capture summary archived at completion or replacement, before clearing presentation state, inside the existing ownership transaction. Up to 32 recent summaries remain inspectable on this phone |
+| D108 | P1 / confirmed | Native error callback captured an old session, awaited diagnostic recording, then invoked `maybeSendFieldHeartbeat()` without the original ID. Replacement during that await allowed heartbeat selection from the new active session | Error retry now passes the originating ID; heartbeat's existing guard rejects a mismatching active session. If SQLite cannot establish ownership, it sends no heartbeat. Scoped queue sync still runs independently |
+
+D107 changes `tracking/database.ts`, new pure `tracking/capture-archive.ts`, and `components/TrackingHealthSetup.tsx`. D108 changes `background-task.ts`. Actual orchestration and real in-memory SQLite regressions cover the changes. Prior dirty work was preserved; no source files or local route points were removed.
+
+### Storage, privacy and compatibility design
+
+The archive uses reserved `capture_archive:<sessionId>` keys in the existing `app_state` table; no schema migration is needed. Older clients ignore these additive keys. Each summary contains only the session identifier, archival time and an explicitly picked capture-diagnostics structure. Unknown rejection text becomes `other`; arbitrary coordinates, tokens and exception payloads are excluded. Lookup joins the corresponding completed local session and requires an exact employee owner. It does not infer historical aliases, share another user's archive or transfer it to an admin/server.
+
+Archival runs only at completion/replacement boundaries, not every location callback. The 32-summary retention cap is global to this app installation; insertion order prevents wall-clock corrections from controlling eviction. Cleanup deletes only archive keys. Location points, attendance, session-end retries and identity bindings remain intact. Reads first select at most 32 archive candidates before joining ownership, rather than scanning all historical sessions. Corrupt summaries are skipped so a valid prior summary can still be read.
+
+An inner savepoint isolates optional archival writes: their failure rolls back only the archival attempt and allows checkout/replacement to proceed. The outer ownership transaction still controls commit, so a failed attendance-binding write rolls back the provisional archive along with the replacement session. No fake attendance event or payroll change is involved. This does not promise successful archive persistence when storage itself fails.
+
+Official references reviewed: [Expo SQLite](https://docs.expo.dev/versions/latest/sdk/sqlite/) documents persistence and exclusive transaction APIs; [SQLite savepoints](https://www.sqlite.org/lang_savepoint.html) documents nested rollback/release and outer-transaction durability. Real SQLite tests validate the SQL/savepoint behavior; the installed Expo Android binary still needs native crash/durability acceptance.
+
+### Employee UX and measured source work
+
+Expanded tracking diagnostics now has a 44-point minimum-height **Previous shift summary** action. It shows a loading state, retryable generic failure, honest empty state, or saved capture counts and last callback age. The UI explicitly says the local capture summary does not establish a gap cause or confirm upload. It remains hidden until requested, and account/focus/panel scope changes invalidate stale results. No raw private error message appears in the UI.
+
+Mounted-screen operation checks: **0 archive reads before the employee taps**, one read per requested load/retry, no new interval or GPS watch. Existing capture-state update retains its **one metadata write**; archival adds work only at shift boundaries. Six real SQLite tests cover retention, owner isolation/privacy, replacement/checkout failures, transaction rollback, corrupt archives and operation counts. Three mounted-screen tests cover lazy loading, failure/retry, account changes and panel-close cancellation. These are code/fixture measurements, not frame-time/battery evidence; there was no phone inspection this stage.
+
+```mermaid
+flowchart LR
+  A[Native batch or error] --> B[Bind original local session]
+  B --> C[Current capture counters and durable point queue]
+  B --> D[Heartbeat uses same session ID]
+  C --> E[Local segment closes or is replaced]
+  E --> F[Sanitized capture snapshot in ownership transaction]
+  F --> G[At most 32 local summaries]
+  G --> H[Exact-owner employee read on tap]
+  D --> I[Replacement or unknown session cannot inherit error heartbeat]
+```
+
+### Validation and limits
+
+- Full suite **393/393 pass**, zero failures/skips, 131.82 seconds. Final affected suite after UI memoization adjustment **86/86 pass**. Final bounded-lookup SQLite regressions **8/8 pass**.
+- Final `tsc --noEmit` passes. Changed-file ESLint **0 errors / 0 warnings**; no rule disabled. Lint initially caught an effect-driven extra render and mismatched memo dependencies; both were corrected before final checks. Stage 32 whole-tree lint remains **0 errors / 48 warnings** as existing debt.
+- Backend code is unchanged in Stage 33; prior local compilation baseline remains **555.4 KiB**. No app/native build, install, export or deploy. No MySQL or production data mutation, device action or provider call.
+- Logs: `.audit/2026-12-01/stage33-background-before.txt`, `stage33-archive-before.txt`, `stage33-targeted.txt`, `stage33-tests.txt`, `stage33-final-sqlite.txt`, `stage33-typecheck.txt`, `stage33-lint.txt`, `stage33-diff-check.txt`.
+
+Count: **106 → 108 specific fixes (+2)**, **27 source-covered / 13 broad open**. Archive and its employee UI are counted together. The new summary is local, bounded end-of-segment evidence, not historical interval telemetry: missing callbacks cannot be reconstructed, old pre-update losses cannot be recovered, upload/ack/failure history is not retained here, and admins cannot yet query these local summaries. End-to-end A–E historical correlation, actual hours-long-gap causality, approved supported-native process/reboot/full-shift tests and the other broad identity/provider/payroll/security/UI/performance gates remain open. Next code work should retain bounded upload outcomes and historical interval evidence with session ownership, retry and server compatibility tests, then connect only verified evidence to admin gap explanations.
+
+## Stage 34 — Queue acknowledgement integrity and retained upload evidence (3 December 2026)
+
+### Confirmed defects and implementation
+
+| Fix | Severity / confidence | Before evidence | Implemented result |
+|---|---|---|---|
+| D109 | P1 / confirmed | Duplicate accepted IDs or IDs in both accepted/rejected lists passed the subset-only check. The lists used separate local transactions | Strict validation rejects malformed, duplicate, contradictory or foreign IDs before queue mutation. One transaction handles both lists and counts only newly acknowledged rows |
+| D110 | P1 / confirmed | Recovering an old queued segment replaced the acknowledgement belonging to a replacement shift; the UI discarded that mismatched receipt | Current presentation receipts use active-session/current-account guards. Original-segment acknowledgement history lives separately |
+| D111 | P1 / confirmed evidence limitation | Point-upload attempts and failures were current presentation state only, lost across checkout/rotation | Bounded local summaries retain attempts, offline observations, safe failure categories and acknowledged point counts; employee historical view reads them on demand |
+
+The initial runtime regressions reproduced D109/D110: **0/2 pass before fix**. Real SQLite now verifies that an injected second-row failure rolls back both acknowledgement lists, leaving the batch pending. Replaying a committed acknowledgement changes zero rows and does not add duplicate point counts. Partial server replies retry omitted points in original order with original capture times. Unknown or contradictory replies do not silently drain evidence.
+
+Files: `tracking/sync.ts`, `tracking/database.ts`, new `tracking/upload-diagnostics.ts`, `tracking/capture-archive.ts`, `components/TrackingHealthSetup.tsx` and runtime/SQLite/screen tests. No capture policy, attendance/geofence/payroll rule, backend endpoint or map provider changed.
+
+### Persistence and performance decisions
+
+Upload metadata uses additive `upload_diagnostics:<sessionId>` keys in the existing SQLite `app_state` table. No schema/server migration is needed; older clients ignore the keys. Retention is bounded to 32 recently updated upload summaries across the installation, independently of 32 capture summaries. Explicit fields and enumerated failure codes exclude arbitrary credentials, URLs, response bodies, coordinates and exception messages. Reads join the original local session owner; historical aliases are not guessed.
+
+Attempts, failures and offline observations use a short exclusive transaction. Repeated unchanged offline observations within 60 seconds cause **zero additional writes**; backwards clock changes do not indefinitely suppress observations. The existing 360-call empty-queue regression still verifies **zero network probes, pruning or health writes**. Metadata adds work per nonempty upload attempt, not per GPS fix, and adds no timer/network request. The employee previous-shift read joins capture and optional upload metadata in one bounded query with no eager read/polling.
+
+Acknowledgement metadata is written within the queue transaction under a savepoint. Optional metadata failure can roll back the observation without blocking successfully acknowledged queue rows. Actual SQLite row-change counts prevent double-counting replayed points while the metadata is retained. Attempt/batch counters represent recorded operations, not globally unique network calls; eviction or corruption restarts the displayed observation window. The mixed accepted/rejected path now uses one acknowledgement transaction instead of two. No phone latency/battery improvement is claimed.
+
+These choices follow [Expo SQLite exclusive transactions](https://docs.expo.dev/versions/latest/sdk/sqlite/) and [SQLite savepoint semantics](https://www.sqlite.org/lang_savepoint.html), reviewed in Stage 33. Node SQLite tests validate SQL/rollback behavior, not Android process-death durability.
+
+### Employee UI and data flow
+
+The existing **Previous shift summary** action now distinguishes **Attempt started; outcome not recorded**, **Offline when last checked**, categorized failure (including local acknowledgement failure), and **Server acknowledgement recorded**. Accepted and rejected point counts remain separate. Missing metadata says upload history was not recorded. Capture counts alone are not presented as upload proof or a gap cause. Source/mounted-fixture UX evidence only; no new phone screenshot or text-scale acceptance.
+
+```mermaid
+flowchart LR
+  A[Owned pending batch with original timestamps] --> B[Record bounded attempt]
+  B --> C[Authenticated upload]
+  C -->|Failure| D[Safe failure category on original segment]
+  C --> E[Validate response lists, IDs and timestamp]
+  E -->|Invalid| F[Keep queue for retry]
+  E -->|Valid| G[Atomic accepted and rejected acknowledgement]
+  G --> H[Optional bounded upload receipt]
+  G --> I[Current receipt only if session and account match]
+  H --> J[Exact-owner historical summary on tap]
+```
+
+### Validation and remaining work
+
+- First affected run **97/97 pass**. Full suite **406/406 pass**, zero failures/skips, **108.92 seconds**, including final partial-response and employee outcome-display tests.
+- Final `tsc --noEmit` passes. Changed-file ESLint **0 errors / 0 warnings**; diff check passes. No test/rule disabled. Stage 32 whole-tree debt remains 48 warnings.
+- Backend source is unchanged; last local compilation remains Stage 32 **555.4 KiB**. No APK/app build, install, deploy, push, phone action, MySQL mutation or production write.
+- Logs: `.audit/2026-12-01/stage34-before.txt`, `stage34-targeted.txt`, `stage34-tests.txt`, `stage34-typecheck.txt`, `stage34-lint.txt`, `stage34-diff-check.txt`.
+
+Count: **108 → 111 specific fixes (+3)**; **27 source-covered / 13 broad open**. Parser/atomic queue correction is counted together, as are upload retention and its employee UI. These remain local bounded summaries, not per-interval callback/filter/upload telemetry, a server/admin diagnostics endpoint, session-end delivery history or proof of admin map completeness. Optional metadata failures and pre-update losses cannot be reconstructed. Actual hours-long gap causes and supported-native full-shift/process/reboot/OEM behavior remain unverified. Next source work: bounded time-window correlation and safe server/admin ingestion, with session ownership, retry and mixed-version tests. Wider reminder/provider, identity, payroll, security and UI/performance release gates remain in the 13-item register.
+
+## Stage 35 — Historical diagnostics as one complete source bundle (3 December 2026)
+
+This stage addresses major item **08**, rather than counting each internal change as another completed product requirement. D112 comprises the local observation/outbox, authenticated ingestion, historical read and gap inspection, admin UI, compatibility plan and regression/integration coverage together. **The reported hours-long GPS gaps have not been reproduced or explained on a phone.** Item 03 retains that requirement; items 22/38/40 retain native recovery, full-shift and measured device acceptance. Source coverage of diagnostics is not continuous collection, route accuracy or production verification.
+
+### Evidence, design and scope
+
+| Finding | Severity / confidence | Reproduction / evidence | Implemented result |
+|---|---|---|---|
+| Historical native/upload observations did not reach the admin selected-day view | P1 / confirmed source limitation | Stage 34 retained only local segment summaries; historical API had stored-point exclusion evidence but no device observation timeline | Immutable, coordinate-free observations flow through a bounded SQLite outbox to scoped MySQL/API history and an on-demand admin view |
+| Missing data could not identify which stage needed inspection | P1 / confirmed evidence limitation, not the original GPS root cause | Local pending counts, callback/rejection counters and upload outcomes were disconnected from historical gaps | A–D observations correlate only to matching sessions and observed intervals; E has an independent bounded stored-point check. Missing evidence stays unknown |
+| Late commits can invalidate a cursor based on auto-increment alone | P1 / confirmed integration race in the new path | A lower ID commits after page one while a higher ID was already visible | Repeatable-read pages with immutable snapshot and total validation reject changed coverage rather than silently skip it |
+| Optional diagnostics must not corrupt core queues or block healthy heartbeat delivery | P1 / tested failure boundary | Lost successful response, malformed acknowledgements, identity switches, corrupt local optional payload and diagnostic write failure fixtures | Idempotent retry, original ownership, explicit loss count and independent delivery; heartbeat starts without waiting for platform probes, but task completion awaits local observation |
+
+`diagnostic-history.ts` is the shared strict contract. Payloads contain only IDs, timestamps, counters, enumerated rejection/upload codes, accuracy and observable environment states. No coordinates, arbitrary exception text, URLs, token or employee movement geometry are added to diagnostic payloads/logs. Capture count validation prevents malformed or another session's state becoming a fabricated zero-callback observation. First usable-fix time remains unknown for older counters that already had accepted fixes. Rejection time is its receipt time, so a stale fix does not misdate the rejection.
+
+### Actual flow and interactions
+
+```mermaid
+flowchart LR
+  A[Android location delivery] --> B[Module-registered background task]
+  B --> C[Filter, original timestamp and owner checks]
+  C --> D[SQLite location points and upload queue]
+  D --> E[Authenticated point upload and retry]
+  E --> F[Server validation and MySQL points]
+  F --> G[Daily API snapshot and incremental pages]
+  G --> H[Segmented map, gaps and activity]
+  B --> I[Independent attendance geofence processing]
+  C --> J[Session capture counters]
+  E --> K[Session upload outcomes]
+  J --> L[Bounded device observation]
+  K --> L
+  D --> L
+  M[Permission, provider and registration reads] --> L
+  L --> N[Separate immutable SQLite diagnostic outbox]
+  N --> O[Verified-alias batch ingestion and transaction]
+  O --> P[Diagnostic MySQL history]
+  P --> Q[Admin opens historical diagnostics]
+  Q --> R[Session and interval correlation with honest unknowns]
+  F --> S[Explicit stored-point inspection, counts only]
+  S --> R
+  T[Attendance check-in and checkout] --> U[Bound session and final capture archive]
+  U --> L
+  V[Visit navigation] --> C
+```
+
+Visits do not enable or gate this path. No role restriction was added to employee collection/upload. Manual checkout, attendance geofence handling, movement capture frequency, original route timestamps, Nominatim and Valhalla remain unchanged. Observations on retained historical owners require a verified alias and retain the original ID. A changed account cancels pending publication; delivery independently revalidates ownership server-side.
+
+### Bounds and measurable source behavior
+
+| Operation | Bound / observed fixture behavior |
+|---|---|
+| Observation frequency | At most once per five minutes per active segment, plus best-effort final segment observation; no change to GPS sampling |
+| Native probes | Four read-only permission/provider/registration reads only when an observation is due; concurrent two-second deadlines return unknown on unavailable/hung native APIs. No settings prompts |
+| SQLite footprint | 4,096 optional observations across the installation; retention/corruption loss disclosed in later observations. Tests confirm route/session rows are not evicted |
+| Diagnostic delivery | Empty queue: zero network requests. Nonempty retry no more than once/minute; up to four batches of 24; unsupported HTTP 404/405 backs off ten minutes and retains the queue |
+| Admin history | Zero requests while collapsed; explicit opening/focus/refresh only, no periodic diagnostic polling. Up to 200 samples/page, 32 pages; larger history is labelled partial |
+| UI work | Eight gap explanations initially, eight more per tap; no extra directory or route reload to expand explanations |
+| Independent gap inspection | Explicit tap; duplicate taps coalesced; at most 500 records inspected plus one sentinel. Returns counts, completeness and check time only |
+| Server storage | Immutable ID/payload comparison and atomic batches; actor/workspace/original-session checks; 30 accepted upload requests/actor/minute per process |
+
+These are source/fixture bounds, not measured Android CPU, network latency, movement coverage or battery savings. Historical snapshots describe observed moments, not everything between them. A server acknowledgement, heartbeat or large point count is never presented as proof that a continuous path was captured/rendered. Stored-point inspection says when newly uploaded evidence or an API/map omission needs further checking; it cannot distinguish those without refreshing/comparing the route.
+
+### Admin UX and compatibility
+
+Within selected-employee details, **Historical gap diagnostics** is collapsed by default, separate from **Current device diagnostics**. Opening it shows the selected date, observation count and retained/partial coverage, available first-fix latency, last observed registration/permissions/provider state, session counters and gap explanations. **Check stored points** is an explicit per-gap action. Missing/error/unsupported states offer refresh without clearing the actual route. Account, employee, workspace/date changes and blur discard obsolete responses. Touch actions retain 44-point minimum height. This is JSX/callback fixture validation and source screen description; no new phone screenshot or large-text visual acceptance was performed.
+
+Schema plan: `server/sql/2026-12-03-tracking-diagnostics.sql` is an additive, reviewable table/index definition, tested against the runtime DDL. Existing route, attendance, payroll and identity schemas are not rewritten. New clients create the separate local SQLite table using the existing initialization path. Backend code lazily ensures its optional table; creation/permission/DB failure returns an explicit unavailable response and does not block point uploads. For a later approved rollout, pre-create and inspect this table on a disposable/staging copy, check app/server mixed versions, then approve production migration/deployment separately. Rollback can return to the older application/server while leaving optional tables intact; do not drop route or attendance data. **No production migration was run.**
+
+The history API restricts visibility to the last 30 days even before physical cleanup. Each successful ingestion deletes at most 1,000 expired diagnostic rows; expiry cleanup is ingestion-driven, so inactive-service physical retention can exceed 30 days until another ingestion. Operational scheduled retention, backups and the wider movement-data privacy audit remain item 36. Existing endpoint authentication/role/workspace policies apply; this stage's fixture checks are not a complete stale-authority audit of every location endpoint.
+
+### Platform and verification boundary
+
+Current official [Expo Location documentation](https://docs.expo.dev/versions/latest/sdk/location/) and [Android background location guidance](https://developer.android.com/develop/sensors-and-location/location/background) retain permission, background-execution and device-policy limitations. Observations run only when the app/task executes; no JavaScript timer guarantees a callback or recovery after termination/force-stop. Registration is observed through the available Expo API; actual foreground-service execution and battery-optimization state are explicitly **unobserved**, not inferred healthy. Installed supported-native validation remains required. [Expo SQLite documentation](https://docs.expo.dev/versions/latest/sdk/sqlite/) describes persistence and exclusive transaction behavior; real SQLite adapter tests verify SQL/rollback here but do not establish native process-death durability.
+
+Validation checkpoints: **417/417** complete-suite tests passed before the final migration/paging/task-completion additions; **59/59** disposable MySQL groups passed, followed by **14/14** final baseline/diagnostic MySQL checks including mock-fix exclusion and read retention. Both generated containers were removed after ownership verification. Final full-suite, typecheck and lint results are recorded in the handoff below. Local server compilation: **570.3 KiB** (Stage 32: 555.4 KiB); this is a server artifact, not an APK or mobile performance measurement. No APK/app export, install, deploy, push, production DB write, phone setting or attendance record action occurred.
+
+### Final handoff and count
+
+- **Implemented and source/integration verified:** the complete item-08 bundle. Final full suite **420/420 pass**, zero failed/skipped tests, **210.07 seconds** under concurrent static checking. After lint identified a new ref write during render, the write moved into the focus effect; the final component rerun passes **3/3**, with no rule disabled. This timing is test-run duration, not app performance.
+- Final `tsc --noEmit` passes. Final whole-repository ESLint: **0 errors / 48 pre-existing warnings**, matching the Stage 32 warning baseline. New diagnostic source/test targeted lint: **0 errors / 0 warnings**. `git diff --check` passes. Original uncommitted work and the reported `hgvh` ownership boundary remain preserved.
+- **Not phone-verified:** the new historical panel, text scales, native callback timing, observation durability under process death, offline drain latency, first-fix latency, provider/battery state and actual map display on a supported installed binary. No device action was taken in this stage.
+- **Still open:** the original 12 IDs **03, 19, 22, 23, 26, 32, 33, 35, 36, 38, 39, 40**. No actual employee route was used to establish an hours-long gap cause, and no provider/payroll/production acceptance is inferred from these tests.
+- **Next source bundle:** remaining background/overnight recovery and current identity/authorization boundaries, using the new diagnostic evidence path rather than changing capture frequency without a reproduction. For release: review/preflight the additive migration on staging, verify old/new app-server combinations, obtain separate authorization for native build/install/deployment, then run the approved non-admin/no-visit/known-movement/offline/termination/overnight matrix and compare coverage/latency/battery. A true force-stop cannot be advertised as uninterrupted tracking.
+
+**Major count: 27 source-covered / 13 open → 28 source-covered / 12 open. Specific ledger: 111 → 112 (D112 counts the entire coherent bundle once).** All 40 original rows remain; item 08 moved to source-covered, while its real-world acceptance remains explicitly in the existing device/root-cause gates. This follows the same source-covered standard as items 01/02/06/10, not a claim of production completion.
+
+Final artifacts: `.audit/2026-12-01/stage35-full-tests-final.log`, `stage35-ui-final.log`, `stage35-typecheck-final.log`, `stage35-lint-full-final.log`, `stage35-lint-final.log`, `stage35-mysql.log`, `stage35-mysql-final.log`, `stage35-server-build-final.log`, `stage35-diff-check.log`. These contain fixture outcomes/static-check results; no employee routes or credentials were added.
+
+## Stage 36 — Background recovery and overnight tracking bundle (4 December 2026)
+
+D113 groups the related recovery changes together. **Major count remains 28 source-covered / 12 open; specific ledger 112 → 113.** Item 22 is advanced in source but remains open under its existing installed-native process-death/reboot/OEM acceptance gate. This stage does not reclassify that gate to inflate the count. The reported hours-long movement gaps remain unproven (03), and the broader manual/geofence/payroll lifecycle remains open (23).
+
+### Confirmed defects and implemented behavior
+
+| Area | Evidence and correction | Confidence / reproduction |
+|---|---|---|
+| Checkout lock inversion | A serialized attendance event awaited tracker stop; tracker stop awaited the same attendance queue to hand back the watchdog. Native event wrappers now finish their attendance queue operation before awaiting tracker cleanup. | Confirmed source lock cycle; the actual attendance module test awaits a stop adapter that re-enters the actual watchdog handoff and completes. Not an observed cause of the reported employee GPS gaps. |
+| Cleanup lost on JS restart | Confirmed geofence checkout now persists an owner/attendance-scoped stop intent before removing its submission queue entry. The intent is retried outside the attendance queue, retained on failure, and removed only if the stored intent still matches. | Actual module with retained AsyncStorage adapter across two JS runtimes: failed stop retries without submitting another checkout. Android storage/process durability still needs device evidence. |
+| Stale checkout stops newer activity | Delayed cleanup checks the local attendance binding inside the tracker lifecycle queue. A different shift is skipped without cancelling its restoration or visit navigation. Missing/historical ownership requires authoritative proof; an orphan producer is stopped only after current checkout evidence. | Tests cover replacement attendance, offline unknown ownership, concurrent restore, orphan registration and retry after local segment completion. |
+| Queued checkout cleanup failure | The offline queue passes the original attendance ID to cleanup and retains its idempotent submission until cleanup succeeds. A replacement-shift result does not change its checked-in flag or publish a stale checkout notification. | Actual mobile API with adapters covers native-stop failure/retry using the same request ID, queue retention and replacement-shift isolation. Legacy manual entries without an attendance ID and the broader simultaneous screen/business-flow matrix remain under 23. |
+| Registered but silent producer | Foreground reconciliation uses native callback evidence, not movement or upload success. Five minutes of silence permits bounded native re-registration of the same local session. Attempts survive JS reload: two automatic attempts per unchanged callback episode, five-minute cooldown; an explicitly successful registration that disappears permits one immediate repair. An explicit visible Retry remains available. | Decision/runtime regressions cover no callbacks, fresh stationary callbacks, future clock, outage, failed startup, missing registration, repeated reload/reconciliation and fresh-callback recovery. These thresholds are foreground repair policy, not a guaranteed background detection deadline. |
+| Misleading startup health | A new/restarted registration, or a retained registration with no callback evidence, stays `starting`. Mere registration and upload success do not certify GPS capture. Waiting/exhausted recovery remains actionable and degraded. | Runtime regression covers passive repeated refresh before the first callback. |
+| Competing native producers / unsafe start | Unreadable registration is not treated as OFF. Watchdog handoff verifies that stop actually succeeded. New/restarted field producers require visible app state, rechecked after native awaits; failed handoff cannot silently start another producer. Unknown Android precision is not treated as fine permission. | Permission, failed/no-op native stop, unknown registration, visibility and cancellation tests. GPS request frequency and existing Nominatim/Valhalla integration remain unchanged. |
+| Overnight state | Offline continuation requires the local checked-in flag plus the existing verified owner/workspace/attendance binding and cached enabled policy. A stale caller hint cannot revive a locally checked-out shift. Midnight does not rotate a route or fabricate attendance. | Actual SQLite queries through a fresh database module preserve the binding, points on both sides of IST midnight, original timestamps/order and recovery budget. Actual MySQL active-attendance lookup in a reopened server runtime recovers a historical-ID overnight check-in, ignores another workspace's checkout and honors the correct geofence checkout source. |
+
+### Recovery and checkout interactions
+
+```mermaid
+flowchart TD
+  OS[Android persisted task / location callback] --> Capture[Capture and filter]
+  Capture --> Queue[SQLite original session and ordered queue]
+  Queue --> Upload[Retry and authenticated upload]
+  Upload --> API[Server storage / historical admin route]
+  OS --> Attendance[Serialized attendance geofence verification]
+  Attendance --> Receipt[Confirmed checkout + durable scoped stop intent]
+  Receipt --> Released[Release attendance queue]
+  Released --> Stop[Serialized tracker cleanup; verify attendance binding]
+  Stop --> Handoff[Attendance watchdog handoff]
+  Foreground[Visible app reconciliation] --> Proof[Verify current identity, attendance and policy]
+  Proof --> Repair[Inspect callback and registration; bounded recovery]
+  Repair --> Queue
+```
+
+Queue handoff now has a single direction when a native event awaits completion. Recovery retains the original route segment and pending points; it does not mark missing intervals as travelled. Visit navigation is notified only when scoped checkout cleanup applies. A system or geofence checkout remains distinct from a manual action; no payroll calculation or cutoff business rule was changed.
+
+### Native evidence and employee UI boundary
+
+Global background task imports remain at app startup. The installed Expo SDK source includes persisted task restoration and a boot/package-replaced receiver; its location consumer attempts foreground-service promotion on host resume and refuses promotion while the app is backgrounded. Registration alone therefore cannot prove an executing foreground service. No native source or manifest was modified in this stage.
+
+The employee tracking setup adds a concise active-shift reminder to reopen Attendance after a phone restart and explains that force-stop may prevent recovery until reopening. Existing permission, provider and OEM battery guidance remains. No new permission prompt, phone setting change or physical UI verification was performed.
+
+Current official documentation was checked on 4 December 2026: [Expo Location](https://docs.expo.dev/versions/latest/sdk/location/) describes background permissions and termination/OEM limits; [Expo TaskManager](https://docs.expo.dev/versions/latest/sdk/task-manager/) requires global task definition and distinguishes persistent registration from task execution; [Android foreground-service start restrictions](https://developer.android.com/develop/background-work/services/fgs/restrictions-bg-start) restrict background service starts, including location permission considerations. The conservative visible-app repair path follows these constraints. It cannot guarantee capture after force-stop, reboot, OEM termination or loss of permissions/providers.
+
+### Verification record
+
+Final full regression: **436/436 pass**, zero failures/cancellations/skips (384.59 seconds). Final typecheck passes. Whole-tree ESLint completed with **0 errors / 48 existing warnings**; after the last queue changes, final lint of all Stage 36 source/tests completed with **0 errors / 3 existing attendance-api warnings**. Final diff check passes. MySQL **60/60 groups passed** against an owned disposable local MySQL 8.4 container, which was removed; no production database was used. The new overnight integration check is part of this total. The existing backend compiles locally to **570.3 KiB**. Initial full regression passed **434/434** before the final queue cleanup expansion; it is not substituted for the final rerun. An intermediate checkout regression correctly caught a fixture still returning `void` after the lifecycle contract became a boolean; the fixture now returns the real successful contract, with separate false/rejection tests retained. No test was skipped or disabled.
+
+Before/after source-level observations: stale registration now has at most two automatic repair attempts per unchanged callback episode instead of no passive repair; unknown/ineffective handoff causes zero replacement starts; old checkout cleanup leaves replacement navigation untouched; pending stop survives simulated JS restart; overnight points keep their original IDs, times and order. These are deterministic operation/state checks, not measured battery, route accuracy, time-to-first-fix or phone responsiveness. Phone/full-shift acceptance remains 03/22/38/40. No APK/app export, installation, deployment, push or production mutation was performed.
+
+Final run logs (local, ignored): `.audit/2026-12-01/stage36-full-final.log`, `stage36-mysql.log`, `stage36-typecheck-complete.log`, `stage36-lint.log`, `stage36-lint-complete.log`, `stage36-server-build.log` and `stage36-diff-final.log`. Next source priority: remaining legacy/unbound manual attendance and visit/checkout races (23), then identity/authorization boundaries (26/36). Broad recovery acceptance stays open until the approved native matrix is actually executed.
+
+## Stage 37 — Manual checkout/visit races, then account-session isolation (4 December 2026)
+
+Two source bundles are grouped as **D114 and D115**, taking the specific ledger **113 → 115**. The broad count remains **28 source-covered / 12 open**. Item 23 also includes external payroll/rejected-close business acceptance and the native race matrix; item 26 also includes unresolved historical identity/provisioning paths. Those requirements have not disappeared simply because these source bundles pass tests. No APK build/install, app export, deploy, push, production mutation or phone action was performed.
+
+### D114: manual checkout and visit lifecycle
+
+| Confirmed defect | Implemented correction and evidence |
+|---|---|
+| P0: Manual checkout did not validate its intended attendance ID. A delayed request could target a replacement shift. | The screen captures the expected shift before asynchronous biometric/GPS work. The server checks the supplied ID under the canonical attendance lock; legacy evidence predating the current check-in is rejected. Committed retries still return the original receipt. Actual HTTP tests cover stale binding, legacy evidence and replay after a new check-in. |
+| P0: Checkout cleanup was durable only on the background geofence path; an older receipt could stop newer activity. | Shared serialized cleanup storage now records confirmed bound manual, foreground and background checkouts before success returns. It retains multiple owner/shift intents, reads the old single-intent format, and removes only completed intents. Legacy unbound receipts require server-confirmed current closure before native/navigation cleanup. Offline uncertainty retains the retry instead of stopping a potentially new shift. |
+| P1: Late permission/watch startup, GPS callback, hydration or arrival response could resurrect or change a stopped/replaced navigator. | Provider operations capture a generation before awaits; obsolete subscriptions remove themselves and stale callbacks/arrival responses have no side effects. Persistence writes are ordered. Saved active navigation must match the current attendance; unbound legacy saves are previews. Screen directions and visit actions also use scope/revision guards and immediate double-tap exclusion. Actual hook/callback tests cover checkout, unmount, workspace changes, replacement visit and late completion. |
+| P1: Starting directions attached a watcher, then the active-state effect attached another. | The effect now attaches only a hydrated active navigator with no existing watcher. A successful start has **one** watcher in the runtime harness. GPS cadence is unchanged. This is a source operation count, not battery/frame-time measurement. |
+| P0: Visit arrival/start/completion checked attendance outside the checkout/Save Access lock. | All three mutations now share the canonical attendance lock, then resolve current attendance and identity. Existing start/completion transactions reuse the held connection and row locks. Optional expected-attendance IDs reject shifted contexts; missing/different attendance workspaces fail closed. Real MySQL tests exercise checkout-first, visit-first and concurrent starts across independent runtimes. |
+| P1: Cancellation between arrival read and update could still return successful arrival. | Arrival requires an affected row before returning success. A real MySQL barrier test cancels after the read and verifies HTTP 409, cancelled status and no arrival timestamp. |
+| P1: A false result from tracking reconciliation conflated disabled tracking with ended attendance. | Navigation checkout notification now follows verified absence of attendance, rather than the capture-enabled flag. The regression preserves directions when admin tracking is OFF while attendance remains active, then signals checkout when attendance actually ends. |
+
+Manual/foreground response handling now checks the current account and replacement local attendance before changing its UI/checked-in state. Checkout retry keys include the attendance ID, so an uncertain request from an old shift cannot be reused for a newly selected shift. The local checked-in writer accepts an expected owner. Historical attendance fallback uses matching-workspace checkout evidence. No payroll/worked-hours formula, visit schedule rule, geofence accuracy threshold or GPS sampling interval was changed.
+
+### D115: account/session ownership
+
+Confirmed source risks: a selected account with no own token could fall back to another stored/global token; issuing a new login overwrote the previously selected account's token before `/auth/me` verified the new account; late auth/status responses could clear a new token or write attendance state into the replacement account.
+
+The selected account now uses only its own token. Signed-out bootstrap retains the explicit global pending token, but never chooses an arbitrary sole saved-account token. Sign-in issuance stores a pending token without replacing the selected account bearer. `/auth/me` explicitly uses that issued token; hydration binds the verified token before publishing the selected user and rejects changed account/proof. Token removal no longer promotes another account into the global slot. Stale invalidation rechecks the expected token at removal. Attendance requests check both expected owner and token before send/after response, and status reads spanning an attendance mutation cannot update the local flag.
+
+Tests execute the actual storage functions with explicit storage adapters and the actual attendance API transport: fresh sign-in, account switch, preserved previous token, missing token, superseded login, stale invalidation, explicit bearer selection, delayed attendance response and attendance-scoped retry IDs. These checks do not certify every historical migration/provisioning consumer or native AsyncStorage behavior under process death. Identical-ID recreation, missing identity evidence and broader authorization remain open under 26/36; no guessed account linking was added.
+
+### Data flow and compatibility
+
+```mermaid
+flowchart LR
+  Tap[Manual checkout / visit action] --> Binding[Capture owner and expected attendance]
+  Binding --> Evidence[Fresh action GPS / required identity check]
+  Evidence --> Lock[Canonical server attendance lock]
+  Lock --> Commit[Attendance receipt or visit row transaction]
+  Commit -->|Checkout only| Receipt[Durable scoped checkout cleanup]
+  Receipt --> Tracker[Serialized tracker stop]
+  Tracker --> Nav[Invalidate the matching navigator]
+  Login[Issued login token] --> Verify[Explicit-token auth/me]
+  Verify --> Owner[Bind token to verified user before selection]
+```
+
+The new visit attendance field is optional, and the existing manual attendance field is now enforced. No schema migration or dependency is added. Older servers ignore the new binding, so deployment ordering/mixed-version acceptance remains a release gate: server validation must be present before claiming the new stale-shift protection on a deployed client. Existing Nominatim/Valhalla work is retained.
+
+Employee UX changes are behavioral: double taps coalesce; cancelled/changed flows stop showing busy state; late responses do not reopen another visit or announce an obsolete arrival; valid active directions survive the Live Tracking policy being switched off. No physical layout, large-text, voice, permission or navigation acceptance is claimed in this stage.
+
+### Verification and remaining gates
+
+Actual disposable MySQL **64/64 groups pass**, including four new visit/attendance/cancellation groups; the owned container was removed. Initial whole regression passed 448/448, then 452/452 after token changes; the final rerun includes the final legacy-cleanup/policy-off regressions and is recorded below. Backend compilation passes at **572.2 KiB**. Logs remain local under `.audit/2026-12-01/stage37-*`; no secrets or employee routes are included in this report.
+
+Still open: real manual/geofence/native process races and full-shift device evidence; external payroll receipt/rejected-close acceptance; remaining provisioning/identity-generation and authorization consumers; representative phone performance/large-text testing. Source test passes do not prove deployed behavior or production readiness.
+
+Final Stage 37 verification: **454/454 complete regressions pass**, zero skipped/cancelled/failing (105.60 seconds); **64/64 disposable MySQL groups pass**. Final typecheck passes. Whole-tree lint passes with **0 errors / 48 existing warnings**, followed by clean final tracker/lifecycle/test lint after the last changes. `git diff --check` passes. New helpers and tests add no package dependency or schema change. Final logs: `stage37-release-checks.log`, `stage37-mysql-final.log`, `stage37-typecheck-release.log`, `stage37-lint-final.log`, `stage37-last-lint.log`, `stage37-server-build.log` and `stage37-diff-check.log` under `.audit/2026-12-01/`.
+
+Counter handoff: **115 specific source fixes/improvements; 28 source-covered / 12 open broad work items**. D114 and D115 count whole related bundles, not individual assertions. Next source work is the remaining identity/provisioning and authorization consumers, including ambiguous/recreated identity evidence and authoritative workspace/role boundaries; remaining payroll acceptance and approved native/full-shift tests still have their own gates.
+
+
+## Stage 38 — identity namespace and authenticated workspace isolation (4 December 2026)
+
+Priority: remaining identity/provisioning and authorization consumers after Stage 37's attendance/visit race bundle. Repository root reconfirmed as `D:/Enterprise-Suite-Pro`; existing changes preserved. No native build, install, export, deployment, production database or device action.
+
+### Confirmed defects and corrections
+
+| ID | Severity / evidence | Reproduction and affected files | Correction / confidence |
+|---|---|---|---|
+| D116 | P0 cross-owner historical identity risk; three new regressions failed before the correction | Give an approved request `req` to account A and an approved app user `access_req` to B; both email groups previously emitted the same alias. A current numeric/prefixed ID occupied by an app account with another email had a similar problem. Separately, an approved `access_` app user without its request row remained isolated despite surviving approved evidence. `server/services/identity-recovery.ts` | Individual and indexed roster recovery validate every emitted app/request alias against occupied IDs. Numeric prefix case is normalized in the bulk index. Reviewed output receives the same check. Missing request can fall back to the exact approved app row; conflicts require review. High confidence from reproduced source failures; no assertion that a production employee suffered this collision. |
+| D117 | P0 authenticated profile/workspace isolation risk; actual handler/function tests | A token for account A and an email cache returning account B previously allowed `/auth/me`, request workspace and WebSocket workspace lookup to consume B's profile. Missing cache also assigned a default workspace. `server/services/auth-subject.ts`, `server/routes/auth.routes.ts`, `server/routes.ts` | Candidate profile must match token subject directly/numerically or through mutually verified surviving historical aliases. Conflicts return no profile; `/auth/me` distinguishes 409 identity conflict from 503 unavailable verification and does not revoke either session. HTTP/WebSocket workspace resolution rejects mismatches; synchronous cache lookup grants no fallback workspace. High confidence for these consumers; full login/provisioning and authorization audit remains open. |
+
+### Design and compatibility
+
+Historical records are not rewritten, numeric owners are not remapped, and no schema/dependency change is introduced. Normal SQL recovery adds bounded ID lookups for occupied app/request namespaces; roster recovery uses already-loaded request-local maps without per-person network queries. This is a correctness change, not a measured performance improvement. No GPS frequency, queue, geofence, map geometry or Nominatim/Valhalla behavior was changed.
+
+```mermaid
+flowchart LR
+  Token[Authenticated token subject] --> Proof[Exact ID or mutual historical proof]
+  Candidate[Email-selected profile candidate] --> Proof
+  Proof -->|Verified| Profile[Profile / HTTP workspace / WebSocket workspace]
+  Proof -->|Conflict or unavailable| Refuse[No replacement profile or default workspace]
+  Evidence[Approved surviving identity evidence] --> Aliases[Proposed aliases]
+  Aliases --> Occupancy[Check occupied app and request IDs]
+  Occupancy -->|Consistent| Consumers[History / tracking policy / roster consumers]
+  Occupancy -->|Conflicting| Review[Explicit administrator review required]
+```
+
+UX is behavioral in this stage: explicit identity-review/retry errors replace wrong profile/workspace responses; a missing request no longer prevents recovery from an exact approved app record. No visual or phone acceptance is claimed.
+
+### Verification and open gates
+
+Full regression: **461/461 pass**, no failures/skips/cancellations (262.76 seconds on this run). Final focused identity/auth tests: **16/16 pass**, including reviewed collisions and uppercase numeric prefix. Initial and final typecheck pass. Backend compilation passes at **575.5 KiB**. Diff check passes before documentation updates. Logs: `.audit/2026-12-01/stage38-*`.
+
+Three disposable MySQL groups were added for cross-owner policy-write prevention, SQL/bulk numeric collision parity, and surviving approved-app recovery/policy readback/profile proof. Initial execution could not connect to the local Docker engine. Docker Desktop was started through its CLI and a bounded rerun was initiated; its final outcome and lint result are recorded below. No live database configuration was loaded.
+
+Remaining item 26 gates: ambiguous credential lookup/provisioning and migration consumers, numeric remapping, missing/changed evidence, identical-ID recreation and physical acceptance. D117 prevents a mismatched candidate from escaping these selected consumers; it does not claim a complete replacement of email-keyed authentication/cache storage. Item 36 remains open for authoritative role/workspace audit across other endpoints, retention/rate limits, representative query plans and rollout evidence. Native, payroll and complete UI/performance acceptance gates remain separately listed in the progress record.
+
+Counter: **117 grouped/specific source fixes (+2); 28 source-covered / 12 open broad items (40 total)**. Source-covered does not mean production-verified. Next priority remains authenticated subject-first provisioning/profile loading and the remaining workspace/role authorization consumers, then the pending payroll/native/performance gates.
+
+Final Stage 38 verification: Docker recovered and **67/67 groups passed on isolated MySQL 8.4.13**, including all three new namespace/policy groups. The generated container was removed after ownership verification; productionDatabaseUsed=false. Whole-tree lint finished with **0 errors / 48 existing warnings**. Final typecheck, backend compilation and diff check pass. Full regression remains **461/461**, followed by **16/16 final focused identity/auth regressions** after the last normalization/namespace changes. The initial Docker connection failure is retained in `stage38-mysql.log`; successful rerun and cleanup are in `stage38-mysql-retry.log`. Other final logs: `stage38-full-tests.log`, `stage38-focused-final.log`, `stage38-typecheck-final.log`, `stage38-lint.log`, `stage38-server-build.log`, `stage38-diff-final.log`. No unresolved relevant automated test failure is being hidden or disabled. Phone, deployed-service and full-shift verification remain unperformed in this stage.
+
+
+## Stage 39 — login/profile identity, workspace authorization and atomic provisioning (4–5 December 2026)
+
+Repository root and dirty status reconfirmed in `D:/Enterprise-Suite-Pro`; no user work reset/replaced. This stage continues open items 26/36. Counter: **117 → 119 grouped source fixes; 28 source-covered / 12 open major items**. The broader identity/authorization bundle is not declared complete.
+
+### Evidence-backed defect register
+
+| Group | Severity / confirmed source cause | Fix and reproduction coverage |
+|---|---|---|
+| D118 | P0 identity/access isolation: cached lookup derived a username from any email prefix; SQL selected the first email/login match; profile hydration followed email instead of token subject; password/database errors could fall back to cached credentials. JWT role and workspace cache could outlive Save Access. | `auth-identity.ts`, `current-account-auth.ts`, `auth-profile-snapshot.ts`, `routes.ts`, `auth.routes.ts`: complete-identifier lookup, duplicate/shared-email credential rejection, subject-first profile lookup, approved surviving historical identity recovery, current per-request authorization snapshot and explicit outage/conflict responses. Tests cover wrong domains, duplicate email, changed email, no legacy password hash, username-only credentials, old numeric/app/request subjects, revoked role, changed/empty workspace and storage outage. |
+| D118 | P1 inconsistent hydration: concurrent role/workspace writes could be read from different committed states; empty access retained stale assignment; deleted workspaces could return through legacy company state; stored HR/manager job could be misread as employee. | A repeatable-read snapshot uses one connection for the profile and its access evidence. Indexed requested-company lookup stays on that connection, with no legacy fallback. Actual MySQL barriers verify old role + old workspace together, then fresh role + fresh workspace on the next request. Empty access stays empty. |
+| D119 | P0 provisioning/privilege isolation: same-email creation was not serialized, base account writes could survive failed policy migration, callers retained pre-provisioning IDs, and rights delivery selected/updated accounts by email or login rather than exact ID. | Same-email hashed MySQL lock and one account/policy transaction; no nested pool acquisition in policy migration; canonical ID published only after commit and restored on rollback. Exact active-admin row is locked during rights delivery; no late admin/status replay can reactivate a disabled or demoted account. Real MySQL tests cover two runtimes, failed create/update, retained policy, missing current ID, retries, shared-email neighbors and demotion/deactivation. |
+| D119 | P1 approval hydration/schema compatibility: request cache could substitute stale evidence; approved request fields lacked owner verification; assignment migration used unsupported MySQL `ADD COLUMN IF NOT EXISTS`. | Approval reads current request/account candidates, resets local cache on failed persistence, and excludes email/login from geofence ownership aliases. Only verified approved request aliases hydrate access. Nullable stockist columns use information-schema checks and tolerate a concurrent duplicate-column addition. Existing data is preserved. |
+
+These are source/integration findings, not evidence that a specific production employee experienced them. No employee coordinates, passwords or tokens are included in this report.
+
+### Current flow and design boundaries
+
+```mermaid
+flowchart LR
+  Token[Bearer / stored active session] --> Subject[Token subject and proven historical ownership]
+  Subject --> Snapshot[One consistent profile / role / workspace snapshot]
+  Snapshot --> Request[Request-local verified profile]
+  Request --> Routes[Current role and workspace authorization]
+  Snapshot --> WS[WebSocket role + workspace check]
+  WS --> Recheck[Recheck every 15 seconds]
+  Provision[Provision or retry] --> Lock[Same-email hashed MySQL lock]
+  Lock --> Transaction[Account row + policy migration transaction]
+  Transaction --> Commit[Commit then return canonical ID]
+  Commit --> Rights[Separate exact active-admin rights transaction]
+```
+
+Normal requests use a fresh snapshot, not a cross-request authorization cache. An already authorized in-flight request is not automatically cancelled by later revocation; existing sensitive business transactions still need their own authoritative row/lock checks. WebSocket revocation detection is bounded by the existing 15-second check interval and execution/network availability, not instantaneous.
+
+Numeric subjects first use exact current IDs; a missing retired numeric ID can recover only through the existing approved evidence resolver. Approved app/request-only subjects retain their own profile for an already valid stored session. This does not invent a new credential or silently provision those accounts. Historical token subjects are not overwritten: verified canonical attendance IDs are accepted through the request's proven owner while token/session revocation remains bound to the original stored session.
+
+Provisioning uses the same held connection for account writes and policy copying. Table readiness finishes before BEGIN because MySQL DDL commits transactions. Failed account/policy work rolls back together and does not publish an uncommitted ID. The new assignment-column migration is additive and backward compatible; there is no destructive migration or credential reassignment. Nominatim/Valhalla, GPS frequency, geofence capture, local queues and route rendering were not changed.
+
+### Validation and performance evidence
+
+Initial full regression passed 468/468, then 470/470; final full regression **472/472** passed (172.58 seconds), followed by **19/19 final auth/attendance checks** including the last historical-token guard. Final isolated **73/73 MySQL groups** passed and the owned disposable container was removed. Earlier new-fixture failures (missing `legal_name`, then `requested_at`) were corrected in the fixture and rerun; no failing test was disabled. A test-only TypeScript inference error was corrected with an explicit fetch response type. Whole-tree lint has **0 errors / 48 existing warnings**. Final typecheck/build/lint evidence is appended below.
+
+No phone, production service, full-shift tracking, APK size, battery, frame-time or production latency measurements were taken. Backend bundle was approximately **586.5 KiB** before the last small attendance-owner guard. Request tests confirm one loaded authorization profile per request; this is not a claim that additional fresh MySQL reads are free. Representative API latency/query-volume profiling remains open. Logs are under `.audit/2026-12-01/stage39-*`.
+
+### Explicitly remaining
+
+- Legacy secure credentials remain email-keyed. When ownership is ambiguous, login fails closed with review guidance; existing secrets are not copied to both accounts. Safe account-owned credential migration/reset needs its own reviewable implementation and acceptance.
+- Account + policy provisioning is atomic. Bootstrap credential writes and the entire access-request review workflow are not yet one atomic unit with it. Concurrent approval/rejection, credential reservation and partial review/retry still need an end-to-end transaction/idempotency audit. This stage does not label that work complete.
+- Same-email provisioning calls serialize each other; races with other account writers still need authoritative business-version/lock checks where appropriate. Exact grant checks prevent stale privilege replay but do not constitute a full audit of every writer.
+- Identity evidence cannot reconstruct deleted history or distinguish identical-ID generations without trustworthy generation evidence. Numeric remapping remains review-only.
+- Broad role/workspace endpoint audit, mid-request revocation boundaries, retention/rate limits, representative query plans, physical/native and deployed acceptance remain open under the original items.
+
+Next priority: credential reservation/account ownership and approval-review transaction/idempotency, then the remaining authorization writers. No APK build/install/export, deploy, push, production write or phone setting change was performed.
+
+Final handoff checks (5 December 2026): typecheck passes (`stage39-typecheck-handoff.log`); final changed-file lint passes with zero errors (`stage39-lint-handoff.log`), following whole-tree lint at 0 errors / 48 existing warnings. Backend compile passes at **586.7 KiB** (`stage39-build-handoff.log`). Final diff check passes (`stage39-diff-handoff.log`). Final code coverage is the 472-test full run plus the 19-test final auth/attendance run; actual isolated MySQL is 73/73 with owned-container cleanup (`stage39-mysql-atomic.log`). No relevant test remains failing or disabled. Counter: **119 source fixes; 28 source-covered / 12 open**. Remaining scope above is unchanged; no production/native verification is claimed.
+
+
+## Stages 40–41 — Approval/bootstrap credentials, recovery and request authorization (5 December 2026)
+
+Repository root reverified as `D:/Enterprise-Suite-Pro`; existing dirty files retained. No APK build/install/export, deployment, push, production data, phone settings or app data changes. No device verification was attempted, per the code-only instruction.
+
+### Confirmed defects and fixes
+
+| ID / severity | Reproduction and evidence | Cause confidence / implemented change |
+| --- | --- | --- |
+| D120 / P1 | Old signup/bootstrap wrote an email secret before the account transaction; review wrote account, rights, request and geofences separately. A failure could leave partial activation or a changed password. | Confirmed from the real call graph and MySQL failure injection. One owned transaction now includes the mandatory writes; cache publishes after commit, same-email/global-bootstrap locks serialize competing operations, review audit identifies the committed decision. |
+| D121 / P1 | Two canonical accounts sharing an email could not safely own the email-keyed secret; a reset between password verification and token issuance could permit a stale credential to obtain a session. | Confirmed code boundary. Exact account/generation-owned scrypt credentials, uniquely verified legacy migration, administrator preview/confirmation/recovery, version guard inside the issuance lock and atomic exact-alias revocation. |
+| D122 / P1 | GET access requests returned the entire DB list to HR/managers and fell back to an unscoped cache on outage; destination-only approval could claim a foreign source request. Explicit employee/app-admin jobs did not reliably survive fresh profile hydration. | Confirmed handlers/helpers. Current source/destination scope checks, snapshot-scoped list, fail-closed outage handling, no nonnumeric-to-numeric SQL coercion, and explicit app-role hydration while retaining separate Dolibarr system-admin rights. |
+
+```mermaid
+flowchart LR
+    Signup[Signup / bootstrap / review] --> Lock[Email lock; global lock for initial bootstrap]
+    Lock --> Tx[MySQL transaction]
+    Tx --> Account[Account + policy / workspace access]
+    Tx --> Owned[Account-owned password + generation]
+    Tx --> Request[Request binding + decision audit]
+    Tx --> Rights[Required rights + approval geofences]
+    Tx --> Commit[Commit, then publish response/cache]
+    Login[Verify password] --> Version[Remember verified credential version]
+    Version --> SessionLock[Canonical attendance lock]
+    Recovery[Confirmed exact-account recovery] --> SessionLock
+    SessionLock --> Guard[Recheck version before session replacement]
+    SessionLock --> RecoveryTx[Recovery transaction: password + revocation + audit]
+```
+
+Legacy email secrets remain in place for a reversible additive schema transition, but owned credentials always win in the new code. Shared secrets are never copied to two owners. A rejected request can be resubmitted using the verified existing owned password; wrong-password resubmission cannot change it. An older request without adequate ownership evidence remains review-only. Bootstrap session creation is a separate step with an explicit account-created/session-failed response; the committed account is not erased. Notification delivery after signup remains separately fallible.
+
+The approval transaction locks the pending owner and checks its generation/binding, avoids reactivating an already active changed account, validates actual stored workspaces and commits office/geofence membership rather than swallowing a sync error. Same decision retries return the audited decision; conflicting decisions return 409. HR/manager requests without an unambiguous assigned/source workspace stay in the administrator queue. An application administrator is distinct from native Dolibarr system privileges; role reload must preserve that distinction.
+
+### UX and boundaries
+
+Expanded Account & Access contains a collapsed **Recover sign-in password** action for a different current numeric account. It loads current ID/login/email evidence, uses a masked password field, asks for ownership evidence/reason and confirmation, and provides explicit save/cancel/busy/error/success states. Controls have a minimum 44-unit touch height. Password drafts are not persisted or logged and clear on completion/cancel/unmount. A network retry reuses the decision ID; later conflicting changes require a fresh preview. Superseded replay reports that a newer password exists without revoking a newer login. This was inspected through the actual JSX/callback harness, not a phone screenshot or native accessibility run.
+
+The observed generation is `rowid + datec`, not immutable identity history. Missing/reused creation timestamps, generation claims across every legacy token/history consumer, staging schema compatibility, unsupported app-only administrator provisioning and real device acceptance remain open. Mixed old/new credential writers are not safe: see `AUTH_CREDENTIAL_MIGRATION.md` for the additive migration and coordinated cutover/rollback constraints. No deployment is authorized by this report.
+
+### Validation so far
+
+Stage 40 full regression passed **481/481**; focused HTTP/component checks passed **8/8**. The Stage 40 final isolated MySQL run passed **85/85 groups** and removed its owned local container. Stage 41 initial focused regression passed **22/22**, and the first scoped MySQL run passed **86/86** before the final rejected-resubmission/role cases. Whole-tree ESLint initially exhausted a deliberately capped 1 GiB heap; rerun at 3 GiB finished with **0 errors / 50 warnings**, including two newly introduced warnings subsequently corrected. No test was skipped or disabled. Final expanded verification is appended below. Initial server-only compilation was 617.4 KiB; that is not APK size or runtime memory. No native capture, route accuracy, battery or device speed claim is made.
+
+Counter: **122 grouped/specific source fixes; 28 source-covered / 12 open broad work items**. Original 40-item denominator is unchanged. D120–D122 advance items 26/35/36; those major items still include explicit legacy/native/release and broader-audit work, so they are not falsely marked complete.

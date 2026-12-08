@@ -9,12 +9,25 @@ const defaults=()=>({getAdminAccessRequests:async()=>[],getCompanyProfilesRemote
   getAdminAutoCheckoutPoliciesRemote:async()=>({}),getAdminTrackingPoliciesRemote:async()=>({}),getCompanyGeofences:async(_id:string)=>[],
   getFieldVisitAssignments:async(_scope:any)=>[],getAttendanceStatus:async()=>({active:null})});
 const access=(api:Record<string,any>)=>screenHarness('components/EmployeeAccessPanel.tsx','EmployeeAccessPanel','  return (\n    <View style={[styles.panel',
-  'load,loadGeofences,setExpandedEmployee,setEmployeeSearch,setTrackingDrafts,trackingDrafts,managedEmployees,geofencesError,geofences,employees,confirmDeleteEmployee,confirmResetEmployeeSession',api);
+  'load,loadGeofences,setExpandedEmployee,setEmployeeSearch,setTrackingDrafts,trackingDrafts,managedEmployees,geofencesError,geofences,employees,error,companies,requests,confirmDeleteEmployee,confirmResetEmployeeSession',api);
 const workspace=(api:Record<string,any>)=>screenHarness('components/AdminCompanySetupPanel.tsx','AdminCompanySetupPanel','  return (\n    <View',
-  'loadCompanies,editCompany,resetForm,saveCompany,applyCurrentLocation,setName,setSelectedLocation,editingCompanyId,selectedLocation,attendanceShift,formError,editReady,name',api);
+  'loadCompanies,editCompany,resetForm,saveCompany,applyCurrentLocation,setName,setSelectedLocation,editingCompanyId,selectedLocation,attendanceShift,formError,editReady,name,setWorkspaceListOpen',api);
 const visits=(api:Record<string,any>)=>screenHarness('app/(tabs)/field-visits.tsx','FieldVisitsScreen','  if (placePickerOpen && supervisor)',
   'reload,assignVisit,assignments,employees,loadError,setAssignmentFormOpen,setEmployeeSearch,setSelectedPlace,setSelectedEmployeeId,setSelectedEmployeeCompanyId',api);
 const deferred=()=>{let resolve!:(value:any)=>void,reject!:(error:Error)=>void;const promise=new Promise<any>((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
+
+test('workspace summary hides rows initially and collapse preserves an open workspace draft', async () => {
+  const h = workspace(defaults()); h.render(); await h.panel.loadCompanies();
+  const edits = (tree:any) => nodes(tree).filter(node => /^Edit /.test(node.props?.accessibilityLabel || ''));
+  assert.equal(edits(h.render()).length, 0);
+  const summary = nodes(h.render()).find(node => node.props.accessibilityLabel === 'Show workspaces');
+  assert.equal(summary.props.accessibilityState.expanded, false);
+  summary.props.onPress(); assert.equal(edits(h.render()).length, 2);
+  await h.panel.editCompany(companies[0]); h.render(); h.panel.setName('Unsaved workspace');
+  h.panel.setWorkspaceListOpen(false); h.render();
+  assert.equal(h.panel.name, 'Unsaved workspace'); assert.equal(h.panel.editingCompanyId, companies[0].id);
+  h.panel.setWorkspaceListOpen(true); assert.equal(edits(h.render()).length, 2);
+});
 
 test('access renders bounded searchable summaries, keeps drafts on collapse, and loads offices only on demand',async()=>{
   let geoCalls=0;const api={...defaults(),getCompanyGeofences:async()=>{geoCalls++;return [];}};
@@ -74,6 +87,41 @@ test('visits hides the assignment form, bounds searchable assignees and caches o
   h.auth.company={id:'other'};h.render();await h.panel.reload();assert.equal(rosters,3);
 });
 
+test('employee visit queue bounds initial rows, searches all visits and preserves rows on offline refresh', async () => {
+  const rows = Array.from({length:200}, (_,i) => ({assignmentId:`visit-${i}`, employeeId:'1', companyId:'office',
+    placeName:`Stop ${i}`, placeAddress:`Street ${i}`, notes:i===199 ? 'Side entrance' : '',
+    scheduledDate:'2026-12-03', scheduledTime:'10:00', status:'pending', queueOrder:i+1}));
+  let fail=false, rosters=0, gps=0;
+  const h=visits({...defaults(), getUsersRemote:async()=>{rosters++;return people;},
+    getFieldVisitAssignments:async()=>{if(fail)throw Error('offline');return rows;},
+    locationService:{getCurrentPositionWithTimeout:async()=>{gps++;throw Error('unexpected passive GPS');}}});
+  h.auth.user.role='employee';h.render();await h.panel.reload();
+  const visitRows=()=>nodes(h.render()).filter(n=>n.props.accessibilityLabel?.startsWith('Open visit to '));
+  assert.equal(visitRows().length,25);
+  const more=nodes(h.render()).find(n=>n.type==='Pressable' && JSON.stringify(n.children).includes('Show more visits'))!;
+  more.props.onPress();assert.equal(visitRows().length,50);
+  const search=()=>nodes(h.render()).find(n=>n.props.accessibilityLabel==='Search visits')!;
+  search().props.onChangeText('Side entrance');assert.equal(visitRows().length,1);
+  assert.equal(visitRows()[0].props.accessibilityLabel,'Open visit to Stop 199');
+  search().props.onChangeText('Missing stop');assert.equal(visitRows().length,0);
+  assert.match(JSON.stringify(h.render()),/No matching visits/);
+  nodes(h.render()).find(n=>n.props.accessibilityLabel==='Clear visit search')!.props.onPress();
+  assert.equal(visitRows().length,25);
+  fail=true;await h.panel.reload(true);assert.equal(visitRows().length,25);
+  assert.match(JSON.stringify(h.render()),/Showing previously loaded visits/);
+  assert.equal(rosters,0);assert.equal(gps,0);
+});
+
+test('employee empty visit queue keeps attendance independent and does not claim empty on failure', async () => {
+  let fail=false;
+  const h=visits({...defaults(),getFieldVisitAssignments:async()=>{if(fail)throw Error('offline');return [];}});
+  h.auth.user.role='employee';h.render();await h.panel.reload();
+  assert.match(JSON.stringify(h.render()),/Attendance is available from the menu/);
+  fail=true;await h.panel.reload(true);
+  assert.match(JSON.stringify(h.render()),/Could not refresh visits/);
+  assert.doesNotMatch(JSON.stringify(h.render()),/No pending visits/);
+});
+
 test('visits ignores old workspace responses, shows refresh errors and stops hidden/background clock work',async()=>{
   const wait=deferred();let fail=false;const h=visits({...defaults(),getFieldVisitAssignments:async(options:any)=>{
     if(fail)throw Error('offline');return options.companyId==='office'?wait.promise:[{assignmentId:'new-workspace',status:'pending',scheduledDate:'2026-12-02',scheduledTime:'10:00'}];}});
@@ -122,4 +170,48 @@ test('account reset confirmation deduplicates double taps and retains the same r
   assert.equal(calls.length,2);assert.equal(calls[0].requestId,calls[1].requestId);
   h.render();h.panel.confirmResetEmployeeSession(people[0]);await buttons[2].onPress();
   assert.notEqual(calls[2].requestId,calls[1].requestId);
+});
+
+
+test('malformed remote access snapshots show a retry error without poisoning the rendered roster or drafts', async () => {
+  for (const change of [
+    {getCompanyProfilesRemote:async()=>null},
+    {getCompanyProfilesRemote:async()=>[{id:'office',name:'A'},{id:'office',name:'B'}]},
+    {getAdminAccessRequests:async()=>({items:[]})},
+    {getUsersRemote:async()=>[{id:'10',name:{unexpected:'object'}}]},
+  ]) {
+    const api:any=defaults(), h=access(api);h.render();await h.panel.load();h.render();
+    h.panel.setTrackingDrafts({'10':false});h.render();Object.assign(api,change);
+    await h.panel.load();assert.doesNotThrow(()=>h.render());
+    assert(h.panel.error);assert.equal(h.panel.employees.length,200);assert.equal(h.panel.companies.length,2);
+    assert.equal(h.panel.trackingDrafts['10'],false);
+  }
+});
+
+
+test('Account sibling panels have distinct keys while retaining drafts across refresh and resetting on workspace change', () => {
+  const h=screenHarness('app/(tabs)/account.tsx','default','  return (\n    <AppCanvas>','setAccessPanelVersion',{
+    adapters:{
+      '../../components/AppCanvas':{AppCanvas:'AppCanvas'},
+      '../../components/AdminCompanySetupPanel':{AdminCompanySetupPanel:'WorkspacePanel'},
+      '../../components/EmployeeAccessPanel':{EmployeeAccessPanel:'AccessPanel'},
+      '../../components/DrawerToggleButton':{DrawerToggleButton:'DrawerToggle'},
+      '@/components/TrackingHealthSetup':{TrackingHealthSetup:'TrackingHealth'},
+    },
+  });
+  const panels=()=>nodes(h.render()).filter(node=>['WorkspacePanel','AccessPanel'].includes(node.type));
+  const initial=panels();assert.equal(initial.length,2);assert.notEqual(initial[0].props.key,initial[1].props.key);
+  h.panel.setAccessPanelVersion(1);const refreshed=panels();
+  assert.deepEqual(refreshed.map(node=>node.props.key),initial.map(node=>node.props.key));
+  assert.equal(refreshed[1].props.refreshToken,1);
+  h.auth.company.id='other';assert(panels().every((node,i)=>node.props.key!==initial[i].props.key));
+  h.auth.user={id:'employee',role:'employee',name:'Employee with a long display name',email:'long.employee.address@example.test'};
+  h.auth.company={id:'other',name:'Workspace with a long readable name',primaryBranch:'Remote branch'};
+  const employeeNodes=nodes(h.render());
+  for(const value of [h.auth.user.name,h.auth.user.email]){
+    const label=employeeNodes.find(node=>node.type==='Text' && node.children.includes(value));
+    assert(label);assert.equal(label.props.numberOfLines,undefined);
+  }
+  assert(employeeNodes.some(node=>node.type==='Text' && node.children.includes('Account')));
+  assert(employeeNodes.some(node=>node.type==='TrackingHealth'));
 });

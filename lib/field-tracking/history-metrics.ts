@@ -213,9 +213,22 @@ const MAX_OBSERVED_GAP_SECONDS = 3 * 60;
 const LIVE_POINT_FRESHNESS_MS = 2 * 60_000;
 const MINIMUM_HALT_SECONDS = 3 * 60;
 
-function isTrackingEvidence(point: KpiPoint): boolean {
-  const usableAccuracy = point.accuracy == null || point.accuracy <= 80;
-  return usableAccuracy && (point.routeEligible || point.rejectionReason === 'stationary_noise');
+/** Recheck legacy stored flags without rewriting evidence or inferring movement. */
+export function historicalEvidenceRejection(point: KpiPoint): string | null {
+  if (!Number.isFinite(point.latitude) || Math.abs(point.latitude) > 90) return 'invalid_latitude';
+  if (!Number.isFinite(point.longitude) || Math.abs(point.longitude) > 180) return 'invalid_longitude';
+  if (point.accuracy != null && (!Number.isFinite(point.accuracy) || point.accuracy <= 0)) return 'invalid_accuracy';
+  if (point.accuracy != null && point.accuracy > 80) return 'weak_accuracy';
+  return point.rejectionReason;
+}
+
+export function isHistoricalRoutePoint(point: KpiPoint): boolean {
+  return point.routeEligible && !historicalEvidenceRejection(point);
+}
+
+export function isTrackingEvidence(point: KpiPoint): boolean {
+  const reason = historicalEvidenceRejection(point);
+  return (point.routeEligible && !reason) || reason === 'stationary_noise';
 }
 
 function gpsNoiseGateMetres(left: KpiPoint, right: KpiPoint): number {

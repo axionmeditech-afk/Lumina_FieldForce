@@ -67,14 +67,7 @@ export default function Account() {
         <View style={[styles.hero, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <View style={styles.heroTop}>
             <DrawerToggleButton />
-            <View style={[styles.rolePill, { backgroundColor: `${colors.primary}14`, borderColor: `${colors.primary}22` }]}>
-              <Ionicons name="shield-checkmark-outline" size={14} color={colors.primary} />
-              <Text style={[styles.rolePillText, { color: colors.primary }]}>{roleLabel}</Text>
-            </View>
-          </View>
-
-          <View style={styles.titleBlock}>
-            <Text style={[styles.title, { color: colors.text }]}>Account & Access</Text>
+            <Text style={[styles.title, { color: colors.text, flex: 1 }]}>{isAdmin ? 'Account & Access' : 'Account'}</Text>
           </View>
 
           <View style={styles.profileRow}>
@@ -94,14 +87,14 @@ export default function Account() {
               )}
             </View>
             <View style={styles.profileCopy}>
-              <Text style={[styles.name, { color: colors.text }]} numberOfLines={1}>
+              <Text style={[styles.name, { color: colors.text }]}>
                 {userName}
               </Text>
-              <Text style={[styles.meta, { color: colors.textSecondary }]} numberOfLines={1}>
+              <Text style={[styles.meta, { color: colors.textSecondary }]} selectable>
                 {user?.email || "Signed in user"}
               </Text>
-              <Text style={[styles.meta, { color: colors.textSecondary }]} numberOfLines={2}>
-                {companyName} - {branchName}
+              <Text style={[styles.meta, { color: colors.textSecondary }]}>
+                {roleLabel} · {companyName} - {branchName}
               </Text>
             </View>
           </View>
@@ -112,8 +105,8 @@ export default function Account() {
 
         {isAdmin ? (
           <>
-            <AdminCompanySetupPanel key={`${user?.id}:${company?.id || ''}`} onSaved={() => setAccessPanelVersion((current) => current + 1)} />
-            <EmployeeAccessPanel key={`${user?.id}:${company?.id || ''}`} refreshToken={accessPanelVersion} />
+            <AdminCompanySetupPanel key={`workspace:${user?.id}:${company?.id || ''}`} onSaved={() => setAccessPanelVersion((current) => current + 1)} />
+            <EmployeeAccessPanel key={`access:${user?.id}:${company?.id || ''}`} refreshToken={accessPanelVersion} />
           </>
         ) : null}
 
@@ -162,6 +155,7 @@ const styles = StyleSheet.create({
   heroTop: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 10,
     justifyContent: "space-between",
   },
   rolePill: {
@@ -209,7 +203,7 @@ const styles = StyleSheet.create({
   },
   title: {
     fontFamily: "Inter_700Bold",
-    fontSize: 22,
+    fontSize: 20,
     letterSpacing: -0.5,
   },
   name: {

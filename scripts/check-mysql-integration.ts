@@ -1,4 +1,8 @@
+import {runCredentialFlowChecks} from './mysql-credential-flows';
 import { runAccountActionChecks } from './mysql-account-actions-checks';
+import { runAuthProvisioningChecks } from './mysql-auth-provisioning';
+import { runIdentityNamespaceChecks } from './mysql-identity-namespace';
+import { runDiagnosticMySqlChecks } from './mysql-diagnostics-checks';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
@@ -110,6 +114,7 @@ async function main() {
       assert.deepEqual((await recoverAccountIdentity(db, '51')).aliases, ['51', 'dolibarr_51']);
       await db.query('DELETE FROM nmy5_user WHERE rowid=53');
     });
+    await runIdentityNamespaceChecks(db, check);
     await check('paged SQL preserves timestamp ties and scopes', async () => {
       const first = await readHistoryPage(db, input);
       const last = await readHistoryPage(db, { ...input, cursor: first.pagination.nextCursor! });
@@ -196,10 +201,17 @@ async function main() {
       const lockName = 'attendance:' + createHash('sha256').update('51').digest('hex').slice(0, 48);
       const [free] = await db.query<any[]>('SELECT IS_FREE_LOCK(?) AS free', [lockName]); assert.equal(Number(free[0].free), 1);
     });
+    await runDiagnosticMySqlChecks(db, check);
+    if (process.argv.includes('--diagnostics-only')) {
+      console.log(JSON.stringify({ passed: passed.length, diagnosticsOnly: true, productionDatabaseUsed: false }));
+      return;
+    }
     await runMySqlBusinessChecks(db, check);
     await runConcurrentMySqlChecks(db, check);
     await runIdentityPushChecks(db, check);
     await runAccountActionChecks(db, check);
+    await runAuthProvisioningChecks(db, check);
+    await runCredentialFlowChecks(db, check);
     const [plan] = await db.query<any[]>('EXPLAIN SELECT session_id,sequence_no FROM lff_tracking_points WHERE company_id=? AND employee_id IN (?,?) AND captured_at>=? AND captured_at<? ORDER BY captured_at,session_id,sequence_no LIMIT 2001', ['office', '51', 'old-app', input.start, input.end]);
     console.log(JSON.stringify({ queryPlan: plan.map((row) => ({ table: row.table, type: row.type, key: row.key, rows: row.rows, extra: row.Extra })) }));
     console.log(JSON.stringify({ passed: passed.length, checks: passed, productionDatabaseUsed: false }));

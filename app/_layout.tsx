@@ -1,6 +1,6 @@
 import { AppState } from "react-native";
 import { reconcileAttendanceGeofence, retryPendingAttendanceExit } from "@/lib/attendance-background";
-import { flushAttendanceQueue, getAttendanceStatus } from "@/lib/attendance-api";
+import { flushAttendanceQueue } from "@/lib/attendance-api";
 import { ensureAttendanceNotificationChannel } from "@/lib/attendance-notifications";
 import { requestMissingAppPermissions } from "@/lib/app-permissions";
 import { restoreFieldTrackingForActiveAttendance } from "@/lib/field-tracking/attendance-lifecycle";
@@ -48,15 +48,17 @@ function AppShell() {
       running = true;
       void (async () => {
         await permissionsReady;
-        if (disposed) return;
-        await flushAttendanceQueue();
-        if (disposed) return;
+        if (disposed || AppState.currentState !== "active") return;
+        await flushAttendanceQueue().catch(console.warn);
+        if (disposed || AppState.currentState !== "active") return;
         if (refreshSession) {
-          await reconcileAttendanceGeofence();
-          const { active } = await getAttendanceStatus();
-          if (disposed) return;
-          await restoreFieldTrackingForActiveAttendance(user, active);
-          await refreshLocalShiftReminders().catch(console.warn);
+          // Each subsystem owns its server proof and offline safeguards. A
+          // geofence/status outage must not bypass bound tracker recovery.
+          await Promise.allSettled([
+            reconcileAttendanceGeofence().catch(console.warn),
+            restoreFieldTrackingForActiveAttendance(user).catch(console.warn),
+            refreshLocalShiftReminders().catch(console.warn),
+          ]);
         } else await retryPendingAttendanceExit();
       })().catch(console.warn).finally(() => { running = false; });
     };
@@ -68,8 +70,7 @@ function AppShell() {
     const trackingPolicyTimer = setInterval(() => {
       if (disposed || running || AppState.currentState !== "active") return;
       running = true;
-      void getAttendanceStatus()
-        .then(({ active }) => disposed ? undefined : restoreFieldTrackingForActiveAttendance(user, active))
+      void restoreFieldTrackingForActiveAttendance(user)
         .catch((error) => console.warn("Tracking policy reconciliation pending", error))
         .finally(() => { running = false; });
     }, 60_000);

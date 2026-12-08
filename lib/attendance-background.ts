@@ -1,3 +1,4 @@
+import {rememberConfirmedCheckout, retryConfirmedCheckoutCleanup} from './attendance-checkout-cleanup';
 import * as TaskManager from "expo-task-manager";
 import * as Location from "expo-location";
 import type { LocationObject } from "expo-location";
@@ -45,6 +46,7 @@ type Session = {
   pendingExit?: boolean;
   pendingExitAt?: string;
   exitSamples?: ExitSample[];
+  lastInsideAt?: number;
   confirmedExit?: AttendanceCheckPayload;
   watchdogVersion?: number;
 };
@@ -54,6 +56,13 @@ function serializeTask<T>(action: () => Promise<T>): Promise<T> {
   const result = taskEvents.then(action);
   taskEvents = result.then(() => undefined, error => console.warn("Attendance background event failed", error));
   return result;
+}
+
+/** Native events await tracker cleanup only AFTER releasing the attendance queue.
+ * Tracker lifecycle operations can themselves acquire that queue for watchdog handoff. */
+async function runAttendanceEvent<T>(action: () => Promise<T>): Promise<T> {
+  try { return await serializeTask(action); }
+  finally { await retryConfirmedCheckoutCleanup().catch(() => console.warn('Tracking stop pending; reopen attendance to retry.')); }
 }
 
 async function available() {
@@ -192,7 +201,9 @@ export async function startCheckInReadinessGeofences(zones: Geofence[]): Promise
 
 async function fieldTrackingOwnsLocationStream(): Promise<boolean> {
   if (await AsyncStorage.getItem(FIELD_TRACKING_SUSPENDED_KEY) !== "1") return false;
-  return Location.hasStartedLocationUpdatesAsync(FIELD_TRACKING_LOCATION_TASK).catch(() => false);
+  // An unreadable native registration is not evidence that the field producer
+  // is stopped. Propagate uncertainty instead of starting a competing watchdog.
+  return Location.hasStartedLocationUpdatesAsync(FIELD_TRACKING_LOCATION_TASK);
 }
 
 // The field-route task owns the GPS stream during an active shift. Keep the
@@ -201,9 +212,12 @@ export async function suspendAttendanceWatchdogForFieldTracking(): Promise<void>
   await serializeTask(async () => {
     await AsyncStorage.setItem(FIELD_TRACKING_SUSPENDED_KEY, "1");
     if (!await available()) return;
-    if (await Location.hasStartedLocationUpdatesAsync(LOCATION_WATCHDOG_TASK).catch(() => false)) {
-      await Location.stopLocationUpdatesAsync(LOCATION_WATCHDOG_TASK).catch(() => undefined);
-    }
+    try {
+      if (await Location.hasStartedLocationUpdatesAsync(LOCATION_WATCHDOG_TASK)) {
+        await Location.stopLocationUpdatesAsync(LOCATION_WATCHDOG_TASK);
+        if (await Location.hasStartedLocationUpdatesAsync(LOCATION_WATCHDOG_TASK)) throw Error('Attendance location handoff did not stop. Retry tracking.');
+      }
+    } catch (error) { await AsyncStorage.removeItem(FIELD_TRACKING_SUSPENDED_KEY); throw error; }
   });
 }
 
@@ -212,7 +226,7 @@ export async function resumeAttendanceWatchdogAfterFieldTracking(): Promise<void
     await AsyncStorage.removeItem(FIELD_TRACKING_SUSPENDED_KEY);
     const session = await readSession();
     if (!session || !await available()) return;
-    if (!await Location.hasStartedLocationUpdatesAsync(LOCATION_WATCHDOG_TASK).catch(() => false)) {
+    if (!await Location.hasStartedLocationUpdatesAsync(LOCATION_WATCHDOG_TASK)) {
       await startAttendanceLocationWatchdog();
     }
   });
@@ -326,8 +340,9 @@ function getSampleWindowMs(samples: ExitSample[]): number {
 function mergeOutsideSamples(session: Session, locations: LocationObject[] = []): Session {
   if (session.confirmedExit) return session;
   const now = Date.now();
+  let lastInsideAt = Number.isFinite(session.lastInsideAt) && session.lastInsideAt! <= now ? session.lastInsideAt! : 0;
   const existing = (session.exitSamples ?? []).filter(
-    (sample) => now - sample.timestamp >= 0 && now - sample.timestamp <= AUTO_CHECKOUT_MAX_SAMPLE_AGE_MS
+    (sample) => sample.timestamp > lastInsideAt && now - sample.timestamp >= 0 && now - sample.timestamp <= AUTO_CHECKOUT_MAX_SAMPLE_AGE_MS
   );
   const byKey = new Map<string, ExitSample>();
   for (const sample of existing) {
@@ -341,18 +356,21 @@ function mergeOutsideSamples(session: Session, locations: LocationObject[] = [])
       const decision = evaluateAutoCheckoutExit(session.zone, location.coords.latitude, location.coords.longitude, location.coords.accuracy);
       if (!location.mocked && !Boolean((location.coords as { mocked?: boolean }).mocked) &&
           decision.usable && decision.distanceMeters + (decision.accuracyMeters || 0) <= decision.effectiveRadiusMeters) {
-        byKey.clear();
+        lastInsideAt = Math.max(lastInsideAt, location.timestamp);
+        // Arrival order is not capture order across native deliveries. An old
+        // inside fix may clear older evidence, never a newer outside sample.
+        for (const [key, outside] of byKey) if (outside.timestamp <= lastInsideAt) byKey.delete(key);
       }
       continue;
     }
-    byKey.set(`${sample.timestamp}:${sample.latitude.toFixed(6)}:${sample.longitude.toFixed(6)}`, sample);
+    if (sample.timestamp > lastInsideAt) byKey.set(`${sample.timestamp}:${sample.latitude.toFixed(6)}:${sample.longitude.toFixed(6)}`, sample);
   }
   const exitSamples = Array.from(byKey.values())
     .sort((a, b) => a.timestamp - b.timestamp)
     .slice(-6);
   const pendingExitAt =
     (exitSamples[0] ? new Date(exitSamples[0].timestamp).toISOString() : new Date().toISOString());
-  return { ...session, pendingExit: true, pendingExitAt, exitSamples };
+  return { ...session, pendingExit: true, pendingExitAt, exitSamples, lastInsideAt };
 }
 
 function isExitReady(session: Session): boolean {
@@ -375,12 +393,6 @@ async function markPendingExit(locations?: LocationObject[]) {
   const session = await readSession();
   if (!session) return;
   await saveSession(mergeOutsideSamples(session, locations));
-}
-
-async function clearPendingExit() {
-  const session = await readSession();
-  if (!session || session.confirmedExit) return;
-  await saveSession({ ...session, pendingExit: false, pendingExitAt: undefined, exitSamples: [] });
 }
 
 async function verifyExit(locations?: LocationObject[]) {
@@ -447,18 +459,17 @@ async function verifyExit(locations?: LocationObject[]) {
   }
   await addAttendance(record);
   await setCheckedIn(false);
+  // Durable, attendance-scoped cleanup survives JS death after server checkout.
+  await rememberConfirmedCheckout(user.id, session.active.id);
   await removeQueuedAttendanceAction("checkout", requestId);
   await notifyAutoCheckoutSynced({ detectedAt: payload.capturedAtClient }).catch(() => undefined);
   await stopAttendanceGeofenceInternal();
   await startCheckInReadinessGeofences([session.zone]).catch(() => false);
-  await import("./field-tracking/attendance-lifecycle")
-    .then(({ stopFieldTrackingForCheckOut }) => stopFieldTrackingForCheckOut(session.active.userId))
-    .catch((error) => console.warn("Unable to stop field tracking after auto-checkout", error));
 }
 
 export async function retryPendingAttendanceExit(locations?: LocationObject[]) {
   if (running) return running;
-  running = serializeTask(() => verifyExit(locations)).catch(error => console.warn("Auto-checkout sync pending", error instanceof Error ? error.message : error)).finally(() => { running = null; });
+  running = runAttendanceEvent(() => verifyExit(locations)).catch(error => console.warn("Auto-checkout sync pending", error instanceof Error ? error.message : error)).finally(() => { running = null; });
   return running;
 }
 
@@ -479,22 +490,23 @@ async function handleLocationWatchdog(locations: LocationObject[]) {
     );
     return decision.usable && decision.distanceMeters + (decision.accuracyMeters || 0) <= decision.effectiveRadiusMeters;
   });
-  if (hasInside && !hasOutside) {
-    if (session.pendingExit) await clearPendingExit();
+  if (!hasInside && !hasOutside) return;
+  const merged = mergeOutsideSamples(session, locations);
+  if (!merged.exitSamples?.length) {
+    await saveSession({ ...merged, pendingExit: false, pendingExitAt: undefined });
     return;
   }
-  if (!hasOutside) return;
-  await markPendingExit(locations);
+  await saveSession(merged);
   await verifyExit();
 }
 
 /** Feed attendance exit detection from the field tracker's single GPS task. */
 export async function processAttendanceLocationBatch(locations: LocationObject[]): Promise<void> {
-  await serializeTask(() => handleLocationWatchdog(locations));
+  await runAttendanceEvent(() => handleLocationWatchdog(locations));
 }
 
 try {
-  TaskManager.defineTask(GEOFENCE_TASK, async ({ data, error }) => serializeTask(async () => {
+  TaskManager.defineTask(GEOFENCE_TASK, async ({ data, error }) => runAttendanceEvent(async () => {
     if (error || !data) return;
     const event = data as { eventType: Location.GeofencingEventType; region: Location.LocationRegion };
     const session = await readSession();
@@ -514,7 +526,7 @@ try {
       await verifyExit();
     }
   }).catch(() => undefined));
-  TaskManager.defineTask(LOCATION_WATCHDOG_TASK, async ({ data, error }) => serializeTask(async () => {
+  TaskManager.defineTask(LOCATION_WATCHDOG_TASK, async ({ data, error }) => runAttendanceEvent(async () => {
     if (error || !data) return;
     const payload = data as { locations?: LocationObject[] };
     await handleLocationWatchdog(Array.isArray(payload.locations) ? payload.locations : []);

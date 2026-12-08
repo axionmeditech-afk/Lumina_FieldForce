@@ -1,16 +1,29 @@
-import { getApiBaseUrlCandidates } from '@/lib/attendance-api';
+import { getPreferredApiBaseUrlCandidates } from '@/lib/attendance-api';
 import { getApiToken, getApiTokenForUser } from '@/lib/storage';
 import type { Coordinate, FieldSessionKpis, PlaceSearchResult, RoutePlan, RoutePoint, TrackingRuntimeState, TrackingSamplingProfile, TrackingSession } from './types';
 import type { VisitLocationEvidence } from './visit-policy';
+import { FieldRequestError } from './request-error';
+import type { DiagnosticSample } from './diagnostic-history';
+
+export function uploadDiagnosticSamples(samples: DiagnosticSample[], employeeId: string): Promise<{ acknowledged: string[]; receivedAt: string }> {
+  return requestJson('/field-tracking/diagnostics/batch', { method: 'POST', employeeId, timeoutMs: 10000, body: JSON.stringify({ samples }) });
+}
+export function getDiagnosticHistoryPage(query: string): Promise<unknown> {
+  return requestJson('/field-tracking/diagnostics/history?' + query, { timeoutMs: 12000, retryAcrossBases: true, retryNotFoundAcrossBases: true });
+}
+export function getDiagnosticGapEvidence(query: string): Promise<unknown> {
+  return requestJson('/field-tracking/diagnostics/gap?' + query, { timeoutMs: 12000 });
+}
 
 type RequestOptions = RequestInit & {
   employeeId?: string;
   timeoutMs?: number;
   retryAcrossBases?: boolean;
   retryNotFoundAcrossBases?: boolean;
+  validateResponse?: (body: unknown) => boolean;
 };
 
-class NonRetryableFieldRequestError extends Error {}
+class NonRetryableFieldRequestError extends FieldRequestError {}
 
 export type FieldVisitAssignment = {
   assignmentId: string;
@@ -37,23 +50,25 @@ export type FieldVisitAssignment = {
 };
 
 export type VisitEvidenceLocation = VisitLocationEvidence;
-export type VisitEvidencePayload = { samples: VisitEvidenceLocation[] };
+export type VisitEvidencePayload = { samples: VisitEvidenceLocation[]; activeAttendanceId?: string };
 
 async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const token = options.employeeId ? await getApiTokenForUser(options.employeeId) : await getApiToken();
-  if (!token) throw new Error('Please sign in again to use field tracking.');
-  const bases = await getApiBaseUrlCandidates();
+  if (!token) throw new FieldRequestError('Please sign in again to use field tracking.', 401);
+  const bases = await getPreferredApiBaseUrlCandidates();
   if (!bases.length) throw new Error('Backend is not configured.');
-  const { employeeId: _employeeId, timeoutMs = 12_000, retryAcrossBases = false, retryNotFoundAcrossBases = false, ...requestInit } = options;
+  const { employeeId: _employeeId, timeoutMs = 12_000, retryAcrossBases = false, retryNotFoundAcrossBases = false, validateResponse, ...requestInit } = options;
   const method = (requestInit.method || 'GET').toUpperCase();
   const candidates = ['GET', 'HEAD'].includes(method) || retryAcrossBases ? bases : bases.slice(0, 1);
   const deadline = Date.now() + timeoutMs;
   let finalError: Error | null = null;
-  for (const base of candidates) {
+  for (const [index, base] of candidates.entries()) {
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
     const controller = new AbortController();
-    const candidateTimeoutMs = Math.min(20_000, remainingMs);
+    // Reserve a fair share of the total deadline for the remaining hosts.
+    // Otherwise an eight-second first-host stall prevents failover entirely.
+    const candidateTimeoutMs = Math.min(20_000, Math.max(1, Math.floor(remainingMs / (candidates.length - index))));
     let timeout: ReturnType<typeof setTimeout> | null = null;
     try {
       // React Native's fetch implementation does not consistently reject when
@@ -86,15 +101,19 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
         // route a few minutes before the other. Explicitly opted-in requests
         // may try the secondary service instead of surfacing a false 404.
         if (response.status === 404 && retryNotFoundAcrossBases) {
-          finalError = new Error(message);
+          finalError = new FieldRequestError(message, response.status);
           continue;
         }
         // Business/auth failures are deterministic across both services.
         // Retry only transient gateway/server failures on the secondary host.
         if (response.status < 500 && response.status !== 408 && response.status !== 429) {
-          throw new NonRetryableFieldRequestError(message);
+          throw new NonRetryableFieldRequestError(message, response.status);
         }
-        finalError = new Error(message);
+        finalError = new FieldRequestError(message, response.status);
+        continue;
+      }
+      if (body == null || typeof body !== 'object' || (validateResponse && !validateResponse(body))) {
+        finalError = new FieldRequestError('The tracking server returned an invalid response. Please retry.', 502);
         continue;
       }
       return body as T;
@@ -181,8 +200,25 @@ export type TrackingRestorationContext = {
   active: { id: string; userId: string; companyId?: string | null; timestamp: string } | null;
 };
 
+function isTrackingRestorationContext(value: unknown, employeeId: string): value is TrackingRestorationContext {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const context = value as Partial<TrackingRestorationContext>;
+  const nonEmptyText = (text: unknown): text is string => typeof text === 'string' && text.trim().length > 0;
+  if (!Array.isArray(context.aliases) || !context.aliases.includes(employeeId)
+    || !context.aliases.every(nonEmptyText) || typeof context.enabled !== 'boolean') return false;
+  // Only explicit null proves there is no open attendance. Missing/false active
+  // must not close a valid local segment or overwrite its verified policy.
+  if (context.active === null) return true;
+  const active = context.active;
+  return !!active && typeof active === 'object' && !Array.isArray(active)
+    && nonEmptyText(active.id) && nonEmptyText(active.userId) && context.aliases.includes(active.userId)
+    && nonEmptyText(active.companyId) && nonEmptyText(active.timestamp) && Number.isFinite(Date.parse(active.timestamp));
+}
+
 export function getTrackingRestorationContext(employeeId: string): Promise<TrackingRestorationContext> {
-  return requestJson('/field-tracking/restoration', { employeeId, timeoutMs: 8_000 });
+  return requestJson('/field-tracking/restoration', {
+    employeeId, timeoutMs: 8_000, validateResponse: body => isTrackingRestorationContext(body, employeeId),
+  });
 }
 
 export function completeFieldSession(sessionId: string, endedAt: string, employeeId: string): Promise<{ ok: boolean }> {

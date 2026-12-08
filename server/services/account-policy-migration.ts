@@ -1,4 +1,4 @@
-import type { Pool } from 'mysql2/promise';
+import type { Pool, PoolConnection } from 'mysql2/promise';
 import { ensureTrackingPolicyTable } from './tracking-policy';
 import { ensureAutoCheckoutPolicyTable } from './auto-checkout-policy';
 import { ensureUserWorkspaceAccessTable } from './user-workspace-access';
@@ -23,12 +23,18 @@ export function verifyMigrationDecision(rows: any[], canonicalId: string, value:
 /** Copy saved admin decisions after a verified full-email identity transition.
  * Existing canonical decisions win; legacy records remain available for audit.
  */
-export async function migrateAccountPolicies(pool: Pool, canonicalId: string, email: string, previousId: string): Promise<void> {
+export async function ensureAccountPolicyTables(pool:Pool):Promise<void> {
+  await Promise.all([ensureTrackingPolicyTable(pool as Pool), ensureAutoCheckoutPolicyTable(pool as Pool), ensureUserWorkspaceAccessTable(pool as Pool)]);
+}
+
+export async function migrateAccountPolicies(pool: Pool | PoolConnection, canonicalId: string, email: string, previousId: string, options?:{inTransaction:boolean}): Promise<void> {
   if (!canonicalId || !email) return;
-  await Promise.all([ensureTrackingPolicyTable(pool), ensureAutoCheckoutPolicyTable(pool), ensureUserWorkspaceAccessTable(pool)]);
-  const connection = await pool.getConnection();
+  if (!options?.inTransaction) await ensureAccountPolicyTables(pool as Pool);
+  const borrowed = !('getConnection' in pool);
+  if (options?.inTransaction && !borrowed) throw Error('Policy migration requires the owning transaction connection.');
+  const connection = borrowed ? pool as PoolConnection : await (pool as Pool).getConnection();
   try {
-    await connection.beginTransaction();
+    if (!options?.inTransaction) await connection.beginTransaction();
     const identity = await recoverAccountIdentity(connection, canonicalId);
     if (identity.canonicalId !== canonicalId) throw Error('Account identity changed during policy migration. Administrator review is required.');
     const aliases = identity.aliases.filter((id) => id !== canonicalId);
@@ -60,9 +66,9 @@ export async function migrateAccountPolicies(pool: Pool, canonicalId: string, em
         );
       }
     }
-    await connection.commit();
+    if (!options?.inTransaction) await connection.commit();
   } catch (error) {
-    await connection.rollback();
+    if (!options?.inTransaction) await connection.rollback();
     throw error;
-  } finally { connection.release(); }
+  } finally { if (!borrowed) connection.release(); }
 }

@@ -6,7 +6,7 @@ import { closeAttendanceAtShiftCutoff, withCurrentWorkspaceSchedule } from "./se
 import { ensureAttendanceAuditColumns } from "./services/attendance-schema";
 import { persistAttendanceTransition } from "./services/attendance-transition";
 import { reconcileWorkspaceRoster } from "./services/workspace-roster";
-import { migrateAccountPolicies } from "./services/account-policy-migration";
+import { migrateAccountPolicies, ensureAccountPolicyTables } from "./services/account-policy-migration";
 import { ensureCompanyColumns } from "./services/company-schema";
 import { selectAccountIdentity } from "./services/account-identity";
 import { resolveWorkspaceShiftRoster } from "./services/workspace-shift-roster";
@@ -23,7 +23,15 @@ import {
   PENDING_COMPANY_ID,
   PENDING_COMPANY_NAME,
 } from "@/lib/seedData";
-import { requireAuth, requireRoles, signJwt, verifyJwt } from "@/server/auth";
+import { requireAuth as requireSession, requireRoles, signJwt, verifyJwt } from "@/server/auth";
+import { readAuthIdentity } from './services/auth-identity';
+import { withProvisioningLock, provisioningConnection } from './services/provisioning-lock';
+import { ensureAccessRequestColumns } from './services/access-request-schema';
+import { authProfileConnection, withAuthProfileSnapshot } from './services/auth-profile-snapshot';
+import { registerCredentialRecoveryRoutes } from './routes/credential-recovery.routes';
+import { createAuthRegistration, authorizeAuthReviewer } from './services/auth-registration';
+import { accountGeneration, ensureAccountCredentialTables, verifyAccountPassword, assertCredentialVersion } from './services/account-credentials';
+import { canonicalAccountId, recoverAccountIdentity, IdentityRecoveryError } from './services/identity-recovery';
 import { storage } from "@/server/storage";
 import { recordAnomaly, resolveGeofenceStatus } from "@/server/services/attendance-guard";
 import { storeAttendancePhoto } from "@/server/services/photo-upload";
@@ -46,6 +54,8 @@ import { registerUserRoutes } from "@/server/routes/users.routes";
 import { registerMapplsRoutes } from "@/server/routes/mappls.routes";
 import { registerCompanyRoutes } from "@/server/routes/companies.routes";
 import { registerAuthRoutes } from "@/server/routes/auth.routes";
+import { assertAuthSubject, isDirectAuthSubject } from './services/auth-subject';
+import { createCurrentAccountAuth, getVerifiedRequestUser, canReceiveWorkspaceUpdates } from './services/current-account-auth';
 import { registerStateRoutes } from "@/server/routes/state.routes";
 import { registerAttendanceActionRoutes } from "@/server/routes/attendance-actions.routes";
 import { registerGeofenceRoutes } from "@/server/routes/geofences.routes";
@@ -58,7 +68,7 @@ import { registerAttendanceShiftRoutes } from "@/server/routes/attendance-shifts
 import { registerAutoCheckoutPolicyRoutes } from "@/server/routes/auto-checkout-policy.routes";
 import { registerTrackingPolicyRoutes } from "@/server/routes/tracking-policy.routes";
 import { isAutoCheckoutEnabled } from "@/server/services/auto-checkout-policy";
-import { getUserWorkspaceAccess, listUserWorkspaceAccess } from "@/server/services/user-workspace-access";
+import { getUserWorkspaceAccess, listUserWorkspaceAccess, ensureUserWorkspaceAccessTable } from "@/server/services/user-workspace-access";
 import { ensureAttendanceShiftTables, normalizeWorkspaceShift, queueShiftAutoCloseEvent, startAttendanceShiftScheduler } from "@/server/services/attendance-shifts";
 
 
@@ -283,6 +293,10 @@ function parseCheckPayload(req: Request): AttendanceCheckPayload | null {
 
 function ensureUserMatch(req: Request, userId: string): boolean {
   if (!req.auth) return false;
+  // A verified historical token may now hydrate to a canonical account ID.
+  // Accept that proven owner without granting arbitrary same-email aliases.
+  const currentOwner = getVerifiedRequestUser(req);
+  if (currentOwner && isDirectAuthSubject(currentOwner.id, userId)) return true;
   const buildAliases = (value: string | null | undefined): Set<string> => {
     const aliases = new Set<string>();
     const normalized = normalizeWhitespace(value || "");
@@ -311,27 +325,27 @@ function ensureUserMatch(req: Request, userId: string): boolean {
 }
 
 async function resolveRequestCompanyId(req: Request): Promise<string | null> {
-  const email = normalizeEmailKey(req.auth?.email);
-  if (!email) return null;
-  const synced = await syncAuthUserCacheForEmail(email).catch(() => null);
-  const cached = getAuthUserByIdentifier(email);
-  return synced?.user.companyId ?? cached?.user.companyId ?? null;
+  const user = getVerifiedRequestUser(req) || (await getAuthRecordForSubject(req.auth?.sub || ''))?.user;
+  if (!user) return null;
+  await assertAuthSubject(req.auth?.sub, user.id, isMySqlStateEnabled() ? await getMySqlPool() : undefined);
+  return user.companyId ?? null;
 }
 
-async function resolveAuthPayloadCompanyId(payload: { email?: string | null } | null | undefined): Promise<string | null> {
-  const email = normalizeEmailKey(payload?.email);
-  if (!email) return null;
-  const synced = await syncAuthUserCacheForEmail(email).catch(() => null);
-  const cached = getAuthUserByIdentifier(email);
-  return synced?.user.companyId ?? cached?.user.companyId ?? DEFAULT_COMPANY_ID;
+async function resolveAuthPayloadCompanyId(payload: { sub?: string; email?: string | null } | null | undefined, currentProfile?: AppUser): Promise<string | null> {
+  const user = currentProfile || (await getAuthRecordForSubject(payload?.sub || ''))?.user;
+  if (!user) return null;
+  await assertAuthSubject(payload?.sub, user.id, isMySqlStateEnabled() ? await getMySqlPool() : undefined);
+  return user.companyId ?? null;
 }
 
 function getRequestUser(req: Request): AppUser | null {
+  const verified = getVerifiedRequestUser(req);
+  if (verified) return verified;
   const auth = req.auth;
   if (!auth) return null;
   const email = normalizeEmailKey(auth.email);
   const cached = email ? getAuthUserByIdentifier(email)?.user : null;
-  if (cached) return cached;
+  if (cached && isDirectAuthSubject(auth.sub, cached.id)) return cached;
   const id = normalizeWhitespace(auth.sub || email || "user");
   const nameSeed = normalizeWhitespace(email.split("@")[0] || id);
   return {
@@ -340,8 +354,8 @@ function getRequestUser(req: Request): AppUser | null {
     email,
     login: nameSeed || undefined,
     role: auth.role,
-    companyId: DEFAULT_COMPANY_ID,
-    companyName: DEFAULT_COMPANY_NAME,
+    companyId: '',
+    companyName: '',
     department: "",
     branch: "",
     phone: "",
@@ -350,11 +364,12 @@ function getRequestUser(req: Request): AppUser | null {
 }
 
 interface AuthUserRecord {
+  credentialGeneration?: string;
   user: AppUser;
   passwordHash: string;
   // Dolibarr's legacy user table still uses an MD5-compatible field. It is
   // never used to authenticate the FieldForce API once a secure credential
-  // has been written to lff_auth_credentials.
+  // has been written to the account-owned credential store.
   legacyPasswordHash?: string;
   createdAt: string;
   updatedAt: string;
@@ -366,6 +381,7 @@ type AccessRequestRecord = UserAccessRequest & {
 };
 
 const authUsersByEmail = new Map<string, AuthUserRecord>();
+const authenticatedCredentialVersions = new WeakMap<AppUser,string>();
 const authUsersByLogin = new Map<string, AuthUserRecord>();
 const accessRequestsById = new Map<string, AccessRequestRecord>();
 const inMemoryStateStore = new Map<string, string>();
@@ -399,7 +415,7 @@ function getAuthUserByIdentifier(identifier: string): AuthUserRecord | null {
   const trimmed = normalizeWhitespace(identifier);
   if (!trimmed) return null;
   const normalizedEmail = normalizeEmailKey(trimmed);
-  const loginCandidate = trimmed.includes("@") ? trimmed.split("@")[0] || trimmed : trimmed;
+  const loginCandidate = trimmed;
   const normalizedLogin = normalizeLoginKey(loginCandidate);
   if (normalizedEmail) {
     const byEmail = authUsersByEmail.get(normalizedEmail);
@@ -418,7 +434,29 @@ async function upsertAuthUserInMySql(
   options?: { systemAdministrator?: boolean }
 ): Promise<void> {
   if (!isMySqlStateEnabled()) return;
-  const conn = await getMySqlPool();
+  const pool = await getMySqlPool();
+  await ensureAccountPolicyTables(pool);
+  await withProvisioningLock(pool, record.user.email, async () => {
+    const connection = provisioningConnection.getStore()!;
+    const previousId = record.user.id;
+    try {
+      await connection.beginTransaction();
+      await upsertAuthUserInMySqlUnlocked(record, requestedCompanyName, options);
+      await connection.commit();
+    } catch (error) {
+      record.user.id = previousId;
+      await connection.rollback(); throw error;
+    }
+  });
+}
+
+async function upsertAuthUserInMySqlUnlocked(
+  record: AuthUserRecord,
+  requestedCompanyName?: string | null,
+  options?: { systemAdministrator?: boolean }
+): Promise<void> {
+  if (!isMySqlStateEnabled()) return;
+  const conn = provisioningConnection.getStore() || await getMySqlPool();
   const user = record.user;
   const normalizedEmail = normalizeEmail(user.email || "");
   const baseLogin = normalizeLoginKey(user.login || buildLoginFromEmailAndName(normalizedEmail, user.name));
@@ -456,10 +494,12 @@ async function upsertAuthUserInMySql(
   const statutFlag = approvalStatus === "approved" ? 1 : 0;
 
   const [rows] = await conn.query<any[]>(
-    `SELECT rowid, login, email FROM nmy5_user WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ? LIMIT 3`,
-    [safeEmail, login]
+    `SELECT rowid, login, email FROM nmy5_user WHERE rowid = ? OR LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ? LIMIT 4`,
+    [/^\d+$/.test(canonicalAccountId(user.id)) ? canonicalAccountId(user.id) : null, safeEmail, login]
   );
-  const existingIdentity = selectAccountIdentity(rows || [], { email: safeEmail });
+  const directId = /^\d+$/.test(canonicalAccountId(user.id)) ? canonicalAccountId(user.id) : undefined;
+  const existingIdentity = selectAccountIdentity(rows || [], { email: safeEmail, directId });
+  if (directId && !existingIdentity) throw new IdentityRecoveryError('The account being updated no longer exists. Reload before retrying.');
   if (existingIdentity) {
     const rowid = existingIdentity.rowid;
     await conn.execute(
@@ -482,7 +522,8 @@ async function upsertAuthUserInMySql(
         rowid,
       ]
     );
-    await migrateAccountPolicies(conn, String(rowid), normalizedEmail, user.id);
+    await migrateAccountPolicies(conn, String(rowid), normalizedEmail, user.id, {inTransaction:Boolean(provisioningConnection.getStore())});
+    user.id = String(rowid);
     return;
   }
 
@@ -507,7 +548,8 @@ async function upsertAuthUserInMySql(
       ]
     );
     identityCreated = true;
-    await migrateAccountPolicies(conn, String(inserted.insertId), normalizedEmail, user.id);
+    await migrateAccountPolicies(conn, String(inserted.insertId), normalizedEmail, user.id, {inTransaction:Boolean(provisioningConnection.getStore())});
+    user.id = String(inserted.insertId);
   };
 
   try {
@@ -531,19 +573,14 @@ function toPublicAccessRequest(entry: AccessRequestRecord): UserAccessRequest {
 async function ensureAccessRequestAssignmentColumns(): Promise<void> {
   if (accessRequestAssignmentColumnsEnsured) return;
   if (!isMySqlStateEnabled()) return;
-  const conn = await getMySqlPool();
-  await conn.execute(`
-    ALTER TABLE lff_access_requests
-      ADD COLUMN IF NOT EXISTS assigned_stockist_id VARCHAR(64) NULL AFTER assigned_manager_name,
-      ADD COLUMN IF NOT EXISTS assigned_stockist_name VARCHAR(191) NULL AFTER assigned_stockist_id
-  `);
+  await ensureAccessRequestColumns(await getMySqlPool());
   accessRequestAssignmentColumnsEnsured = true;
 }
 
 async function insertAccessRequestInMySql(entry: AccessRequestRecord): Promise<void> {
   if (!isMySqlStateEnabled()) return;
   await ensureAccessRequestAssignmentColumns();
-  const conn = await getMySqlPool();
+  const conn = provisioningConnection.getStore() || await getMySqlPool();
   try {
     await conn.execute(
       `INSERT INTO lff_access_requests (
@@ -589,6 +626,7 @@ async function insertAccessRequestInMySql(entry: AccessRequestRecord): Promise<v
       ]
     );
   } catch (error) {
+    if (provisioningConnection.getStore()) throw error;
     const message = error instanceof Error ? error.message : "";
     if (!/unknown column|password_hash/i.test(message)) {
       throw error;
@@ -642,7 +680,7 @@ async function listAccessRequestsFromMySql(
 ): Promise<AccessRequestRecord[]> {
   if (!isMySqlStateEnabled()) return [];
   await ensureAccessRequestAssignmentColumns();
-  const conn = await getMySqlPool();
+  const conn = provisioningConnection.getStore() || await getMySqlPool();
   const params: unknown[] = [];
   let sql = `SELECT * FROM lff_access_requests`;
   if (status) {
@@ -685,7 +723,7 @@ async function listAccessRequestsFromMySql(
 async function getAccessRequestByIdFromMySql(id: string): Promise<AccessRequestRecord | null> {
   if (!isMySqlStateEnabled()) return null;
   await ensureAccessRequestAssignmentColumns();
-  const conn = await getMySqlPool();
+  const conn = provisioningConnection.getStore() || await getMySqlPool();
   const [rows] = await conn.query<any[]>(
     `SELECT * FROM lff_access_requests WHERE id = ? LIMIT 1`,
     [id]
@@ -853,7 +891,6 @@ async function readSecurePasswordHash(email: string): Promise<string | null> {
   const normalizedEmail = normalizeEmailKey(email);
   if (!normalizedEmail) return null;
   if (isMySqlStateEnabled()) {
-    try {
       await ensureSecureCredentialsTable();
       const conn = await getMySqlPool();
       const [rows] = await conn.execute(
@@ -862,9 +899,6 @@ async function readSecurePasswordHash(email: string): Promise<string | null> {
       );
       const value = (rows as any[])?.[0]?.password_hash;
       return isSecurePasswordHash(value) ? String(value) : null;
-    } catch (error) {
-      console.warn("Secure credential lookup failed; using the in-memory fallback.", error instanceof Error ? error.message : error);
-    }
   }
   const fallback = securePasswordHashesInMemory.get(normalizedEmail);
   return isSecurePasswordHash(fallback) ? fallback ?? null : null;
@@ -910,85 +944,47 @@ function normalizeRole(role: unknown): UserRole {
 
 async function isDolibarrSuperuserReviewer(req: Request): Promise<boolean> {
   if (req.auth?.role !== "admin") return false;
-  const reviewerEmail = normalizeEmailKey(req.auth?.email);
-  if (reviewerEmail && ENV_DOLIBARR_SUPERUSER_EMAILS.includes(reviewerEmail)) {
-    return true;
-  }
   if (!isMySqlStateEnabled()) {
     // Fallback for non-MySQL mode: only app-admin can continue.
     return req.auth?.role === "admin";
   }
 
-  const reviewerLogin = normalizeLoginKey(
-    reviewerEmail.includes("@") ? reviewerEmail.split("@")[0] || reviewerEmail : reviewerEmail
-  );
-  if (!reviewerEmail && !reviewerLogin) return false;
-  const conn = await getMySqlPool();
-  const [rows] = await conn.query<any[]>(
-    `SELECT rowid, login, admin
-     FROM nmy5_user
-     WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ?
-     LIMIT 1`,
-    [reviewerEmail, reviewerLogin]
-  );
-  if (!rows || rows.length === 0) return false;
-  const row = rows[0];
-  const isAdmin = Number(row?.admin || 0) === 1;
+  const row = await readAuthIdentity(await getMySqlPool(), {subject:req.auth?.sub});
+  if (!row || Number(row.statut)!==1) return false;
+  const reviewerEmail = normalizeEmailKey(String(row.email || ''));
+  const isAdmin = Number(row.admin || 0) === 1;
   const login = normalizeLoginKey(String(row?.login || ""));
   const rowId = Number(row?.rowid || 0);
   // Treat true Dolibarr superuser as either primary admin row or canonical "admin" login.
-  return isAdmin && (rowId === 1 || login === "admin");
+  return isAdmin && (rowId === 1 || login === "admin" || ENV_DOLIBARR_SUPERUSER_EMAILS.includes(reviewerEmail));
 }
 
 async function forceDolibarrAdminPrivilegesForUserIdentity(user: AppUser): Promise<void> {
   if (!isMySqlStateEnabled()) return;
-  const email = normalizeEmailKey(user.email);
-  const login = normalizeLoginKey(user.login || buildLoginFromEmailAndName(email, user.name));
-  if (!email && !login) return;
-
-  const conn = await getMySqlPool();
-  await conn.execute(
-    `UPDATE nmy5_user
-     SET admin = 1, employee = 0, statut = 1, tms = NOW()
-     WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ?`,
-    [email, login]
-  );
-
-  try {
-    await grantDolibarrAllPermissions(user);
-  } catch (error) {
-    console.warn("Dolibarr admin rights grant failed", error);
-  }
+  // The owning account transaction already saved admin/status. Never replay
+  // those flags after a concurrent demotion or deactivation.
+  await grantDolibarrAllPermissions(user);
 }
 
 async function grantDolibarrAllPermissions(user: AppUser): Promise<void> {
   if (!isMySqlStateEnabled()) return;
-  const email = normalizeEmailKey(user.email);
-  const login = normalizeLoginKey(user.login || buildLoginFromEmailAndName(email, user.name));
-  if (!email && !login) return;
-  const conn = await getMySqlPool();
-  const [rows] = await conn.query<any[]>(
-    `SELECT rowid, entity
-     FROM nmy5_user
-     WHERE LOWER(TRIM(email)) = ? OR LOWER(TRIM(login)) = ?
-     LIMIT 1`,
-    [email, login]
-  );
-  if (!rows || rows.length === 0) return;
-  const row = rows[0];
-  const userId = Number(row?.rowid || 0);
-  if (!userId) return;
-  const entity = Number.isFinite(Number(row?.entity))
-    ? Number(row?.entity)
-    : 1;
-
-  await conn.execute(
-    `INSERT IGNORE INTO nmy5_user_rights (entity, fk_user, fk_id)
-     SELECT rd.entity, ?, rd.id
-     FROM nmy5_rights_def rd
-     WHERE rd.entity IN (0, ?)`,
-    [userId, entity]
-  );
+  const id = canonicalAccountId(user.id);
+  if (!/^\d+$/.test(id)) throw new IdentityRecoveryError('Provision the exact account before granting privileges.');
+  const borrowed = provisioningConnection.getStore();
+  const conn = borrowed || await (await getMySqlPool()).getConnection();
+  try {
+    if (!borrowed) await conn.beginTransaction();
+    const [rows] = await conn.query<any[]>('SELECT rowid,email,entity,admin,statut FROM nmy5_user WHERE rowid=? FOR UPDATE',[id]);
+    const row = rows[0];
+    if (!row || Number(row.admin)!==1 || Number(row.statut)!==1 || normalizeEmailKey(row.email)!==normalizeEmailKey(user.email)) {
+      throw new IdentityRecoveryError('Administrator identity or access changed. Reload before granting privileges.');
+    }
+    const entity = Number.isFinite(Number(row.entity)) ? Number(row.entity) : 1;
+    await conn.execute(`INSERT IGNORE INTO nmy5_user_rights (entity, fk_user, fk_id)
+      SELECT rd.entity, ?, rd.id FROM nmy5_rights_def rd WHERE rd.entity IN (0, ?)`,[id,entity]);
+    if (!borrowed) await conn.commit();
+  } catch(error) { if (!borrowed) await conn.rollback();throw error; }
+  finally {if (!borrowed) conn.release();}
 }
 
 function parseRequestStatus(
@@ -1055,27 +1051,20 @@ async function mergeApprovedAccessRequestIntoUser(
   request: AccessRequestRecord | null
 ): Promise<AppUser> {
   if (!request || request.status !== "approved") return user;
+  if (isMySqlStateEnabled()) {
+    const identity = await recoverAccountIdentity(authProfileConnection.getStore() || await getMySqlPool(), user.id);
+    if (!identity.aliases.includes('access_' + request.id)) return user;
+  }
   const mergedRole = normalizeRole(user.role || request.approvedRole || request.requestedRole);
-  const assignedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
-  const existingCompanyIds = normalizeCompanyIds(user.companyIds);
-  const selectedCompaniesById = await getCompanyProfilesByIds(assignedCompanyIds);
+  const requestedCompanyIds = normalizeCompanyIds(request.assignedCompanyIds);
+  const selectedCompaniesById = await getCompanyProfilesByIds(requestedCompanyIds);
+  const assignedCompanyIds = requestedCompanyIds.filter(id => selectedCompaniesById.has(id));
   const selectedPrimaryCompany = assignedCompanyIds[0]
     ? selectedCompaniesById.get(assignedCompanyIds[0]) || null
     : null;
-  const mergedCompanyId =
-    assignedCompanyIds[0] ||
-    normalizeWhitespace(user.companyId || "") ||
-    DEFAULT_COMPANY_ID;
-  const mergedCompanyName =
-    selectedPrimaryCompany?.name ||
-    normalizeWhitespace(user.companyName || "") ||
-    DEFAULT_COMPANY_NAME;
-  const mergedCompanyIds =
-    assignedCompanyIds.length > 0
-      ? assignedCompanyIds
-      : existingCompanyIds.length > 0
-        ? existingCompanyIds
-        : [mergedCompanyId];
+  const mergedCompanyId = assignedCompanyIds[0] || '';
+  const mergedCompanyName = selectedPrimaryCompany?.name || '';
+  const mergedCompanyIds = assignedCompanyIds;
   const isSalesperson = isSalesRole(mergedRole);
 
   return {
@@ -1127,21 +1116,19 @@ async function hydrateAuthRecordWithAccessRequest(
 
   let mergedUser = await mergeApprovedAccessRequestIntoUser(record.user, latestRequest);
   const savedAccess = isMySqlStateEnabled()
-    ? await getUserWorkspaceAccess(await getMySqlPool(), mergedUser.id)
+    ? await getUserWorkspaceAccess((authProfileConnection.getStore() || await getMySqlPool()) as Pool, mergedUser.id)
     : null;
   if (savedAccess) {
     const companiesById = await getCompanyProfilesByIds(savedAccess.companyIds);
     const companyIds = savedAccess.companyIds.filter((id) => companiesById.has(id));
     const primary = companyIds.length ? companiesById.get(companyIds[0]) : null;
-    if (primary) {
-      mergedUser = {
+    mergedUser = {
         ...mergedUser,
-        companyId: primary.id,
-        companyName: primary.name,
+        companyId: primary?.id || '',
+        companyName: primary?.name || '',
         companyIds,
-        branch: primary.primaryBranch || mergedUser.branch,
+        branch: primary?.primaryBranch || mergedUser.branch,
       };
-    }
   }
   return {
     ...record,
@@ -1750,7 +1737,7 @@ async function getLatestAccessRequestByEmailFromMySql(
   if (!isMySqlStateEnabled()) return null;
   await ensureAccessRequestAssignmentColumns();
   const normalized = normalizeEmail(email);
-  const conn = await getMySqlPool();
+  const conn = authProfileConnection.getStore() || await getMySqlPool();
   const [rows] = await conn.query<any[]>(
     `SELECT * FROM lff_access_requests
      WHERE email = ?
@@ -2623,6 +2610,12 @@ async function getCompanyProfilesByIds(
   const requestedIds = new Set(companyIds.map((id) => normalizeWhitespace(id)).filter(Boolean));
   const matches = new Map<string, CompanyProfileSummary>();
   if (!requestedIds.size) return matches;
+  const snapshot = authProfileConnection.getStore();
+  if (snapshot) {
+    const [rows] = await snapshot.query<any[]>(`SELECT id,name,primary_branch FROM lff_companies WHERE id IN (${[...requestedIds].map(() => '?').join(',')})`,[...requestedIds]);
+    for (const row of rows) matches.set(String(row.id),{id:String(row.id),name:String(row.name),primaryBranch:String(row.primary_branch || '')});
+    return matches; // Deleted workspaces cannot reappear through the legacy state cache.
+  }
   if (isMySqlStateEnabled()) {
     for (const company of await listCompaniesFromMySql()) {
       if (!requestedIds.has(company.id)) continue;
@@ -2927,13 +2920,16 @@ function buildAuthRecordFromMySqlRow(row: any): AuthUserRecord | null {
     typeof row?.pass_crypted === "string" ? row.pass_crypted.trim().toLowerCase() : "";
   const passPlain = typeof row?.pass === "string" ? row.pass.trim() : "";
   const passwordHashValue = passCrypted || (passPlain ? hashPassword(passPlain) : "");
-  if (!loginValue || !passwordHashValue) return null;
+  if (!loginValue) return null;
   // If user is deactivated in Dolibarr DB, reject them (drops from auth cache)
   if (row?.statut !== undefined && String(row.statut) === "0") return null;
 
   const isAdmin = Number(row?.admin || 0) === 1;
   let role: UserRole = isAdmin ? "admin" : "salesperson";
-  if (!isAdmin && row?.employee_category) {
+  const storedJob = String(row?.job || '').trim().toLowerCase();
+  if (!isAdmin && /^(admin|employee|salesperson|hr|human resources|manager)$/.test(storedJob)) {
+    role = storedJob === 'human resources' ? 'hr' : storedJob as UserRole;
+  } else if (!isAdmin && row?.employee_category) {
     const catStr = String(row.employee_category).toLowerCase();
     if (catStr === "on_field") {
       role = "salesperson";
@@ -2962,9 +2958,9 @@ function buildAuthRecordFromMySqlRow(row: any): AuthUserRecord | null {
     email: normalizeEmail(emailValue),
     login: loginValue,
     role,
-    companyId: DEFAULT_COMPANY_ID,
-    companyName: DEFAULT_COMPANY_NAME,
-    companyIds: [DEFAULT_COMPANY_ID],
+    companyId: '',
+    companyName: '',
+    companyIds: [],
     department: normalizeDepartmentForRole(role),
     branch: "Main Branch",
     phone,
@@ -2974,6 +2970,7 @@ function buildAuthRecordFromMySqlRow(row: any): AuthUserRecord | null {
 
   return {
     user,
+    credentialGeneration: accountGeneration(row),
     passwordHash: passwordHashValue,
     createdAt: toIsoTimestamp(row?.datec, nowIso),
     updatedAt: toIsoTimestamp(row?.tms, nowIso),
@@ -2983,22 +2980,8 @@ function buildAuthRecordFromMySqlRow(row: any): AuthUserRecord | null {
 
 async function getAuthUserFromMySqlByEmail(identifier: string): Promise<AuthUserRecord | null> {
   if (!isMySqlStateEnabled()) return null;
-  const normalizedEmail = normalizeEmail(identifier);
-  const normalizedLogin = normalizeLoginKey(identifier);
-  const conn = await getMySqlPool();
-  const [rows] = await conn.query<any[]>(
-    `SELECT
-      u.rowid, u.login, u.email, u.firstname, u.lastname, u.admin, u.statut, u.employee, u.job,
-      u.office_phone, u.user_mobile, u.pass_crypted, u.pass, u.datec, u.tms,
-      p.employee_category
-    FROM nmy5_user u
-    LEFT JOIN nmy5_hrm_employee_profile p ON p.fk_user = u.rowid
-    WHERE u.email = ? OR u.login = ?
-    LIMIT 1`,
-    [normalizedEmail, normalizedLogin]
-  );
-  if (!rows || rows.length === 0) return null;
-  return buildAuthRecordFromMySqlRow(rows[0]);
+  const row = await readAuthIdentity(await getMySqlPool(), {identifier});
+  return row ? buildAuthRecordFromMySqlRow(row) : null;
 }
 
 async function syncAuthUserCacheForEmail(email: string): Promise<AuthUserRecord | null> {
@@ -3006,19 +2989,34 @@ async function syncAuthUserCacheForEmail(email: string): Promise<AuthUserRecord 
   if (!isMySqlStateEnabled()) {
     return authUsersByEmail.get(normalized) ?? null;
   }
-  try {
     const record = await getAuthUserFromMySqlByEmail(normalized);
     if (!record) {
       removeAuthUserByEmail(normalized);
       return null;
     }
-    const latestRequest = await getLatestAccessRequestByEmailFromMySql(normalized);
+    const latestRequest = await getLatestAccessRequestByEmailFromMySql(record.user.email);
     const hydratedRecord = await hydrateAuthRecordWithAccessRequest(record, latestRequest);
     setAuthUserRecord(hydratedRecord);
     return hydratedRecord;
-  } catch {
-    return authUsersByEmail.get(normalized) ?? null;
+}
+
+async function getAuthRecordForSubject(subject: string): Promise<AuthUserRecord | null> {
+  if (!subject) return null;
+  if (!isMySqlStateEnabled()) {
+    return [...authUsersByLogin.values(), ...authUsersByEmail.values()].find(record => isDirectAuthSubject(subject, record.user.id)) || null;
   }
+  const pool = await getMySqlPool();
+  // MySQL DDL commits transactions; finish compatibility setup before the read snapshot.
+  await ensureAccessRequestAssignmentColumns();
+  await ensureUserWorkspaceAccessTable(pool);
+  await ensureCompaniesTableInMySql();
+  return withAuthProfileSnapshot(pool, async () => {
+    const row = await readAuthIdentity(authProfileConnection.getStore()!, {subject});
+    const record = row ? buildAuthRecordFromMySqlRow(row) : null;
+    if (!record) return null;
+    const request = await getLatestAccessRequestByEmailFromMySql(record.user.email);
+    return hydrateAuthRecordWithAccessRequest(record, request);
+  });
 }
 
 async function checkAuthUserForSignup(email: string): Promise<AuthUserRecord | null> {
@@ -3216,12 +3214,15 @@ function createAuthToken(user: AppUser, deviceId: string): string {
   });
 }
 
-async function issueDeviceScopedAuthToken(user: AppUser, deviceId: string): Promise<string> {
+async function issueDeviceScopedAuthToken(user: AppUser, deviceId: string, options?:{replace?:boolean}): Promise<string> {
   if (isMySqlStateEnabled()) {
     await ensureAuthSessionsTableInMySql();
     await ensureAccountControlTables(await getMySqlPool());
   }
   return withAttendanceLock(user.id, async () => {
+    const version = authenticatedCredentialVersions.get(user);
+    if (isMySqlStateEnabled() && version) await assertCredentialVersion(attendanceConnection.getStore()!, user.id, version);
+    if (options?.replace) await deactivateAuthSession(user.id);
     await ensureSingleDeviceSessionAllowed(user, deviceId);
     const token = createAuthToken(user, deviceId);
     await upsertActiveAuthSession(user, deviceId, token);
@@ -3242,8 +3243,19 @@ function buildLoginFromEmailAndName(email: string, name: string): string {
 
 async function authenticateCredentials(identifier: string, password: string): Promise<AppUser | null> {
   await initAuthUsersStore();
-  const record = (await syncAuthUserCacheForEmail(identifier)) || getAuthUserByIdentifier(identifier);
+  const record = isMySqlStateEnabled() ? await syncAuthUserCacheForEmail(identifier) : getAuthUserByIdentifier(identifier);
   if (!record) return null;
+  if (isMySqlStateEnabled()) {
+    if (resolveApprovalStatus(record) !== 'approved') return null;
+    await ensureSecureCredentialsTable();
+    const version = await verifyAccountPassword(await getMySqlPool(), record.user.id, password, matchesStoredPasswordHash, hashPassword, record.credentialGeneration);
+    if (!version) return null;
+    const current = await getAuthRecordForSubject(record.user.id);
+    if (!current || resolveApprovalStatus(current) !== 'approved') return null;
+    const user = {...current.user,approvalStatus:'approved' as const};
+    authenticatedCredentialVersions.set(user,version);
+    return user;
+  }
   const securePasswordHash = await readSecurePasswordHash(record.user.email);
   const passwordMatchesSecureHash = securePasswordHash
     ? matchesStoredPasswordHash(securePasswordHash, password)
@@ -3268,10 +3280,9 @@ async function authenticateCredentials(identifier: string, password: string): Pr
       console.error("Failed to upgrade a legacy password hash", error);
     }
   }
-  return {
-    ...record.user,
-    approvalStatus: "approved",
-  };
+  const current = isMySqlStateEnabled() ? await getAuthRecordForSubject(record.user.id) : record;
+  if (!current || resolveApprovalStatus(current) !== 'approved') return null;
+  return { ...current.user, approvalStatus: 'approved' };
 }
 
 function buildUserFromRegistration(payload: {
@@ -3304,6 +3315,7 @@ function buildUserFromRegistration(payload: {
 
 export async function registerRoutes(app: Express): Promise<Server> {
   await initAuthUsersStore();
+  const requireAuth = createCurrentAccountAuth(requireSession, getAuthRecordForSubject);
   
   const populateUser = async (req: Request, res: Response, next: any) => {
     if (req.auth && req.auth.email) {
@@ -3353,7 +3365,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
     deleteCompanyScopedRowsInMySql,
   });
 
+  const authRegistration = createAuthRegistration({
+    pool: getMySqlPool,
+    prepare: async () => {
+      const pool = await getMySqlPool();
+      await ensureAccountPolicyTables(pool);
+      await ensureAccountCredentialTables(pool);
+      await ensureSecureCredentialsTable();
+      await ensureAccessRequestAssignmentColumns();
+      await ensureCompaniesTableInMySql();
+    },
+    upsert: upsertAuthUserInMySqlUnlocked,
+    writeRequest: insertAccessRequestInMySql,
+    readRequest: getAccessRequestByIdFromMySql,
+    listRequests: listAccessRequestsFromMySql,
+    verifyPassword: matchesStoredPasswordHash,
+    buildUser: buildUserFromRegistration,
+    grant: forceDolibarrAdminPrivilegesForUserIdentity,
+    authorize: (conn, actor, companies, system) => authorizeAuthReviewer(conn, actor, companies, system, ENV_DOLIBARR_SUPERUSER_EMAILS),
+  });
   registerAuthRoutes(app, {
+    authRegistration,
+    rememberVerifiedCredential: (user:AppUser,version:string)=>authenticatedCredentialVersions.set(user,version),
     requireAuth,
     requireRoles,
     getMySqlPool,
@@ -3411,6 +3444,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     initAuthUsersStore,
     syncAuthUserCacheForEmail,
     getAuthUserByIdentifier,
+    getAuthRecordForSubject,
+    getVerifiedRequestUser,
     randomUUID,
   });
 
@@ -3553,6 +3588,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     defaultCompanyId: DEFAULT_COMPANY_ID,
   });
 
+  registerCredentialRecoveryRoutes(app, {requireAuth,getMySqlPool,withLock:withAttendanceLock,hash:hashPassword,superusers:ENV_DOLIBARR_SUPERUSER_EMAILS,
+    prepare:async()=>{await ensureAuthSessionsTableInMySql();await ensureAccountControlTables(await getMySqlPool());},
+  });
   registerIdentityResolutionRoutes(app,{ requireAuth,getMySqlPool });
   registerUserRoutes(app, {
     withAttendanceLock, getAttendanceIdentity, prepareAttendance: ensureAttendanceTable,
@@ -3675,15 +3713,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // JWT token verify karein
         const payload = await verifyJwt(token);
         // Sirf admin, HR aur manager ko WebSocket connect karne ki permission.
-        if (!payload || (isMySqlStateEnabled() && !await isStoredSessionActive(await getMySqlPool(), payload, token)) || (payload.role !== "admin" && payload.role !== "manager" && payload.role !== "hr")) {
+        if (!payload || (isMySqlStateEnabled() && !await isStoredSessionActive(await getMySqlPool(), payload, token))) {
           socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
           socket.destroy();
           return;
         }
 
-        const companyId = await resolveAuthPayloadCompanyId(payload);
+        const profile = (await getAuthRecordForSubject(payload.sub))?.user;
+        const companyId = await resolveAuthPayloadCompanyId(payload,profile);
+        if (!canReceiveWorkspaceUpdates(profile, companyId)) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); socket.destroy(); return;
+        }
         wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit("connection", ws, request, payload, companyId, token);
+          wss.emit("connection", ws, request, {...payload,role:profile!.role}, companyId, token);
         });
       } else {
         socket.destroy();
@@ -3706,7 +3748,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (checkingSession || !isMySqlStateEnabled()) return;
       checkingSession = true;
       try {
-        if (!sessionToken || !verifyJwt(sessionToken) || !await isStoredSessionActive(await getMySqlPool(), payload, sessionToken)) ws.close(1008, 'Session ended');
+        if (!sessionToken || !verifyJwt(sessionToken) || !await isStoredSessionActive(await getMySqlPool(), payload, sessionToken)) {
+          ws.close(1008, 'Session ended'); return;
+        }
+        const current = (await getAuthRecordForSubject(payload.sub))?.user;
+        if (!canReceiveWorkspaceUpdates(current,companyId)) ws.close(1008,'Workspace access changed');
       } catch { ws.close(1013, 'Session verification unavailable'); }
       finally { checkingSession = false; }
     }, 15000);

@@ -15,6 +15,6 @@ export function subscribeToVisitNavigationCheckout(listener: CheckoutListener): 
 
 export function notifyVisitNavigationCheckout(): void {
   for (const listener of checkoutListeners) {
-    Promise.resolve(listener()).catch(() => undefined);
+    try { Promise.resolve(listener()).catch(() => undefined); } catch { /* One subscriber must not block checkout cleanup for the others. */ }
   }
 }

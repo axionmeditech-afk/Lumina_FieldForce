@@ -1,6 +1,10 @@
-import type { Express } from "express";
+import {AccessReviewScopeError} from '../services/access-review-scope';
+import type { Express, Request, Response } from "express";
 import { createHash } from "crypto";
 import type { AppUser, UserRole } from "@/lib/types";
+import { assertAuthSubject } from '../services/auth-subject';
+import { AuthFlowError } from '../services/auth-registration';
+import { IdentityRecoveryError } from '../services/identity-recovery';
 
 type AuthUserRecord = any;
 type AccessRequestRecord = any;
@@ -71,6 +75,8 @@ function clearFailedLogins(key: string): void {
 
 export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
   const {
+    authRegistration,
+    rememberVerifiedCredential,
     requireAuth,
     requireRoles,
     getMySqlPool,
@@ -102,7 +108,6 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     insertNotificationInMySql,
     toPublicAccessRequest,
     parseRequestStatus,
-    listAccessRequestsFromMySql,
     firstString,
     getAccessRequestByIdFromMySql,
     isDolibarrSuperuserReviewer,
@@ -128,8 +133,27 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     initAuthUsersStore,
     syncAuthUserCacheForEmail,
     getAuthUserByIdentifier,
+    getAuthRecordForSubject,
+    getVerifiedRequestUser,
     randomUUID,
   } = deps;
+  const safeSignIn = (handler:(req:Request,res:Response)=>Promise<void>) => async(req:Request,res:Response) => {
+    try { await handler(req,res); }
+    catch(error) {
+      const conflict=error instanceof IdentityRecoveryError;
+      res.status(conflict?409:503).json({code:conflict?'IDENTITY_CONFLICT':'AUTH_UNAVAILABLE',
+        message:conflict?'Sign-in identity needs administrator review.':'Sign-in is temporarily unavailable. Please retry.'});
+    }
+  };
+  const flowFailure = (res:Response,error:unknown) => {
+    if(error instanceof AuthFlowError || error instanceof AccessReviewScopeError) {res.status(error.status).json({code:error.code,message:error.message});return;}
+    const conflict=error instanceof IdentityRecoveryError;
+    res.status(conflict?409:503).json({code:conflict?'IDENTITY_CONFLICT':'AUTH_WRITE_UNAVAILABLE',
+      message:conflict?'Account ownership needs administrator review. No changes were saved.':'Account changes could not be committed. Retry the same request.'});
+  };
+  const safeAccountWrite=(handler:(req:Request,res:Response)=>Promise<void>)=>async(req:Request,res:Response)=>{
+    try{await handler(req,res);}catch(error){flowFailure(res,error);}
+  };
   const parseAssignedEmployeeIds = (value: unknown): string[] => {
     try {
       const parsed = typeof value === "string" ? JSON.parse(value) : value;
@@ -184,7 +208,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     });
   });
 
-  app.post("/api/auth/access-request", async (req, res) => {
+  app.post("/api/auth/access-request", safeAccountWrite(async (req, res) => {
     const {
       name,
       email,
@@ -251,6 +275,9 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       return;
     }
 
+    if (bootstrapToken && adminAlreadyExists) {
+      res.status(409).json({code:'BOOTSTRAP_CLOSED',message:'Initial administrator setup is complete. Sign in normally.'});return;
+    }
     if (canBootstrapAdmin) {
       const now = new Date().toISOString();
       const bootstrapAdmin = buildUserFromRegistration({
@@ -270,21 +297,19 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         updatedAt: now,
         approvalStatus: "approved",
       };
-      setAuthUserRecord(authRecord);
       try {
-        await persistSecurePasswordHash(normalizedEmail, authRecord.passwordHash);
-        await upsertAuthUserInMySql(authRecord, normalizedCompanyName);
-        await forceDolibarrAdminPrivilegesForUserIdentity(bootstrapAdmin);
+        if(isMySqlStateEnabled()) {
+          const created=await authRegistration.create(authRecord,normalizedCompanyName,{kind:'bootstrap'});
+          rememberVerifiedCredential(bootstrapAdmin,created.credentialVersion);
+        }
+        else {
+          await persistSecurePasswordHash(normalizedEmail, authRecord.passwordHash);
+          await upsertAuthUserInMySql(authRecord, normalizedCompanyName);
+          await forceDolibarrAdminPrivilegesForUserIdentity(bootstrapAdmin);
+        }
+        setAuthUserRecord(authRecord);
       } catch (error) {
-        removeAuthUserByEmail(normalizedEmail);
-        console.error("Failed to persist bootstrap admin in MySQL", error);
-        res.status(500).json({
-          message:
-            error instanceof Error
-              ? `Failed to save admin in database: ${error.message}`
-              : "Failed to save admin in database.",
-        });
-        return;
+        flowFailure(res,error);return;
       }
       const deviceId = resolveDeviceIdFromRequest(req);
       try {
@@ -311,7 +336,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       }
     }
 
-    let existingPendingRequest = getLatestPendingAccessRequestByEmail(normalizedEmail);
+    let existingPendingRequest = isMySqlStateEnabled() ? null : getLatestPendingAccessRequestByEmail(normalizedEmail);
     if (!existingPendingRequest && isMySqlStateEnabled()) {
       const pendingFromDb = await getLatestPendingAccessRequestByEmailFromMySql(normalizedEmail);
       if (pendingFromDb) {
@@ -352,7 +377,6 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       updatedAt: now,
       approvalStatus: "pending",
     };
-    setAuthUserRecord(pendingAuthRecord);
 
     const pendingRequest: AccessRequestRecord = {
       id: randomUUID(),
@@ -376,11 +400,17 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       assignedStockistName: null,
       passwordHash: pendingPasswordHash,
     };
-    accessRequestsById.set(pendingRequest.id, pendingRequest);
     try {
-      await persistSecurePasswordHash(normalizedEmail, pendingPasswordHash);
-      await insertAccessRequestInMySql(pendingRequest);
-      await upsertAuthUserInMySql(pendingAuthRecord, normalizedCompanyName);
+      if(isMySqlStateEnabled()) {
+        const saved=await authRegistration.create(pendingAuthRecord,normalizedCompanyName,{kind:'pending',request:pendingRequest,password});
+        if(saved.alreadyPending) {res.status(200).json({ok:true,message:'Your access request is already pending.',request:toPublicAccessRequest(saved.request)});return;}
+      } else {
+        await persistSecurePasswordHash(normalizedEmail, pendingPasswordHash);
+        await insertAccessRequestInMySql(pendingRequest);
+        await upsertAuthUserInMySql(pendingAuthRecord, normalizedCompanyName);
+      }
+      setAuthUserRecord(pendingAuthRecord);
+      accessRequestsById.set(pendingRequest.id, pendingRequest);
       try {
         const notification = buildAccessRequestNotification({
           requestId: pendingRequest.id,
@@ -393,14 +423,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         console.error("Failed to persist access request notification", error);
       }
     } catch (error) {
-      console.error("Failed to persist access request in MySQL", error);
-      res.status(500).json({
-        message:
-          error instanceof Error
-            ? `Failed to save access request in database: ${error.message}`
-            : "Failed to save access request in database.",
-      });
-      return;
+      flowFailure(res,error);return;
     }
 
     res.status(202).json({
@@ -409,7 +432,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         "Signup request submitted. Your Dolibarr user is created in disabled state. Wait for admin approval before signing in.",
       request: toPublicAccessRequest(pendingRequest),
     });
-  });
+  }));
 
   app.get(
     "/api/admin/access-requests",
@@ -422,22 +445,17 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         return;
       }
 
-      void (async () => {
-        if (isMySqlStateEnabled()) {
-          try {
-            const requests = await listAccessRequestsFromMySql(parsedStatus);
-            res.json(requests.map(toPublicAccessRequest));
-            return;
-          } catch (error) {
-            console.error("Failed to read access requests from MySQL", error);
-          }
+      try {
+        if(isMySqlStateEnabled()) {
+          const requests=await authRegistration.list(getVerifiedRequestUser?.(req)?.id || req.auth!.sub,parsedStatus);
+          res.set('Cache-Control','no-store').json(requests.map(toPublicAccessRequest));return;
         }
-        const requests = Array.from(accessRequestsById.values())
-          .filter((entry: any) => !parsedStatus || entry.status === parsedStatus)
-          .sort((a: any, b: any) => b.requestedAt.localeCompare(a.requestedAt))
-          .map(toPublicAccessRequest);
-        res.json(requests);
-      })();
+        if(req.auth?.role!=='admin') {res.status(403).json({message:'Workspace review requires database-backed access.'});return;}
+        const requests=Array.from(accessRequestsById.values()).filter((entry:any)=>!parsedStatus||entry.status===parsedStatus)
+          .sort((a:any,b:any)=>b.requestedAt.localeCompare(a.requestedAt)).map(toPublicAccessRequest);
+        res.set('Cache-Control','no-store').json(requests);
+      }catch(error){flowFailure(res,error);}
+
     }
   );
 
@@ -445,7 +463,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     "/api/admin/access-requests/:id/review",
     requireAuth,
     requireRoles("admin", "hr", "manager"),
-    async (req, res) => {
+    safeAccountWrite(async (req, res) => {
       const requestId = firstString(req.params.id);
       if (!requestId) {
         res.status(400).json({ message: "Access request id is required." });
@@ -469,13 +487,23 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         return;
       }
 
-      let currentRequest = accessRequestsById.get(requestId) || null;
-      if (!currentRequest && isMySqlStateEnabled()) {
-        currentRequest = await getAccessRequestByIdFromMySql(requestId);
-        if (currentRequest) {
-          accessRequestsById.set(requestId, currentRequest);
-        }
+      if(isMySqlStateEnabled()) {
+        try {
+          const finalRole=body.role ? normalizeRole(body.role) : undefined;
+          const clean=(value:unknown)=>typeof value==='string'?normalizeWhitespace(value):null;
+          const result=await authRegistration.review(getVerifiedRequestUser?.(req)?.id || req.auth!.sub,requestId,{
+            action,role:finalRole,companyIds:normalizeCompanyIds(body.companyIds),
+            managerId:clean(body.managerId),managerName:clean(body.managerName),
+            stockistId:clean(body.stockistId),stockistName:clean(body.stockistName),comment:clean(body.comment),
+          });
+          accessRequestsById.set(requestId,result.request);
+          removeAuthUserByEmail(result.request.email);
+          res.json(toPublicAccessRequest(result.request));
+        } catch(error) {flowFailure(res,error);}
+        return;
       }
+      const currentRequest = isMySqlStateEnabled()
+        ? await getAccessRequestByIdFromMySql(requestId) : accessRequestsById.get(requestId) || null;
       if (!currentRequest) {
         res.status(404).json({ message: "Access request not found." });
         return;
@@ -547,7 +575,14 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       );
 
       const normalizedEmail = normalizeEmail(currentRequest.email);
-      let authRecord = authUsersByEmail.get(normalizedEmail);
+      let authRecord: AuthUserRecord | null;
+      try {
+        authRecord = isMySqlStateEnabled() ? await checkAuthUserForSignup(normalizedEmail) : authUsersByEmail.get(normalizedEmail) || null;
+      } catch (error) {
+        const conflict = error instanceof IdentityRecoveryError;
+        res.status(conflict ? 409 : 503).json({code:conflict?'IDENTITY_CONFLICT':'IDENTITY_UNAVAILABLE',
+          message:conflict?'Approval identity needs administrator review.':'Approval identity could not be verified. Retry.'});return;
+      }
       const pendingPasswordHash = currentRequest.passwordHash || null;
       if (!authRecord && action === "approved") {
         if (!pendingPasswordHash) {
@@ -668,6 +703,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
             recordToPersist,
             reviewedRequest.requestedCompanyName
           );
+          if (reviewedUser) reviewedUser.id = recordToPersist.user.id;
         }
         if (action === "approved" && reviewedUser?.role === "admin") {
           await forceDolibarrAdminPrivilegesForUserIdentity(reviewedUser);
@@ -677,9 +713,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
           await syncWorkspaceGeofenceAccess(
             [
               reviewedUser.id,
-              reviewedUser.id ? `dolibarr_${reviewedUser.id}` : "",
-              reviewedUser.email,
-              (reviewedUser as AppUser & { login?: string }).login || normalizeLoginKey(normalizedEmail.split("@")[0] || normalizedEmail),
+              /^\d+$/.test(reviewedUser.id) ? `dolibarr_${reviewedUser.id}` : "",
             ],
             assignedCompanyIds,
           ).catch((error: unknown) => {
@@ -687,6 +721,8 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
           });
         }
       } catch (error) {
+        accessRequestsById.set(requestId, currentRequest);
+        removeAuthUserByEmail(normalizedEmail);
         console.error("Failed to persist reviewed access request in MySQL", error);
         res.status(500).json({
           message:
@@ -697,14 +733,14 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         return;
       }
       res.json(toPublicAccessRequest(reviewedRequest));
-    }
+    })
   );
 
   app.post(
     "/api/admin/create-admin",
     requireAuth,
     requireRoles("admin"),
-    async (req, res) => {
+    safeAccountWrite(async (req, res) => {
       const body = req.body as {
         name?: string;
         email?: string;
@@ -739,7 +775,10 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       const phone = normalizeWhitespace(
         typeof body?.phone === "string" && body.phone.trim() ? body.phone : "+91 00000 00000"
       );
-      const systemAdministrator = Boolean(body?.systemAdministrator);
+      if(body?.systemAdministrator!==undefined && typeof body.systemAdministrator!=='boolean') {
+        res.status(400).json({message:'System administrator must be a boolean selection.'});return;
+      }
+      const systemAdministrator = body?.systemAdministrator === true;
 
       if (!name || !normalizedEmail || !password) {
         res.status(400).json({ message: "Name, email, and password are required." });
@@ -793,24 +832,16 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         approvalStatus: "approved",
       };
 
-      setAuthUserRecord(authRecord);
       try {
-        await persistSecurePasswordHash(normalizedEmail, authRecord.passwordHash);
-        await upsertAuthUserInMySql(authRecord, companyName, {
-          systemAdministrator,
-        });
-        if (systemAdministrator) {
-          await forceDolibarrAdminPrivilegesForUserIdentity(userToPersist);
+        if(isMySqlStateEnabled()) await authRegistration.create(authRecord,companyName,{kind:'admin',actorId:getVerifiedRequestUser?.(req)?.id || req.auth!.sub,systemAdministrator});
+        else {
+          await persistSecurePasswordHash(normalizedEmail, authRecord.passwordHash);
+          await upsertAuthUserInMySql(authRecord, companyName, {systemAdministrator});
+          if(systemAdministrator) await forceDolibarrAdminPrivilegesForUserIdentity(userToPersist);
         }
+        setAuthUserRecord(authRecord);
       } catch (error) {
-        removeAuthUserByEmail(normalizedEmail);
-        res.status(500).json({
-          message:
-            error instanceof Error
-              ? `Unable to create admin account: ${error.message}`
-              : "Unable to create admin account.",
-        });
-        return;
+        flowFailure(res,error);return;
       }
 
       res.status(201).json({
@@ -818,10 +849,10 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         user: userToPersist,
         systemAdministrator,
       });
-    }
+    })
   );
 
-  app.post("/api/auth/login", async (req, res) => {
+  app.post("/api/auth/login", safeSignIn(async (req, res) => {
     const { email, login, username, identifier, password, replaceSession } = req.body as {
       email?: string;
       login?: string;
@@ -849,7 +880,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     }
 
     await initAuthUsersStore();
-    const authRecord = getAuthUserByIdentifier(rawIdentifier);
+    const authRecord = isMySqlStateEnabled() ? await checkAuthUserForSignup(rawIdentifier) : getAuthUserByIdentifier(rawIdentifier);
     if (authRecord && matchesStoredPasswordHash(authRecord.passwordHash, password)) {
       const status = resolveApprovalStatus(authRecord);
       if (status === "pending") {
@@ -881,7 +912,13 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         }
       }
     }
-    const user = await authenticateCredentials(rawIdentifier, password);
+    let user: AppUser | null;
+    try { user = await authenticateCredentials(rawIdentifier, password); }
+    catch (error) {
+      const conflict = error instanceof IdentityRecoveryError;
+      res.status(conflict ? 409 : 503).json({code: conflict ? 'IDENTITY_CONFLICT' : 'AUTH_UNAVAILABLE',
+        message: conflict ? 'Sign-in identity needs administrator review.' : 'Sign-in is temporarily unavailable. Please retry.'});return;
+    }
     if (!user) {
       recordFailedLogin(attemptKey);
       res.status(401).json({ message: "Invalid credentials" });
@@ -891,10 +928,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
 
     const deviceId = resolveDeviceIdFromRequest(req);
     try {
-      if (replaceSession === true) {
-        await deactivateAuthSession(user.id);
-      }
-      const token = await issueDeviceScopedAuthToken(user, deviceId);
+      const token = await issueDeviceScopedAuthToken(user, deviceId, {replace:replaceSession===true});
       res.json({ token, user });
     } catch (error) {
       if (isSingleDeviceSessionLockError(error)) {
@@ -907,9 +941,9 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       console.error("Failed to issue login token", error);
       res.status(500).json({ message: "Unable to issue login token right now." });
     }
-  });
+  }));
 
-  app.post("/api/auth/token", async (req, res) => {
+  app.post("/api/auth/token", safeSignIn(async (req, res) => {
     const { email, login, username, identifier, password, replaceSession } = req.body as {
       email?: string;
       login?: string;
@@ -936,7 +970,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       return;
     }
     await initAuthUsersStore();
-    const authRecord = getAuthUserByIdentifier(rawIdentifier);
+    const authRecord = isMySqlStateEnabled() ? await checkAuthUserForSignup(rawIdentifier) : getAuthUserByIdentifier(rawIdentifier);
     if (authRecord && matchesStoredPasswordHash(authRecord.passwordHash, password)) {
       const status = resolveApprovalStatus(authRecord);
       if (status === "pending") {
@@ -968,7 +1002,13 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         }
       }
     }
-    const user = await authenticateCredentials(rawIdentifier, password);
+    let user: AppUser | null;
+    try { user = await authenticateCredentials(rawIdentifier, password); }
+    catch (error) {
+      const conflict = error instanceof IdentityRecoveryError;
+      res.status(conflict ? 409 : 503).json({code: conflict ? 'IDENTITY_CONFLICT' : 'AUTH_UNAVAILABLE',
+        message: conflict ? 'Sign-in identity needs administrator review.' : 'Sign-in is temporarily unavailable. Please retry.'});return;
+    }
     if (!user) {
       recordFailedLogin(attemptKey);
       res.status(401).json({ message: "Invalid credentials" });
@@ -977,10 +1017,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     clearFailedLogins(attemptKey);
     const deviceId = resolveDeviceIdFromRequest(req);
     try {
-      if (replaceSession === true) {
-        await deactivateAuthSession(user.id);
-      }
-      const token = await issueDeviceScopedAuthToken(user, deviceId);
+      const token = await issueDeviceScopedAuthToken(user, deviceId, {replace:replaceSession===true});
       res.json({ token });
     } catch (error) {
       if (isSingleDeviceSessionLockError(error)) {
@@ -993,7 +1030,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       console.error("Failed to issue API token", error);
       res.status(500).json({ message: "Unable to issue API token right now." });
     }
-  });
+  }));
 
   app.post("/api/auth/logout", requireAuth, async (req, res) => {
     const userId = req.auth?.sub || "";
@@ -1046,12 +1083,30 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       res.status(401).json({ message: "Session is no longer active. Please sign in again." });
       return;
     }
-    await initAuthUsersStore();
-    const identifier = email.endsWith("@dolibarr.local") ? email.split("@")[0] || email : email;
-    const record =
-      (await syncAuthUserCacheForEmail(identifier)) || getAuthUserByIdentifier(identifier);
+    let record: AuthUserRecord | null;
+    try {
+      const verified = getVerifiedRequestUser?.(req);
+      if (verified) record = {user:verified};
+      else if (getAuthRecordForSubject) record = await getAuthRecordForSubject(userId);
+      else {
+        await initAuthUsersStore();
+        record = (await syncAuthUserCacheForEmail(email)) || getAuthUserByIdentifier(email);
+      }
+    } catch (error) {
+      const conflict = error instanceof IdentityRecoveryError;
+      res.status(conflict ? 409 : 503).json({code:conflict ? 'IDENTITY_CONFLICT':'IDENTITY_UNAVAILABLE',
+        message:conflict ? 'Account identity needs administrator review.' : 'Account verification is temporarily unavailable. Please retry.'});return;
+    }
     if (!record) {
       res.status(404).json({ message: "User not found" });
+      return;
+    }
+    try {
+      await assertAuthSubject(userId, record.user?.id, isMySqlStateEnabled() ? await getMySqlPool() : undefined);
+    } catch (error) {
+      const conflict = error instanceof IdentityRecoveryError;
+      res.status(conflict ? 409 : 503).json({ code: conflict ? 'IDENTITY_CONFLICT' : 'IDENTITY_UNAVAILABLE',
+        message: conflict ? 'Your account identity needs administrator review. No profile was changed.' : 'Account verification is temporarily unavailable. Please retry.' });
       return;
     }
     const status = resolveApprovalStatus(record);

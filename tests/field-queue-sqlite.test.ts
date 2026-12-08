@@ -6,6 +6,8 @@ import test from 'node:test';
 import { transformSync } from 'esbuild';
 import { registerFieldTrackingRoutes } from '../server/routes/field-tracking.routes';
 import { toMumbaiDateKey } from '../lib/ist-time';
+import * as captureArchive from '../lib/field-tracking/tracking/capture-archive';
+import * as uploadDiagnostics from '../lib/field-tracking/tracking/upload-diagnostics';
 
 test('real SQLite queue queries select verified owners only, preserve ordering, and reject an empty scope', async () => {
   const sqlite = new DatabaseSync(':memory:');
@@ -22,18 +24,30 @@ test('real SQLite queue queries select verified owners only, preserve ordering, 
   const module = { exports: {} as any };
   runInNewContext(transformSync(readFileSync('lib/field-tracking/tracking/database.ts', 'utf8'), { loader: 'ts', format: 'cjs' }).code, {
     module, exports: module.exports, Date, Promise, Error, setTimeout,
-    require: (name: string) => { assert.equal(name, 'expo-sqlite'); return { openDatabaseAsync: async () => adapter }; },
+    require: (name: string) => { if(name==='./upload-diagnostics')return uploadDiagnostics;if(name==='./capture-archive')return captureArchive;assert.equal(name, 'expo-sqlite'); return { openDatabaseAsync: async () => adapter }; },
   });
   const db = module.exports;
   try {
     await db.getDatabase();
+    await db.setState('last_captured_at','old-fix');await db.setState('last_tracker_error','old-error');
+    await db.setState('capture_diagnostics','old-diagnostics');await db.setState('last_heartbeat_attempt_at','old-attempt');
     for (const owner of ['old', 'current', 'unrelated']) {
+      await db.setState('last_sync_error','old-sync-error');await db.setState('last_upload_attempt_at','old-upload');
       await db.createSession({ id: owner, employeeId: owner, companyId: 'office', startedAt: '2026-12-01T01:00:00Z', endedAt: null, status: 'active' });
+      assert.equal(await db.getState('last_sync_error'),'');assert.equal(await db.getState('last_upload_attempt_at'),'');
+      assert.equal(await db.getState('last_captured_at'),'');assert.equal(await db.getState('last_tracker_error'),'');
+      assert.equal(await db.getState('capture_diagnostics'),'');assert.equal(await db.getState('last_heartbeat_attempt_at'),'');
+      assert.equal(await db.setActiveSessionStates('missing', {last_heartbeat_error:'obsolete'}),false);
+      assert.equal(await db.getState('last_heartbeat_error'),'');
+      assert.equal(await db.setActiveSessionStates(owner, {last_heartbeat_error:'current'}),true);
+      assert.equal(await db.getState('last_heartbeat_error'),'current');
       for (let i = 0; i < 2; i++) await db.insertPointWithNextSequence({
         pointId: owner + '-' + i, sessionId: owner, latitude: 23, longitude: 72, accuracy: 8,
         speed: 0, heading: null, battery: null, mocked: false, capturedAt: '2026-12-01T01:00:0' + i + 'Z', syncedAt: null, routeEligible: true, rejectionReason: null,
       });
       await db.completeActiveSession('2026-12-01T09:00:00Z', owner);
+      assert.equal(await db.setActiveSessionStates(owner,{last_heartbeat_error:'late'}),false);
+      assert.equal(await db.getState('last_heartbeat_error'),'current');
     }
     assert.deepEqual([...await db.getPendingOwners()].sort(), ['current', 'old', 'unrelated']);
     const first = await db.getPendingBatch(1, ['old', 'current']);
@@ -51,6 +65,26 @@ test('real SQLite queue queries select verified owners only, preserve ordering, 
     assert.equal(await db.getOldestPendingAt(['old', 'current']), '2026-12-01T01:00:00Z');
     await assert.rejects(db.countPending([]), /owner_required/);
     await assert.rejects(db.getOldestPendingAt([]), /owner_required/);
+    const binding={id:'attendance-proof',userId:'proof-owner',companyId:'office',timestamp:'2026-12-01T01:00:00Z'};
+    const segment={id:'atomic-base',employeeId:'proof-owner',companyId:'office',startedAt:'2026-12-01T01:00:00Z',endedAt:null,status:'active'};
+    await db.createSession(segment,binding);
+    assert.equal(await db.getState('tracking_attendance:atomic-base'),binding.id);
+    assert.deepEqual(JSON.parse(await db.getState('tracking_attendance_context:atomic-base')),binding);
+    const run=adapter.runAsync;
+    adapter.runAsync=async(sql:string,...params:any[])=>{
+      if(params[0]==='tracking_attendance_context:atomic-new')throw Error('binding write failed');
+      return run(sql,...params);
+    };
+    await assert.rejects(db.createSession({...segment,id:'atomic-new'},binding),/binding write failed/);
+    assert.equal((await db.getActiveSession()).id,'atomic-base');
+    assert.equal(await db.getSession('atomic-new'),null);
+    assert.equal(await db.getState('tracking_attendance:atomic-new'),null);
+    adapter.runAsync=run;
+    await assert.rejects(db.createSession({...segment,id:'atomic-new'},{...binding,userId:'another'}),/invalid_tracking_attendance_binding/);
+    assert.equal((await db.getActiveSession()).id,'atomic-base');
+    await db.createSession({...segment,id:'atomic-new'},binding);
+    assert.equal((await db.getActiveSession()).id,'atomic-new');
+    assert.equal(await db.getState('tracking_attendance:atomic-new'),binding.id);
   } finally { sqlite.close(); }
 });
 

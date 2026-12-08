@@ -1,3 +1,4 @@
+import { runVisitRaceChecks } from './mysql-visit-races';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -23,6 +24,7 @@ async function runtime(pool: Pool) {
   // Each bundle has its own local queue but uses the same real MySQL named lock.
   const output = await build({ stdin: { contents: `
     export * from './server/services/attendance-lock';
+    export * from './server/routes/field-tracking.routes';
     export * from './server/routes/users.routes';
     export * from './server/routes/attendance-actions.routes';
     export * from './server/routes/attendance.routes';
@@ -86,6 +88,24 @@ export async function runConcurrentMySqlChecks(db: Pool, check: (name: string, w
   await db.query("ALTER TABLE lff_users ADD role VARCHAR(32), ADD company_id VARCHAR(64), ADD company_name VARCHAR(191), ADD company_ids_json LONGTEXT, ADD department VARCHAR(191), ADD branch VARCHAR(191), ADD updated_at DATETIME");
   await db.query("ALTER TABLE lff_access_requests ADD approved_role VARCHAR(32), ADD assigned_company_ids_json LONGTEXT, ADD reviewed_at DATETIME, ADD reviewed_by_id VARCHAR(64), ADD reviewed_by_name VARCHAR(191), ADD review_comment TEXT");
   await db.query("INSERT INTO lff_users(id,email,approval_status) VALUES ('concurrent-old','concurrent@example.test','approved')");
+  await check('overnight presence survives a reopened runtime and checkout closes only its workspace', async () => {
+    const ids = ['night-presence', 'night-other-close', 'night-real-close'];
+    try {
+      await db.query("INSERT INTO lff_attendance(id,user_id,user_name,type,timestamp,company_id) VALUES ('night-presence','concurrent-old','Fixture','checkin','2026-12-03 16:30:00','office')");
+      const reopened = await runtime(db);
+      const active = await reopened.findActiveAttendanceInMySql('9001');
+      assert.equal(active.id, 'night-presence');
+      assert.equal(active.timestamp, '2026-12-03T16:30:00.000Z');
+      await db.query("INSERT INTO lff_attendance(id,user_id,user_name,type,timestamp,company_id,action_source) VALUES ('night-other-close','9001','Fixture','checkout','2026-12-04 02:00:00','second','geofence_exit')");
+      assert.equal((await b.findActiveAttendanceInMySql('9001')).id, 'night-presence');
+      await db.query("INSERT INTO lff_attendance(id,user_id,user_name,type,timestamp,company_id,action_source) VALUES ('night-real-close','9001','Fixture','checkout','2026-12-04 03:00:00','office','geofence_exit')");
+      assert.equal(await reopened.findActiveAttendanceInMySql('concurrent-old'), null);
+      const [rows] = await db.query<any[]>("SELECT id,action_source,timestamp FROM lff_attendance WHERE id IN (?,?,?)", ids);
+      assert.equal(rows.length, 3, 'reads do not synthesize midnight attendance');
+      assert.equal(rows.find(row => row.id === 'night-real-close').action_source, 'geofence_exit');
+    } finally { await db.query('DELETE FROM lff_attendance WHERE id IN (?,?,?)', ids); }
+  });
+  await runVisitRaceChecks(db,a,b,check);
   const companies = new Map(['office','second'].map(id => [id, { id, name: id, primaryBranch: 'Test' }]));
   const trim = (v: any) => String(v || '').trim();
   let hold: (() => Promise<void>) | null = null;

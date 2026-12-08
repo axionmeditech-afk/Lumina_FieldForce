@@ -26,6 +26,8 @@ type MapPayload = {
 };
 
 type WebViewHandle = { postMessage: (message: string) => void };
+const EMPTY_COORDINATES: Coordinate[] = [];
+const EMPTY_HALTS: HaltRecord[] = [];
 
 // react-native-webview exposes a function-component declaration while its
 // runtime supports refs. This keeps SDK 58's stricter JSX typing at the edge.
@@ -35,15 +37,15 @@ const CompatibleWebView = WebView as unknown as ForwardRefExoticComponent<
 
 export function RouteMap({
   points,
-  matchedRoute = [],
+  matchedRoute = EMPTY_COORDINATES,
   matchedRouteSource = 'raw',
-  waypoints = [],
+  waypoints = EMPTY_COORDINATES,
   follow = true,
   compact: _compact = false,
-  plannedRoute = [],
+  plannedRoute = EMPTY_COORDINATES,
   destination,
   progressPercent = 0,
-  halts = [],
+  halts = EMPTY_HALTS,
   snappedPosition,
   navigationActive = false,
   previewRoute = false,
@@ -78,10 +80,14 @@ export function RouteMap({
   const [rendererStatus, setRendererStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selectedHaltId, setSelectedHaltId] = useState<string | null>(null);
   const selectedHalt = halts.find((halt) => halt.id === selectedHaltId) ?? null;
-  const eligible = useMemo(() => points.filter((point) => point.routeEligible), [points]);
+  const validFixes = useMemo(() => points.filter((point) =>
+    Number.isFinite(point.latitude) && Math.abs(point.latitude) <= 90 &&
+    Number.isFinite(point.longitude) && Math.abs(point.longitude) <= 180 && !point.mocked &&
+    (point.accuracy == null || Number.isFinite(point.accuracy) && point.accuracy > 0 && point.accuracy <= 80)), [points]);
+  const eligible = useMemo(() => validFixes.filter((point) => point.routeEligible), [validFixes]);
   const trusted = useMemo(
-    () => points.filter((point) => point.routeEligible || point.rejectionReason === 'stationary_noise'),
-    [points]
+    () => validFixes.filter((point) => point.routeEligible || point.rejectionReason === 'stationary_noise'),
+    [validFixes]
   );
   const latest = trusted.at(-1);
   const rawSegments = useMemo(() => splitTrackedRoute(eligible), [eligible]);
@@ -228,7 +234,7 @@ function compactRawTrace(points: RoutePoint[], preferHighAccuracy = true): Coord
 
 function mergeTravelTrail(raw: Coordinate[], matched: Coordinate[]): Coordinate[] {
   if (matched.length < 2) return thinRoute(raw);
-  if (raw.length < 2) return thinRoute(matched);
+  if (raw.length < 2) return thinRoute(raw);
   const firstMatched = matched[0]!;
   let spliceIndex = 0;
   let nearest = Number.POSITIVE_INFINITY;
@@ -334,7 +340,7 @@ function worldAt(screenPoint){var view=viewport(),c=project(cam.lat,cam.lon,cam.
 function pointerList(){var list=[];for(var id in pointers)list.push(pointers[id]);return list}
 function pointDistance(a,b){var dx=a.x-b.x,dy=a.y-b.y;return Math.sqrt(dx*dx+dy*dy)}
 function pointMidpoint(a,b){return{x:(a.x+b.x)/2,y:(a.y+b.y)/2}}
-function valid(point){return point&&Number.isFinite(point.latitude)&&Number.isFinite(point.longitude)}
+function valid(point){return point&&Number.isFinite(point.latitude)&&Math.abs(point.latitude)<=90&&Number.isFinite(point.longitude)&&Math.abs(point.longitude)<=180}
 function points(items){return(items||[]).filter(valid)}
 
 function ensureAnimating(){if(!animating){animating=true;lastTick=null;window.requestAnimationFrame(tick)}}

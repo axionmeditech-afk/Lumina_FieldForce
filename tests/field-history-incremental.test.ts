@@ -22,7 +22,10 @@ test('unchanged compact refresh reuses geometry while updating attendance and he
   delete compact.pagination;
   const base = await loadDailyHistory(url, 'test', response(compact), current);
   const result = await loadDailyHistory(url, 'test', async <T>(request: string) => {
-    assert.match(request, /incremental=1&revision=r1/);
+    const params = new URLSearchParams(request.split('?')[1]);
+    assert.equal(params.get('incremental'), '1');
+    assert.equal(params.get('revision'), 'r1');
+    assert.equal(params.get('attendanceCoverage'), '2');
     assert.doesNotMatch(request, /delta=1/);
     return { ...compact, points: [], revision: 'r2', routeUnchanged: true,
       attendance: [{ id: 'new-checkout' }], kpis: { shiftSeconds: 3600 } } as T;

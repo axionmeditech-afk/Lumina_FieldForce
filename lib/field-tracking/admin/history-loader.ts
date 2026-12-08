@@ -1,5 +1,6 @@
-import { summarizeTrackingDay, mapDailyActivity, haversineMetres, type KpiPoint } from '../history-metrics';
+import { summarizeTrackingDay, mapDailyActivity, haversineMetres, localDateBounds, isHistoricalRoutePoint, type KpiPoint } from '../history-metrics';
 import { simplifyDisplayRoute } from '../route-display';
+import { diagnoseTrackingGaps } from '../gap-diagnostics';
 import type { FieldTrackingDaily } from '../types';
 
 export type DailyPage = Omit<FieldTrackingDaily, 'points' | 'attendance' | 'kpis'> & Partial<Pick<FieldTrackingDaily, 'points' | 'attendance' | 'kpis'>> & {
@@ -37,7 +38,7 @@ export async function loadDailyHistory(
     try {
       // Normal days already have complete server totals and compact geometry.
       // Download raw pages only when the server reports truncation.
-      page = await fetchPage<DailyPage>(url + '&incremental=1'
+      page = await fetchPage<DailyPage>(url + '&incremental=1&attendanceCoverage=2'
         + (base?.revision ? '&revision=' + encodeURIComponent(base.revision) : '')
         + (baseEvidence?.raw ? '&delta=1' : '')
         + (probing ? '' : '&pageSize=2000' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')), token, 12_000);
@@ -98,18 +99,23 @@ export async function loadDailyHistory(
   const offset = Number(new URLSearchParams(url.split('?')[1]).get('tzOffsetMinutes') ?? 330);
   const summary = summarizeTrackingDay(combined, first.date, offset);
   const reuseGeometry = first.pagination.delta && loaded === 0;
-  const points = reuseGeometry ? [] : simplifyDisplayRoute(combined.filter((point) => point.routeEligible && (point.accuracy == null || point.accuracy <= 80)));
-  const latest = combined.filter((point) => point.routeEligible).at(-1);
+  const reuseGaps = reuseGeometry && JSON.stringify(first.attendance) === JSON.stringify(base?.attendance)
+    && JSON.stringify(first.attendanceContext) === JSON.stringify(base?.attendanceContext);
+  const contextComplete = first.attendanceContext?.complete === true && Array.isArray(first.attendanceContext.events);
+  const gapAttendance = contextComplete ? first.attendanceContext!.events : first.attendance;
+  const bounds = localDateBounds(first.date, offset);
+  const points = reuseGeometry ? [] : simplifyDisplayRoute(combined.filter(isHistoricalRoutePoint));
+  const latest = combined.filter(isHistoricalRoutePoint).at(-1);
   // Visit distance is supplied by page one, whose latest fix may not be the day's latest.
   const nextVisit: FieldTrackingDaily['kpis']['nextVisit'] = first.kpis.nextVisit ? { ...first.kpis.nextVisit, distanceMetres: null } : null;
   const target = (first as DailyPage & { nextVisitCoordinate?: { latitude: number; longitude: number } }).nextVisitCoordinate;
   if (nextVisit && target && latest) nextVisit.distanceMetres = Math.round(haversineMetres(latest, target));
   return remember({
-    date: first.date, attendance: first.attendance,
+    date: first.date, attendance: first.attendance, attendanceContext: first.attendanceContext,
     revision: first.pagination.revision,
     coverage: { complete: true, pointLimit: first.pagination.pageSize, returnedRawPoints: sourceCount, reason: null },
     points: reuseGeometry ? base!.points : points.map((point) => ({ ...point, pointId: point.sessionId + ':' + point.sequence,
       capturedAt: new Date(point.capturedAt).toISOString(), heading: null, battery: null, mocked: false, syncedAt: null })),
-    kpis: { ...first.kpis, ...summary, sessionStartedAt: combined[0] ? new Date(combined[0].capturedAt).toISOString() : first.kpis.sessionStartedAt, activity: mapDailyActivity(summary.activity), nextVisit },
+    kpis: { ...first.kpis, ...summary, gapDiagnosticsIncludeAttendance: true, gapDiagnosticsIncludeOvernight: contextComplete, gapDiagnostics: reuseGaps && base?.kpis.gapDiagnostics ? base.kpis.gapDiagnostics : diagnoseTrackingGaps(combined, 300_000, gapAttendance, { start: bounds.start.getTime(), end: bounds.end.getTime() }), sessionStartedAt: combined[0] ? new Date(combined[0].capturedAt).toISOString() : first.kpis.sessionStartedAt, activity: mapDailyActivity(summary.activity), nextVisit },
   }, url, combined, sourceCount);
 }

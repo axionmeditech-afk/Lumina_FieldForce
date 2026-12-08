@@ -94,11 +94,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } else {
         try {
           const remoteUser = await getAuthenticatedApiUser({
+            token,
             timeoutMs: isStandaloneRuntime ? 7000 : 3500,
             throwOnInvalidSession: true,
           });
           if (remoteUser) {
-            const hydrated = await syncBackendAuthenticatedUser(remoteUser);
+            const hydrated = await syncBackendAuthenticatedUser(remoteUser, token);
             setUser(hydrated);
             const activeCompany = await getCurrentCompanyProfile();
             setCompany(activeCompany);
@@ -223,13 +224,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
     }
     if (token) {
-      let remoteUser = await getAuthenticatedApiUser({ timeoutMs: remoteUserTimeoutMs });
+      let remoteUser = await getAuthenticatedApiUser({ timeoutMs: remoteUserTimeoutMs, token });
       if (!remoteUser) {
         await delay(isStandaloneRuntime ? 500 : 250);
-        remoteUser = await getAuthenticatedApiUser({ timeoutMs: remoteUserTimeoutMs });
+        remoteUser = await getAuthenticatedApiUser({ timeoutMs: remoteUserTimeoutMs, token });
       }
       if (remoteUser) {
-        const hydrated = await syncBackendAuthenticatedUser(remoteUser);
+        const hydrated = await syncBackendAuthenticatedUser(remoteUser, token);
         setUser(hydrated);
         const activeCompany = await getCurrentCompanyProfile();
         setCompany(activeCompany);

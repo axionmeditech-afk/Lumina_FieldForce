@@ -43,6 +43,11 @@ function getJwtSecret(): string {
   return process.env.__LUMINA_RUNTIME_JWT_SECRET__;
 }
 
+/** Domain-separated keyed digest: audit retries without storing a password or a guessable password digest. */
+export function credentialRequestDigest(value:string):string {
+  return createHmac('sha256',getJwtSecret()).update('credential-recovery\0').update(value).digest('hex');
+}
+
 export function signJwt(payload: Omit<JwtPayload, "iat" | "exp">, expiresInSec = 60 * 60 * 24 * 7): string {
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: JwtPayload = {

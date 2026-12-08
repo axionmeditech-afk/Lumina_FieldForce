@@ -21,7 +21,9 @@ import {
 import type { CompanyProfile, Geofence, UserAccessRequest, UserRole } from "@/lib/types";
 import { coalesceEmployeeRoster } from "@/lib/employee-access-roster";
 import { employeeAccessKey, retainEmployeeAccessDrafts, sameWorkspaceSelection } from "@/lib/employee-access-drafts";
+import { CredentialRecoveryPanel } from './CredentialRecoveryPanel';
 import { AccountRecoveryPanel } from './AccountRecoveryPanel';
+import { assertAccessPanelData } from '@/lib/access-panel-data';
 
 const ASSIGNABLE_ROLES: UserRole[] = ["employee", "salesperson", "manager", "hr", "admin"];
 
@@ -131,11 +133,12 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
         getAdminTrackingPoliciesRemote().catch(() => null),
       ]);
       if (sequence !== loadSequence.current) return;
+      assertAccessPanelData(pending, companyList, employeeList);
+      const roster = coalesceEmployeeRoster(employeeList);
       geofenceSequence.current++;
       setGeofencesOpen(false); setGeofences([]); setGeofencesLoading(false); setGeofencesError('');
       setRequests(pending);
       setCompanies(companyList);
-      const roster = coalesceEmployeeRoster(employeeList);
       const previousRoster = rosterRef.current;
       setSelectedRoleByEmployee((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
       setSelectedCompanyIdsByEmployee((current) => retainEmployeeAccessDrafts(current, previousRoster, roster));
@@ -549,15 +552,12 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
   return (
     <View style={[styles.panel, { borderColor: colors.border, backgroundColor: colors.backgroundElevated }]}>
       <View style={styles.headerRow}>
-        <View style={styles.headerIcon}>
-          <Ionicons name="people-outline" size={20} color={colors.primary} />
-        </View>
         <View style={styles.headerCopy}>
           <Text style={[styles.title, { color: colors.text }]}>People & access</Text>
         </View>
-      </View>
 
       <Pressable
+        accessibilityRole="button" accessibilityLabel={busy ? 'Loading people' : 'Refresh people'}
         disabled={busy}
         onPress={() => void load()}
         style={({ pressed }) => [
@@ -566,10 +566,8 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
         ]}
       >
         {busy ? <ActivityIndicator color={colors.primary} /> : <Ionicons name="refresh" size={17} color={colors.primary} />}
-        <Text style={[styles.refreshText, { color: colors.text }]}>{busy ? "Loading people" : "Refresh people"}</Text>
       </Pressable>
-
-      {isAdmin ? <AccountRecoveryPanel key={`${user?.id}:${company?.id || ''}`} /> : null}
+      </View>
 
       {!!error && (
         <Text style={[styles.errorText, { color: colors.danger }]}>
@@ -578,10 +576,7 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
       )}
 
       {!busy && !error && !requests.length ? (
-        <View style={[styles.emptyBox, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
-          <Ionicons name="checkmark-circle-outline" size={22} color={colors.success} />
-          <Text style={[styles.emptyText, { color: colors.textSecondary }]}>No pending registrations.</Text>
-        </View>
+        <Text style={[styles.emptyText, { color: colors.textSecondary }]}>No pending registrations</Text>
       ) : null}
 
       {requests.map((request) => {
@@ -719,7 +714,8 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
         const feedback = saveFeedback[deleteKey];
         return (
           <View key={`${employee.companyId || company?.id || "company"}:${deleteKey}`} style={[styles.employeeCard, { borderColor: colors.borderLight, backgroundColor: colors.surface }]}>
-            <View style={styles.employeeTopRow}>
+            <Pressable accessibilityRole="button" accessibilityLabel={`Edit access for ${name}`} accessibilityState={{ expanded: expandedEmployee === deleteKey }}
+              onPress={() => setExpandedEmployee(current => current === deleteKey ? null : deleteKey)} style={styles.employeeTopRow}>
               <View style={styles.employeeAvatar}>
                 <Text style={[styles.employeeAvatarText, { color: colors.primary }]}>
                   {name.split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() || "").join("") || "E"}
@@ -728,20 +724,18 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
               <View style={styles.employeeCopy}>
                 <Text style={[styles.requestName, { color: colors.text }]} numberOfLines={1}>{name}</Text>
                 <Text style={[styles.requestMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-                  {email || employee.login || "No email"} - current {getEmployeeRole(employee)}
+                  {email || employee.login || "No email"}
                 </Text>
                 <Text style={[styles.requestMeta, { color: colors.textSecondary }]} numberOfLines={1}>
-                  {savedCompanyNames || "Unassigned"}{savedCompanyNames && employee.branch ? ` - ${employee.branch}` : ""}
+                  {getEmployeeRole(employee)} · {savedCompanyNames || "Unassigned"}{savedCompanyNames && employee.branch ? ` - ${employee.branch}` : ""}
                 </Text>
-                <Text style={[styles.requestMeta, { color: colors.textTertiary }]}>Account {id || "ID unavailable"}</Text>
               </View>
-            </View>
+              <Ionicons name={expandedEmployee === deleteKey ? 'chevron-up' : 'chevron-down'} size={18} color={colors.textSecondary} />
+            </Pressable>
 
             {hasUnsavedChanges ? <Text accessibilityLiveRegion="polite" style={{color:colors.warning}}>Unsaved changes</Text> : null}
-            <Pressable accessibilityRole="button" accessibilityState={{expanded:expandedEmployee === deleteKey}} onPress={() => setExpandedEmployee(current => current === deleteKey ? null : deleteKey)} style={{minHeight:44,justifyContent:'center'}}>
-              <Text style={{color:colors.primary}}>{expandedEmployee === deleteKey ? 'Close editor' : 'Edit access'}</Text>
-            </Pressable>
             {expandedEmployee === deleteKey ? <>
+            <Text selectable style={[styles.requestMeta, { color: colors.textTertiary }]}>Account {id || "ID unavailable"}</Text>
             <Text style={[styles.groupLabel, { color: colors.textSecondary }]}>Role access</Text>
             <View style={styles.chipRow}>
               {ASSIGNABLE_ROLES.map((item) => {
@@ -895,12 +889,15 @@ export function EmployeeAccessPanel({ refreshToken = 0 }: { refreshToken?: numbe
                 </Text>
               </Pressable>
             </View>
+            {isAdmin && /^\d+$/.test(String(employee.id)) && String(employee.id)!==String(user?.id) ? <CredentialRecoveryPanel key={`${user?.id}:${company?.id}:${employee.id}:${employee.email}`} userId={String(employee.id)} /> : null}
             </> : null}
           </View>
         );
       })}
 
       {matchingEmployees.length > employeeLimit ? <Pressable accessibilityRole="button" onPress={() => setEmployeeLimit(value => value + 25)} style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.primary}}>Show more people ({employeeLimit} of {matchingEmployees.length})</Text></Pressable> : null}
+
+      {isAdmin ? <AccountRecoveryPanel key={`${user?.id}:${company?.id || ''}`} /> : null}
 
       <View style={[styles.sectionDivider, { backgroundColor: colors.borderLight }]} />
 
@@ -1158,6 +1155,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   employeeTopRow: {
+    minHeight: 60,
     flexDirection: "row",
     alignItems: "center",
     gap: 10,

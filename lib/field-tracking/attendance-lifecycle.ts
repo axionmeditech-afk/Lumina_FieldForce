@@ -1,7 +1,6 @@
 import type { AppUser, AttendanceRecord } from "@/lib/types";
 import type * as Location from "expo-location";
-import { reconcileFieldTracking, stopFieldTracking } from "./tracking/tracker";
-import { prepareFieldTrackingForCheckIn as prepareTracker } from "./tracking/tracker";
+import { reconcileFieldTracking, stopFieldTrackingForAttendanceEnd, prepareFieldTrackingForCheckIn as prepareTracker } from "./tracking/tracker";
 import { getState, setState } from "./tracking/database";
 import { getMyTrackingPolicy } from "./api";
 import { notifyVisitNavigationCheckout } from "./visit-navigation-lifecycle";
@@ -17,7 +16,7 @@ async function trackingEnabledFor(userId: string): Promise<boolean> {
     if (typeof policy?.enabled !== "boolean") throw new Error("invalid_tracking_policy");
     await setState(`tracking_policy:${userId}`, policy.enabled ? "1" : "0");
     return policy.enabled;
-  } catch (error) {
+  } catch {
     const cached = await getState(`tracking_policy:${userId}`);
     if (cached != null) return cached === "1";
     throw new Error("Tracking setting is unavailable. Connect to the server and retry.");
@@ -39,16 +38,22 @@ export async function startFieldTrackingForCheckIn(
   return reconcileFieldTracking(user.id, record, initialLocation);
 }
 
-export async function stopFieldTrackingForCheckOut(userId: string | null | undefined): Promise<void> {
-  notifyVisitNavigationCheckout();
-  if (userId) await stopFieldTracking(userId);
+export async function stopFieldTrackingForCheckOut(userId: string | null | undefined, attendanceId?: string): Promise<boolean> {
+  if (userId) {
+    const applies = await stopFieldTrackingForAttendanceEnd(userId, attendanceId);
+    if (applies) notifyVisitNavigationCheckout();
+    return applies;
+  }
+  return false;
 }
 
 /** Restore a prior task on reload without prompting the user for permissions. */
 export async function restoreFieldTrackingForActiveAttendance(
   user: Pick<AppUser, "id" | "role" | "companyId"> | null | undefined,
-  active: AttendanceRecord | null,
+  active?: AttendanceRecord | null,
+  options: { restartNative?: boolean } = {},
 ): Promise<void> {
   if (!user?.id || !canAutoTrackAttendance(user)) return;
-  if (!await reconcileFieldTracking(user.id, active)) notifyVisitNavigationCheckout();
+  // Disabling route capture does not end attendance or employee directions.
+  await reconcileFieldTracking(user.id, active, undefined, { ...options, onAttendanceEnded: notifyVisitNavigationCheckout });
 }

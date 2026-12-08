@@ -1674,9 +1674,10 @@ export async function getCurrentUser(): Promise<AppUser | null> {
   return normalized;
 }
 
-export async function syncBackendAuthenticatedUser(user: AppUser): Promise<AppUser> {
+export async function syncBackendAuthenticatedUser(user: AppUser, authenticatedToken: string): Promise<AppUser> {
   await seedDataIfNeeded();
   const previousUser = await getCurrentUser();
+  if (!authenticatedToken) throw new Error("Sign-in changed. Retry signing in.");
   const normalizedUser = normalizeUserProfile({
     ...user,
     approvalStatus: "approved",
@@ -1713,21 +1714,15 @@ export async function syncBackendAuthenticatedUser(user: AppUser): Promise<AppUs
   });
 
   await upsertEmployeeForCompany(hydratedUser, activeCompany);
+  // Bind only the token used to authenticate this response, before publishing
+  // the selected account. Never borrow an unrelated account/global fallback.
+  const tokenStore = await readApiTokenStore(previousUser);
+  if ((await getCurrentUser())?.id !== previousUser?.id) throw new Error("Sign-in changed. Retry signing in.");
+  if (tokenStore[GLOBAL_API_TOKEN_KEY] !== authenticatedToken && (!previousUser?.id || tokenStore[previousUser.id] !== authenticatedToken)) throw new Error("Sign-in changed. Retry signing in.");
+  tokenStore[hydratedUser.id] = authenticatedToken;
+  tokenStore[GLOBAL_API_TOKEN_KEY] = authenticatedToken;
+  await writeApiTokenStore(tokenStore);
   await setItem(KEYS.USER, hydratedUser);
-
-  if (previousUser?.id && previousUser.id !== hydratedUser.id) {
-    const tokenStore = await readApiTokenStore(previousUser);
-    const fallbackToken =
-      tokenStore[hydratedUser.id] ||
-      tokenStore[previousUser.id] ||
-      tokenStore[GLOBAL_API_TOKEN_KEY] ||
-      null;
-    if (fallbackToken && !tokenStore[hydratedUser.id]) {
-      tokenStore[hydratedUser.id] = fallbackToken;
-      tokenStore[GLOBAL_API_TOKEN_KEY] = fallbackToken;
-      await writeApiTokenStore(tokenStore);
-    }
-  }
 
   return hydratedUser;
 }
@@ -1814,15 +1809,7 @@ export async function logoutUser(): Promise<void> {
     const removedToken = tokenStore[current.id];
     delete tokenStore[current.id];
     if (removedToken && tokenStore[GLOBAL_API_TOKEN_KEY] === removedToken) {
-      const nextToken = Object.entries(tokenStore).find(
-        ([key, value]) =>
-          key !== GLOBAL_API_TOKEN_KEY && typeof value === "string" && value.trim().length > 0
-      )?.[1];
-      if (nextToken) {
-        tokenStore[GLOBAL_API_TOKEN_KEY] = nextToken;
-      } else {
-        delete tokenStore[GLOBAL_API_TOKEN_KEY];
-      }
+      delete tokenStore[GLOBAL_API_TOKEN_KEY];
     }
   }
   await writeApiTokenStore(tokenStore);
@@ -1888,9 +1875,9 @@ export async function isCheckedIn(): Promise<boolean> {
   return checkedInMap[currentUser.id] === true;
 }
 
-export async function setCheckedIn(value: boolean): Promise<void> {
+export async function setCheckedIn(value: boolean, expectedUserId?: string): Promise<void> {
   const currentUser = await getCurrentUser();
-  if (!currentUser?.id) return;
+  if (!currentUser?.id || (expectedUserId && currentUser.id !== expectedUserId)) return;
   const checkedInMap = await readCheckedInMap(currentUser);
   checkedInMap[currentUser.id] = value;
   await writeCheckedInMap(checkedInMap);
@@ -2137,6 +2124,7 @@ export async function getApiToken(): Promise<string | null> {
     if (typeof currentToken === "string" && currentToken.trim()) {
       return currentToken;
     }
+    return null;
   }
 
   const globalToken = tokenStore[GLOBAL_API_TOKEN_KEY];
@@ -2144,16 +2132,21 @@ export async function getApiToken(): Promise<string | null> {
     return globalToken;
   }
 
-  const fallbackTokens = Object.entries(tokenStore)
-    .filter(([key, value]) => key !== GLOBAL_API_TOKEN_KEY && typeof value === "string" && value.trim())
-    .map(([, value]) => value);
-  return fallbackTokens.length === 1 ? fallbackTokens[0] : null;
+  return null;
 }
 
-export async function setApiToken(token: string | null): Promise<void> {
+/** Sign-in bootstrap must not replace the selected account's bearer token. */
+export async function setPendingApiToken(token: string): Promise<void> {
+  const tokenStore = await readApiTokenStore(await getCurrentUser());
+  tokenStore[GLOBAL_API_TOKEN_KEY] = token;
+  await writeApiTokenStore(tokenStore);
+}
+
+export async function setApiToken(token: string | null, expectedToken?: string): Promise<void> {
   const currentUser = await getCurrentUser();
   if (!currentUser?.id) {
     const tokenStore = await readApiTokenStore(null);
+    if (expectedToken !== undefined && tokenStore[GLOBAL_API_TOKEN_KEY] !== expectedToken) return;
     if (!token) {
       delete tokenStore[GLOBAL_API_TOKEN_KEY];
     } else {
@@ -2165,19 +2158,12 @@ export async function setApiToken(token: string | null): Promise<void> {
   }
 
   const tokenStore = await readApiTokenStore(currentUser);
+  if (expectedToken !== undefined && tokenStore[currentUser.id] !== expectedToken) return;
   if (!token) {
     const removedToken = tokenStore[currentUser.id];
     delete tokenStore[currentUser.id];
     if (removedToken && tokenStore[GLOBAL_API_TOKEN_KEY] === removedToken) {
-      const nextToken = Object.entries(tokenStore).find(
-        ([key, value]) =>
-          key !== GLOBAL_API_TOKEN_KEY && typeof value === "string" && value.trim().length > 0
-      )?.[1];
-      if (nextToken) {
-        tokenStore[GLOBAL_API_TOKEN_KEY] = nextToken;
-      } else {
-        delete tokenStore[GLOBAL_API_TOKEN_KEY];
-      }
+      delete tokenStore[GLOBAL_API_TOKEN_KEY];
     }
   } else {
     tokenStore[currentUser.id] = token;
