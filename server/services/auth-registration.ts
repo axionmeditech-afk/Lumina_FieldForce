@@ -101,12 +101,12 @@ export function createAuthRegistration(deps:Deps) {
             catch {throw new AuthFlowError(409,'WORKSPACE_INVALID','Saved workspace access needs administrator review.');}
             if(!Array.isArray(parsed)||parsed.some(id=>typeof id!=='string'||!id.trim()))throw new AuthFlowError(409,'WORKSPACE_INVALID','Saved workspace access needs administrator review.');
             if(parsed.length) {
-              const [workspaces]=await conn.query<any[]>(`SELECT id,name FROM lff_companies WHERE id IN (${parsed.map(()=>'?').join(',')}) FOR SHARE`,parsed);
+              const [workspaces]=await conn.query<any[]>(`SELECT id,name FROM lff_companies WHERE id IN (${parsed.map(()=>'?').join(',')}) LOCK IN SHARE MODE`,parsed);
               ids=[...new Set<string>(parsed)].filter(id=>workspaces.some(row=>row.id===id));
               selected=workspaces.find(row=>row.id===ids[0]);
             }
           } else {
-            const [workspaces]=await conn.query<any[]>('SELECT id,name FROM lff_companies WHERE LOWER(TRIM(name))=? FOR SHARE',[company.trim().toLowerCase()]);
+            const [workspaces]=await conn.query<any[]>('SELECT id,name FROM lff_companies WHERE LOWER(TRIM(name))=? LOCK IN SHARE MODE',[company.trim().toLowerCase()]);
             if(workspaces.length>1)throw new AuthFlowError(409,'WORKSPACE_AMBIGUOUS','Workspace name is ambiguous. Use a unique existing workspace.');
             selected=workspaces[0];ids=selected?[String(selected.id)]:[];
             await conn.execute('INSERT INTO lff_user_workspace_access(user_id,company_ids_json,updated_by) VALUES (?,?,?)',[record.user.id,JSON.stringify(ids),input.actorId||record.user.id]);
@@ -165,7 +165,7 @@ export function createAuthRegistration(deps:Deps) {
         let user:any=null;
         if(decision.action==='approved') {
           if(!decision.companyIds.length)throw new AuthFlowError(400,'WORKSPACE_REQUIRED','Select a workspace.');
-          const [companies]=await conn.query<any[]>(`SELECT id,name,primary_branch FROM lff_companies WHERE id IN (${decision.companyIds.map(()=>'?').join(',')}) FOR SHARE`,decision.companyIds);
+          const [companies]=await conn.query<any[]>(`SELECT id,name,primary_branch FROM lff_companies WHERE id IN (${decision.companyIds.map(()=>'?').join(',')}) LOCK IN SHARE MODE`,decision.companyIds);
           if(companies.length!==new Set(decision.companyIds).size)throw new AuthFlowError(400,'WORKSPACE_INVALID','Select an existing workspace.');
           const primary=companies.find(row=>row.id===decision.companyIds[0]);
           const [credentials]=owner?await conn.query<any[]>('SELECT password_hash,account_generation FROM lff_account_credentials WHERE user_id=?',[String(owner.rowid)]):[[]];
@@ -199,12 +199,12 @@ export function createAuthRegistration(deps:Deps) {
 export async function authorizeAuthReviewer(conn:PoolConnection,actorId:string,companies:string[],superuser:boolean,superuserEmails:string[]=[]):Promise<void> {
   const id=(await recoverAccountIdentity(conn,actorId)).canonicalId;
   if(!/^\d+$/.test(id))throw new AuthFlowError(403,'REVIEWER_UNPROVISIONED','Provision the current reviewer account before reviewing requests.');
-  const [rows]=await conn.query<any[]>('SELECT rowid,admin,statut,job,email,login FROM nmy5_user WHERE rowid=? FOR SHARE',[id]);
+  const [rows]=await conn.query<any[]>('SELECT rowid,admin,statut,job,email,login FROM nmy5_user WHERE rowid=? LOCK IN SHARE MODE',[id]);
   const actor=rows[0],job=String(actor?.job||'').trim().toLowerCase(),role=Number(actor?.admin)===1?'admin':job==='human resources'?'hr':job;
   if(!actor||Number(actor.statut)!==1||!['admin','hr','manager'].includes(role))throw new AuthFlowError(403,'REVIEW_FORBIDDEN','Current review access is required.');
   if(superuser&&!(Number(actor.admin)===1&&(String(actor.rowid)==='1'||actor.login==='admin'||superuserEmails.includes(String(actor.email).toLowerCase()))))throw new AuthFlowError(403,'SUPERUSER_REQUIRED','A system administrator must approve this role.');
   if(role!=='admin') {
-    const [access]=await conn.query<any[]>('SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id=? FOR SHARE',[id]);
+    const [access]=await conn.query<any[]>('SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id=? LOCK IN SHARE MODE',[id]);
     const saved=JSON.parse(access[0]?.company_ids_json||'[]');
     if(!companies.length||companies.some(id=>!saved.includes(id)))throw new AuthFlowError(403,'WORKSPACE_FORBIDDEN','Review only requests assigned to your workspaces.');
   }

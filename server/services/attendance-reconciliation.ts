@@ -38,7 +38,7 @@ export async function authorizeDeliveryWorkspace(conn: PoolConnection, actor: { 
   if (!['admin','hr'].includes(actor.role)) throw new ReconciliationError(403,'HR access is required.');
   const identity = await recoverAccountIdentity(conn,actor.id);
   if (actor.role === 'admin') return identity.canonicalId;
-  const [rows] = await conn.query<any[]>('SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id=? FOR SHARE',[identity.canonicalId]);
+  const [rows] = await conn.query<any[]>('SELECT company_ids_json FROM lff_user_workspace_access WHERE user_id=? LOCK IN SHARE MODE',[identity.canonicalId]);
   let companies: unknown = [];
   try { companies = JSON.parse(rows[0]?.company_ids_json || '[]'); } catch { /* deny corrupt or missing scope */ }
   if (!companyId || !Array.isArray(companies) || !companies.includes(companyId)) throw new ReconciliationError(403,'Workspace access denied.');

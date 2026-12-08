@@ -188,3 +188,9 @@ Stage 16 addresses the specific delete/reset/deactivation blockers discovered in
 | D125 | 46 | Interactive authentication cold-start tolerance: 90-second login/signup, 30-second profile verification, one token attempt per login, propagated transport errors and concise authoritative API errors | Fake deadline abort/cleanup, extracted production login and HTTP maintenance/default-enabled regressions; final counts in audit. Increased deadline does not guarantee Render availability |
 
 Stage 46: +1 source fix, cumulative 125; major count 28 source-covered / 12 open. Removing the introduced default auth denial is a regression correction, not an additional counted feature.
+
+## Stage 48 — Database-dialect authentication repair
+
+Added 1 distinct source fix: MySQL/MariaDB-compatible shared locking across 10 query sites (credential ownership, registration/approval, identity review, attendance reconciliation and visit assignment). Configured MariaDB 10.11 rejects the prior FOR SHARE clause with ER_PARSE_ERROR; LOCK IN SHARE MODE succeeds. All ownership and transaction checks remain.
+
+Cumulative source fixes: **126** (previously 125). Broad work items: **28 source-covered / 12 open**. This is a source repair, not a claim that deployed login or another major bundle is complete. Validation: 34 targeted tests, 98 disposable MySQL integration groups, typecheck, changed-file lint; read-only MariaDB query/profile/password probes. Rollout and successful live login remain pending.

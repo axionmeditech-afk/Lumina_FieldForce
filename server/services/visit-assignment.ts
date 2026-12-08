@@ -41,7 +41,7 @@ export async function withVisitAssignment<T>(pool:Pool,target:string,company:str
       if(!requests.length)throw new VisitAssignmentScopeError('An approved assigned employee is required.');
     }
     await assertAccountEnabled(conn,identity.aliases);
-    const [companies]=await conn.query<any[]>('SELECT id FROM lff_companies WHERE id=? FOR SHARE',[company]);
+    const [companies]=await conn.query<any[]>('SELECT id FROM lff_companies WHERE id=? LOCK IN SHARE MODE',[company]);
     const placeholders=identity.aliases.map(()=>'?').join(',');
     const [access]=await conn.query<any[]>(`SELECT user_id,company_ids_json FROM lff_user_workspace_access WHERE user_id IN (${placeholders}) FOR UPDATE`,identity.aliases);
     if(!companies.length||!assignmentWorkspaceAllowed(access,id,company))throw new VisitAssignmentScopeError('Employee no longer has access to this workspace. Reload the roster.');

@@ -43,8 +43,9 @@ export async function readAuthIdentity(db:Database,input:{subject?:string;identi
 }
 
 /** The legacy secure-credential table is email-keyed; do not share a secret across owners. */
+// LOCK IN SHARE MODE retains shared locking on both MySQL 8 and MariaDB 10.11.
 export async function assertCredentialEmailOwner(db:Database,id:string,email:string,locked=false):Promise<void> {
-  const [rows]=await db.query<any[]>('SELECT rowid FROM nmy5_user WHERE LOWER(TRIM(email))=? LIMIT 2'+(locked?' FOR SHARE':''),[email.trim().toLowerCase()]);
+  const [rows]=await db.query<any[]>('SELECT rowid FROM nmy5_user WHERE LOWER(TRIM(email))=? LIMIT 2'+(locked?' LOCK IN SHARE MODE':''),[email.trim().toLowerCase()]);
   if(!rows.length && email.toLowerCase().endsWith('@dolibarr.local')) {
     const [owners]=await db.query<any[]>('SELECT rowid,email,login FROM nmy5_user WHERE rowid=?',[canonicalAccountId(id)]);
     const owner=owners[0];

@@ -5,7 +5,7 @@ export class AccessReviewScopeError extends Error {readonly status=403;readonly 
 export type AccessReviewScope={role:string;companyIds:string[];companies:{id:string;name:string}[]};
 const clean=(value:unknown)=>String(value||'').trim().toLowerCase();
 export async function readAccessReviewScope(conn:PoolConnection,actorId:string,locked=false):Promise<AccessReviewScope> {
-  const id=(await recoverAccountIdentity(conn,actorId)).canonicalId,suffix=locked?' FOR SHARE':'';
+  const id=(await recoverAccountIdentity(conn,actorId)).canonicalId,suffix=locked?' LOCK IN SHARE MODE':'';
   if(!/^\d+$/.test(id))throw new AccessReviewScopeError('Provision the current reviewer account before reviewing requests.');
   const [actors]=await conn.query<any[]>('SELECT admin,job,statut FROM nmy5_user WHERE rowid=?'+suffix,[id]);
   const actor=actors[0],role=Number(actor?.admin)===1?'admin':clean(actor?.job)==='human resources'?'hr':clean(actor?.job);

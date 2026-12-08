@@ -137,9 +137,19 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     getVerifiedRequestUser,
     randomUUID,
   } = deps;
+  const reportSignInFailure = (error: unknown, stage: 'preflight' | 'credentials') => {
+    const code = (error as {code?: unknown} | null)?.code;
+    const knownCodes = new Set(['ER_PARSE_ERROR', 'ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_ACCESS_DENIED_ERROR',
+      'ER_TABLEACCESS_DENIED_ERROR', 'ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT',
+      'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'PROTOCOL_CONNECTION_LOST']);
+    console.error('Sign-in dependency failed', {
+      stage, code: typeof code === 'string' && knownCodes.has(code) ? code : 'UNCLASSIFIED',
+    });
+  };
   const safeSignIn = (handler:(req:Request,res:Response)=>Promise<void>) => async(req:Request,res:Response) => {
     try { await handler(req,res); }
     catch(error) {
+      reportSignInFailure(error, 'preflight');
       const conflict=error instanceof IdentityRecoveryError;
       res.status(conflict?409:503).json({code:conflict?'IDENTITY_CONFLICT':'AUTH_UNAVAILABLE',
         message:conflict?'Sign-in identity needs administrator review.':'Sign-in is temporarily unavailable. Please retry.'});
@@ -885,29 +895,29 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       const status = resolveApprovalStatus(authRecord);
       if (status === "pending") {
         clearFailedLogins(attemptKey);
-        res.status(403).json({ message: "Your access request is pending admin approval." });
+        res.status(403).json({ code: "APPROVAL_PENDING", message: "Your access request is pending admin approval." });
         return;
       }
       if (status === "rejected") {
         clearFailedLogins(attemptKey);
-        res.status(403).json({ message: "Your access request was rejected by admin." });
+        res.status(403).json({ code: "APPROVAL_REJECTED", message: "Your access request was rejected by admin." });
         return;
       }
     } else if (rawIdentifier.includes("@")) {
       const normalizedEmail = normalizeEmail(rawIdentifier);
-      let latestRequest = getLatestAccessRequestByEmail(normalizedEmail);
-      if (!latestRequest && isMySqlStateEnabled()) {
-        latestRequest = await getLatestAccessRequestByEmailFromMySql(normalizedEmail);
-      }
+      // Approval can change on another instance; a cached request is not authoritative.
+      const latestRequest = isMySqlStateEnabled()
+        ? await getLatestAccessRequestByEmailFromMySql(normalizedEmail)
+        : getLatestAccessRequestByEmail(normalizedEmail);
       if (latestRequest?.passwordHash && matchesStoredPasswordHash(latestRequest.passwordHash, password)) {
         if (latestRequest.status === "pending") {
           clearFailedLogins(attemptKey);
-          res.status(403).json({ message: "Your access request is pending admin approval." });
+          res.status(403).json({ code: "APPROVAL_PENDING", message: "Your access request is pending admin approval." });
           return;
         }
         if (latestRequest.status === "rejected") {
           clearFailedLogins(attemptKey);
-          res.status(403).json({ message: "Your access request was rejected by admin." });
+          res.status(403).json({ code: "APPROVAL_REJECTED", message: "Your access request was rejected by admin." });
           return;
         }
       }
@@ -915,6 +925,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     let user: AppUser | null;
     try { user = await authenticateCredentials(rawIdentifier, password); }
     catch (error) {
+      reportSignInFailure(error, 'credentials');
       const conflict = error instanceof IdentityRecoveryError;
       res.status(conflict ? 409 : 503).json({code: conflict ? 'IDENTITY_CONFLICT' : 'AUTH_UNAVAILABLE',
         message: conflict ? 'Sign-in identity needs administrator review.' : 'Sign-in is temporarily unavailable. Please retry.'});return;
@@ -975,29 +986,29 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
       const status = resolveApprovalStatus(authRecord);
       if (status === "pending") {
         clearFailedLogins(attemptKey);
-        res.status(403).json({ message: "Your access request is pending admin approval." });
+        res.status(403).json({ code: "APPROVAL_PENDING", message: "Your access request is pending admin approval." });
         return;
       }
       if (status === "rejected") {
         clearFailedLogins(attemptKey);
-        res.status(403).json({ message: "Your access request was rejected by admin." });
+        res.status(403).json({ code: "APPROVAL_REJECTED", message: "Your access request was rejected by admin." });
         return;
       }
     } else if (rawIdentifier.includes("@")) {
       const normalizedEmail = normalizeEmail(rawIdentifier);
-      let latestRequest = getLatestAccessRequestByEmail(normalizedEmail);
-      if (!latestRequest && isMySqlStateEnabled()) {
-        latestRequest = await getLatestAccessRequestByEmailFromMySql(normalizedEmail);
-      }
+      // Approval can change on another instance; a cached request is not authoritative.
+      const latestRequest = isMySqlStateEnabled()
+        ? await getLatestAccessRequestByEmailFromMySql(normalizedEmail)
+        : getLatestAccessRequestByEmail(normalizedEmail);
       if (latestRequest?.passwordHash && matchesStoredPasswordHash(latestRequest.passwordHash, password)) {
         if (latestRequest.status === "pending") {
           clearFailedLogins(attemptKey);
-          res.status(403).json({ message: "Your access request is pending admin approval." });
+          res.status(403).json({ code: "APPROVAL_PENDING", message: "Your access request is pending admin approval." });
           return;
         }
         if (latestRequest.status === "rejected") {
           clearFailedLogins(attemptKey);
-          res.status(403).json({ message: "Your access request was rejected by admin." });
+          res.status(403).json({ code: "APPROVAL_REJECTED", message: "Your access request was rejected by admin." });
           return;
         }
       }
@@ -1005,6 +1016,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
     let user: AppUser | null;
     try { user = await authenticateCredentials(rawIdentifier, password); }
     catch (error) {
+      reportSignInFailure(error, 'credentials');
       const conflict = error instanceof IdentityRecoveryError;
       res.status(conflict ? 409 : 503).json({code: conflict ? 'IDENTITY_CONFLICT' : 'AUTH_UNAVAILABLE',
         message: conflict ? 'Sign-in identity needs administrator review.' : 'Sign-in is temporarily unavailable. Please retry.'});return;
@@ -1115,7 +1127,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         deviceId: tokenDeviceId || null,
         token: extractBearerTokenFromRequest(req) || null,
       }).catch(() => undefined);
-      res.status(403).json({ message: "Your access request is pending admin approval." });
+      res.status(403).json({ code: "APPROVAL_PENDING", message: "Your access request is pending admin approval." });
       return;
     }
     if (status === "rejected") {
@@ -1123,7 +1135,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRouteDeps) {
         deviceId: tokenDeviceId || null,
         token: extractBearerTokenFromRequest(req) || null,
       }).catch(() => undefined);
-      res.status(403).json({ message: "Your access request was rejected by admin." });
+      res.status(403).json({ code: "APPROVAL_REJECTED", message: "Your access request was rejected by admin." });
       return;
     }
     res.json({ user: record.user });

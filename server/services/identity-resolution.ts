@@ -6,7 +6,7 @@ export class IdentityResolutionError extends Error { constructor(public status:n
 /** A JWT's old admin claim must not authorize a new historical-ownership decision. */
 export async function authorizeIdentityAdministrator(db:Pick<Pool|PoolConnection,'query'>,actorId:string,locked=false):Promise<void> {
   const identity=await recoverAccountIdentity(db,actorId);
-  const suffix=locked ? ' FOR SHARE' : '';
+  const suffix=locked ? ' LOCK IN SHARE MODE' : '';
   if (/^\d+$/.test(identity.canonicalId)) {
     const [rows]=await db.query<any[]>('SELECT admin,statut FROM nmy5_user WHERE rowid=?'+suffix,[identity.canonicalId]);
     if (Number(rows[0]?.admin)===1 && Number(rows[0]?.statut)===1) return;

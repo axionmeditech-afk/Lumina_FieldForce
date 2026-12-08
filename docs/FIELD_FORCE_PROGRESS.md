@@ -119,3 +119,45 @@ Stage 22 whole regression: **298/298 tests pass**, with zero failures/skips. Typ
 Nominatim/Valhalla integrations remain in place. Capture request frequency was not lowered as a performance workaround. Existing user modifications remain preserved. The originally reported `server/services/hgvh` deletion was not changed; it is not present in the current Git status.
 
 Stage 22 next actions: larger-text/keyboard and broader navigation acceptance plus remaining attendance/dashboard UI; real outage acceptance of admin failover and historical diagnostics; known-movement/native callback-to-server correlation with approved test users after APK authorization. The Free-instance hosting and scheduler connection-reset findings remain unresolved release dependencies.
+
+## 2026-12-08 — Pending approval / live login incident (Stage 47)
+
+- User confirms the signup request is pending, not approved. Approval is required; no bypass or production approval performed.
+- USB screenshot confirmed the live Expo app displays `Sign-in is temporarily unavailable. Please retry.` This is a real backend error, not the expected approval response.
+- Primary live health reports commit 8fbf707 and authMaintenance=false. The earlier maintenance guard is not responsible for this observed message.
+- Fixed both login/token request-status lookups to use MySQL truth instead of an existing stale in-memory request. Added APPROVAL_PENDING/APPROVAL_REJECTED response codes and allowlisted dependency error diagnostics (no raw SQL, identities or credentials).
+- 15 targeted regression tests pass; TypeScript and changed-file ESLint pass. Tests include wrong password, pending/rejected/approved transitions, outage and retry. Approval never issues a token.
+- Configured MySQL read-only schema probes pass; latest pending request parses and has no canonical account. This does not establish Render uses identical DB configuration or identify the live exception. No schema/account data changed.
+- Missing legacy-company warning is a skipped optional assignment, not a thrown login exception.
+- Live incident remains OPEN: obtain server-side exception category from the failing deployment, reproduce, then fix and verify pending response and approved-account login. Current source changes are not deployed.
+- Major counter remains 28 source-covered / 12 open; no major item closed on these tests. Prior ledger: 125 specific source fixes; this incident work is not counted as a resolved live login defect.
+- Separate PSReadLine cursor crash: installed versions include 2.0.0 and 2.4.5; crashing window's loaded version is unverified. scripts/repair-console-session.ps1 provides session-only disable workaround, without profile/history changes. Not executed in the user's interactive window.
+- Official PowerShell reference: https://learn.microsoft.com/en-us/powershell/module/psreadline/about/about_psreadline
+- No APK/build/install/push/deploy performed.
+
+## 2026-12-08 — Stage 48: MariaDB authentication compatibility
+
+Confirmed evidence:
+- User-supplied login identifier resolves to one active canonical account and an approved request in the configured database. This supersedes the earlier assumption that this identifier was pending. No approval was changed.
+- Live token request for the supplied credentials returns 503 AUTH_UNAVAILABLE; nonexistent diagnostic identifiers return 401 on both login and token endpoints. Authentication is not globally disabled.
+- Configured DB reports MariaDB 10.11.20. Read-only, zero-match SELECT with FOR SHARE reproduces ER_PARSE_ERROR; equivalent LOCK IN SHARE MODE succeeds.
+- Legacy login for this account has no account-owned credential yet, and therefore reaches assertCredentialEmailOwner(..., true), whose FOR SHARE query is incompatible with MariaDB. Profile hydration and identity recovery pass read-only checks. This establishes an actionable compatibility defect on the account's credential migration path; deployed exception logging was insufficient to independently observe its stack.
+- Render service srv-d6imnrcr85hc73a64cu0 is Free, commit 8fbf707, custom domain api.axionmeditech.com. Its last-hour application logs showed no /api/auth matches. Expo configuration uses lumina-fieldforce-api.onrender.com; do not treat the supplied service's empty log filter as proof the app made no requests.
+
+Changes:
+- Replaced all 10 FOR SHARE clauses across auth identity, registration/review, access review, identity resolution, attendance reconciliation and visit assignment with LOCK IN SHARE MODE. Shared locks, transaction boundaries and authorization checks remain intact. No schema/data migration is required for this syntax fix.
+- Added regression tests for successful legacy credential verification/migration, wrong-password rollback, duplicate-owner rejection and unlocked ownership preview.
+- Added ER_PARSE_ERROR to the existing privacy-safe diagnostic allowlist.
+
+Validation:
+- 34 targeted tests pass.
+- 98/98 disposable MySQL 8.4 integration groups pass, including credential migration, approval/rollback, concurrent access and assignment ordering. Owned test container removed normally. No production writes used.
+- Actual configured MariaDB corrected ownership SELECT and account profile hydration pass read-only probes.
+- No successful live sign-in claimed: deployed code is still old. Next release action is backend-only commit/deploy with explicit authorization, then verify supplied account login and /auth/me without replacing another device's session. Main push also risks triggering Codemagic iOS automation; do not silently push under the no-build instruction.
+- Major counter remains 28 source-covered / 12 open. Login incident awaits rollout verification; source compatibility fix does not close a major item by itself.
+
+Official syntax references:
+- MariaDB shared locking: https://mariadb.com/docs/server/reference/sql-statements/data-manipulation/selecting-data/lock-in-share-mode
+- MySQL 8 equivalent locking syntax: https://dev.mysql.com/doc/refman/8.0/en/select.html
+
+Stage 48 final validation: TypeScript passes; changed-file ESLint passes on a sequential 512 MiB retry (first lint run hit host out-of-memory). The supplied account's password matches the existing stored credential using the production verifier in a read-only probe. No hash/password/token printed, credential reset, approval, session replacement or credential migration was performed on production. Backend rollout is required before live sign-in can use the corrected syntax.
